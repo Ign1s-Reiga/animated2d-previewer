@@ -129,6 +129,12 @@ impl TrackEntry {
 }
 
 /// One animation track. Higher-numbered tracks compose over lower ones.
+///
+/// While the track crossfades, the outgoing and incoming animations are each
+/// posed at full strength on their own copy of the pose beneath this track, and
+/// the two copies are mixed by the fade weight (see [`AnimationState::apply`]).
+/// Continuous values blend; attachments, draw order and IK flags are discrete
+/// and take the incoming side from the first faded frame.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Track {
     current: Option<TrackEntry>,
@@ -141,6 +147,11 @@ pub struct Track {
     /// next [`AnimationState::apply`] so a large step cannot swallow events.
     final_window: Option<(usize, f32, f32)>,
     queue: VecDeque<TrackEntry>,
+    /// Per-bone rotation turn chosen for the running fade (see
+    /// `SkeletonPose::mix_from`). Only holds values while `mixing_from` is set,
+    /// and every way a fade ends or starts (`end_fade`, `set_animation`,
+    /// takeover) clears it, so each fade chooses its directions afresh.
+    mix_dirs: Vec<f32>,
 }
 
 impl Track {
@@ -150,6 +161,14 @@ impl Track {
 
     pub fn is_empty(&self) -> bool {
         self.current.is_none() && self.queue.is_empty()
+    }
+
+    /// Drops the fade in flight, if any, and the per-fade state with it.
+    fn end_fade(&mut self) {
+        self.mixing_from = None;
+        self.mix_time = 0.0;
+        self.mix_duration = 0.0;
+        self.mix_dirs.clear();
     }
 
     /// Crossfade progress in `0..=1`. Reaches 1 when no mix is in flight.
@@ -173,6 +192,8 @@ struct TrackPlan {
     /// The animation being crossfaded out, in the same shape.
     from: Option<(usize, f32, f32)>,
     mix_alpha: f32,
+    /// Index into `AnimationState::tracks`.
+    track: usize,
 }
 
 /// The playing state of one skeleton.
@@ -221,6 +242,7 @@ impl AnimationState {
         let entry = TrackEntry { looping, speed, delay, mix_duration, ..TrackEntry::new(animation) };
         let t = self.track_mut(track);
         t.queue.clear();
+        t.mix_dirs.clear();
         if mix_duration > 0.0 {
             if let Some(outgoing) = t.current.take() {
                 t.mixing_from = Some(outgoing);
@@ -228,9 +250,7 @@ impl AnimationState {
                 t.mix_duration = mix_duration;
             }
         } else {
-            t.mixing_from = None;
-            t.mix_time = 0.0;
-            t.mix_duration = 0.0;
+            t.end_fade();
         }
         t.current = Some(entry);
     }
@@ -289,12 +309,10 @@ impl AnimationState {
         for t in &mut self.tracks {
             if t.current.as_ref().is_some_and(|e| e.animation == animation) {
                 t.current = t.queue.pop_front();
-                t.mixing_from = None;
-                t.mix_time = 0.0;
-                t.mix_duration = 0.0;
+                t.end_fade();
             }
             if t.mixing_from.as_ref().is_some_and(|e| e.animation == animation) {
-                t.mixing_from = None;
+                t.end_fade();
             }
             t.queue.retain(|e| e.animation != animation);
         }
@@ -314,9 +332,7 @@ impl AnimationState {
             entry.last_time = -1.0;
             entry.delay = 0.0;
         }
-        t.mixing_from = None;
-        t.mix_time = 0.0;
-        t.mix_duration = 0.0;
+        t.end_fade();
     }
 
     pub fn is_playing(&self, animation: usize) -> bool {
@@ -338,9 +354,7 @@ impl AnimationState {
             if track.mixing_from.is_some() {
                 track.mix_time += dt * scale;
                 if track.mix_duration <= 0.0 || track.mix_time >= track.mix_duration {
-                    track.mixing_from = None;
-                    track.mix_time = 0.0;
-                    track.mix_duration = 0.0;
+                    track.end_fade();
                 }
             }
 
@@ -369,7 +383,10 @@ impl AnimationState {
                 if !entry.looping && entry.has_ended(duration) {
                     track.final_window =
                         Some((entry.animation, entry.last_time_in(duration), entry.animation_time(duration)));
+                    // A fade out of an older entry has nothing left to fade into.
+                    // Its own last window is not fired, as before.
                     track.current = None;
+                    track.end_fade();
                 }
                 continue;
             };
@@ -414,6 +431,7 @@ impl AnimationState {
             // so its last event window fires on this frame; `update` clears it on
             // the next step, and a full-weight mix shows only the incoming pose.
             track.mixing_from = Some(outgoing);
+            track.mix_dirs.clear();
             track.mix_time = over;
             track.mix_duration = next.mix_duration;
             track.current = Some(next);
@@ -438,7 +456,8 @@ impl AnimationState {
         let plan: Vec<TrackPlan> = self
             .tracks
             .iter()
-            .filter_map(|track| {
+            .enumerate()
+            .filter_map(|(index, track)| {
                 let entry = track.current.as_ref()?;
                 if entry.delay > 0.0 {
                     return None;
@@ -452,34 +471,53 @@ impl AnimationState {
                     current: Some((entry.animation, entry.animation_time(duration), entry.last_time_in(duration))),
                     from,
                     mix_alpha: track.mix_alpha(),
+                    track: index,
                 })
             })
             .collect();
 
-        for TrackPlan { current, from, mix_alpha } in plan {
+        for TrackPlan { current, from, mix_alpha, track } in plan {
             let blend = if first { MixBlend::Setup } else { MixBlend::Replace };
             first = false;
 
             // An outgoing entry whose fade is already complete (a takeover whose
             // overshoot covered the whole mix) contributes only its last events.
             let faded = from.is_some() && mix_alpha < 1.0;
-            if let Some((animation, time, last_time)) = from {
-                if let Some(a) = ir.animations.get(animation) {
-                    if faded {
-                        apply_animation(pose, a, last_time, time, 1.0, blend, &mut self.events);
-                    } else {
+            if !faded {
+                self.tracks[track].mix_dirs.clear();
+                if let Some((animation, time, last_time)) = from {
+                    if let Some(a) = ir.animations.get(animation) {
                         collect_animation_events(pose, a, last_time, time, &mut self.events);
                     }
+                }
+                if let Some((animation, time, last_time)) = current {
+                    if let Some(a) = ir.animations.get(animation) {
+                        apply_animation(pose, a, last_time, time, 1.0, blend, &mut self.events);
+                    }
+                }
+                continue;
+            }
+
+            // Fading: pose each side alone at full strength on its own copy of
+            // what lower tracks left, then mix the copies by the fade weight.
+            // Attachments, draw order and IK flags do not interpolate: they take
+            // the incoming side from the first faded frame, so the outgoing
+            // side's switches never show. Events are not mixed either: both
+            // sides fire their own, outgoing first (but see `final_window`). The copies are never
+            // world-updated, so nothing they could report is lost or repeated.
+            let mut outgoing = pose.clone();
+            let mut incoming = pose.clone();
+            if let Some((animation, time, last_time)) = from {
+                if let Some(a) = ir.animations.get(animation) {
+                    apply_animation(&mut outgoing, a, last_time, time, 1.0, blend, &mut self.events);
                 }
             }
             if let Some((animation, time, last_time)) = current {
                 if let Some(a) = ir.animations.get(animation) {
-                    // A crossfade blends the incoming animation over whatever
-                    // the outgoing one just wrote, so it always replaces.
-                    let (alpha, blend) = if faded { (mix_alpha, MixBlend::Replace) } else { (1.0, blend) };
-                    apply_animation(pose, a, last_time, time, alpha, blend, &mut self.events);
+                    apply_animation(&mut incoming, a, last_time, time, 1.0, blend, &mut self.events);
                 }
             }
+            pose.mix_from(&outgoing, &incoming, mix_alpha, &mut self.tracks[track].mix_dirs);
         }
 
         pose.update_world_transforms();
@@ -1314,5 +1352,758 @@ mod tests {
         state.add_animation(0, b, true, 1.0, 0.0, 0.0);
         state.update(&ir, 0.1);
         assert_eq!(playing(&state), Some(b));
+    }
+}
+
+/// Crossfade mixing: both sides are posed at full weight and mixed, with every
+/// expected value worked out by hand. The fade is 1 s, so `w` is the time.
+#[cfg(test)]
+mod fade_tests {
+    use super::*;
+    use a2d_core::ir::ids::{
+        AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, SlotId, TransformConstraintId,
+    };
+    use a2d_core::ir::spine::{
+        Animation, Attachment, AttachmentKey, AttachmentKind, Axes, Bone, ColorChannels, DeformKey, DrawOrderKey,
+        EventData, EventKey, IkConstraint, IkKey, MeshAttachment, PathConstraint, PathMixKey, ScalarKey, Skin,
+        SkinEntry, Slot, Timeline, TransformConstraint, TransformKey, TwoColorKey, Vec2Key, VertexData,
+    };
+    use a2d_core::{Interpolation, Rgb, Rgba, Vec2};
+    use std::sync::Arc;
+
+    fn key(time: f32, value: f32) -> ScalarKey {
+        ScalarKey { time, value, interp: Interpolation::Linear }
+    }
+
+    fn mesh() -> AttachmentKind {
+        AttachmentKind::Mesh(MeshAttachment {
+            path: "m".into(),
+            region: None,
+            uvs: vec![Vec2::ZERO; 2],
+            triangles: vec![],
+            vertices: VertexData::Rigid(vec![Vec2::ZERO, Vec2::ONE]),
+            hull_length: 0,
+            edges: vec![],
+            size: Vec2::ZERO,
+            color: Rgba::WHITE,
+            linked_to: None,
+            sequence: None,
+        })
+    }
+
+    /// Three bones (bone 2 is the one the constraints drive, so bone 0 shows only
+    /// what the animations wrote), two slots (attachments "a" shown in setup and "b" on slot 0),
+    /// one constraint of each kind, all mixes at 0 in the setup pose, and a
+    /// 4 s animation per entry of `animations`.
+    fn rig(animations: Vec<(&str, Vec<Timeline>)>) -> Arc<SpineIr> {
+        let mut ir = SpineIr {
+            bones: vec![
+                Bone::new("root", None),
+                Bone::new("target", Some(BoneId(0))),
+                Bone::new("constrained", Some(BoneId(0))),
+            ],
+            slots: vec![
+                Slot { setup_attachment: Some("a".into()), ..Slot::new("s0", BoneId(0)) },
+                Slot::new("s1", BoneId(0)),
+            ],
+            skins: vec![Skin::new("default")],
+            attachments: vec![
+                Attachment { name: "a".into(), kind: mesh() },
+                Attachment { name: "b".into(), kind: mesh() },
+            ],
+            ik_constraints: vec![IkConstraint {
+                name: "ik".into(),
+                order: 0,
+                skin_required: false,
+                bones: vec![BoneId(2)],
+                target: BoneId(1),
+                mix: 0.0,
+                softness: 0.0,
+                bend_positive: true,
+                compress: false,
+                stretch: false,
+                uniform: false,
+            }],
+            transform_constraints: vec![TransformConstraint {
+                name: "tc".into(),
+                order: 1,
+                skin_required: false,
+                bones: vec![BoneId(2)],
+                target: BoneId(1),
+                offset_rotation: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                offset_scale_x: 0.0,
+                offset_scale_y: 0.0,
+                offset_shear_y: 0.0,
+                mix_rotate: 0.0,
+                mix_x: 0.0,
+                mix_y: 0.0,
+                mix_scale_x: 0.0,
+                mix_scale_y: 0.0,
+                mix_shear_y: 0.0,
+                relative: false,
+                local: false,
+            }],
+            path_constraints: vec![PathConstraint {
+                name: "pc".into(),
+                order: 2,
+                skin_required: false,
+                bones: vec![BoneId(2)],
+                target_slot: SlotId(1),
+                position_mode: Default::default(),
+                spacing_mode: Default::default(),
+                rotate_mode: Default::default(),
+                offset_rotation: 0.0,
+                position: 0.0,
+                spacing: 0.0,
+                mix_rotate: 0.0,
+                mix_x: 0.0,
+                mix_y: 0.0,
+            }],
+            events: ["out", "in"]
+                .iter()
+                .map(|n| EventData {
+                    name: (*n).into(),
+                    int_value: 0,
+                    float_value: 0.0,
+                    string_value: String::new(),
+                    audio_path: None,
+                    volume: 1.0,
+                    balance: 0.0,
+                })
+                .collect(),
+            animations: animations
+                .into_iter()
+                .map(|(name, timelines)| Animation { name: name.into(), duration: 4.0, timelines })
+                .collect(),
+            ..Default::default()
+        };
+        ir.skins[0].entries.push(SkinEntry { slot: SlotId(0), name: "a".into(), attachment: AttachmentId(0) });
+        ir.skins[0].entries.push(SkinEntry { slot: SlotId(0), name: "b".into(), attachment: AttachmentId(1) });
+        ir.rebuild_derived();
+        Arc::new(ir)
+    }
+
+    fn index(ir: &SpineIr, name: &str) -> usize {
+        ir.animations.iter().position(|a| a.name == name).expect("animation should exist")
+    }
+
+    fn ev(event: u16, time: f32) -> Timeline {
+        Timeline::Event {
+            keys: vec![EventKey {
+                time,
+                event: EventId(event),
+                int_value: 0,
+                float_value: 0.0,
+                string_value: None,
+                volume: 1.0,
+                balance: 0.0,
+            }],
+        }
+    }
+
+    fn rot(bone: u16, keys: Vec<ScalarKey>) -> Timeline {
+        Timeline::BoneRotate { bone: BoneId(bone), keys }
+    }
+
+    /// `from` on track 0, then `to` crossfaded in over 1 s, advanced by `t`.
+    fn fade(from: Vec<Timeline>, to: Vec<Timeline>, t: f32) -> (Arc<SpineIr>, AnimationState, SkeletonPose) {
+        let ir = rig(vec![("from", from), ("to", to)]);
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "from"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "to"), true, 1.0, 0.0, 1.0);
+        let mut pose = SkeletonPose::new(ir.clone());
+        if t > 0.0 {
+            state.update(&ir, t);
+        }
+        state.apply(&mut pose);
+        (ir, state, pose)
+    }
+
+    fn near(got: f32, want: f32) {
+        assert!((got - want).abs() < 1e-4, "got {got}, want {want}");
+    }
+
+    /// Whether two angles are the same direction.
+    fn same_angle(got: f32, want: f32) {
+        let d = (got - want).rem_euclid(360.0);
+        assert!(d < 1e-3 || 360.0 - d < 1e-3, "got {got}, want {want} (mod 360)");
+    }
+
+    #[test]
+    fn rotation_takes_the_short_way_round() {
+        // 170 -> -170 is a 20 degree turn: halfway is 180, not 0.
+        let (_, _, pose) = fade(vec![rot(0, vec![key(0.0, 170.0)])], vec![rot(0, vec![key(0.0, -170.0)])], 0.5);
+        same_angle(pose.bones[0].local.rotation, 180.0);
+        // An incoming bone at an unwrapped 365 is 5 away from the setup 0.
+        let (_, _, pose) = fade(vec![], vec![rot(0, vec![key(0.0, 365.0)])], 0.5);
+        near(pose.bones[0].local.rotation, 2.5);
+        // An exact half turn goes the -180 way (the interval is [-180, 180)).
+        let (_, _, pose) = fade(vec![rot(0, vec![key(0.0, 0.0)])], vec![rot(0, vec![key(0.0, 180.0)])], 0.5);
+        near(pose.bones[0].local.rotation, -90.0);
+    }
+
+    #[test]
+    fn rotation_keeps_its_direction_when_the_poses_drift_past_half_a_turn() {
+        // Outgoing rises 10 deg/s from 85, incoming holds -90: 175 apart at the
+        // start, 185 at the end. The turn stays the same way (d = -175 .. -185).
+        let ir = rig(vec![
+            ("from", vec![rot(0, vec![key(0.0, 85.0), key(4.0, 125.0)])]),
+            ("to", vec![rot(0, vec![key(0.0, -90.0)])]),
+        ]);
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "from"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "to"), true, 1.0, 0.0, 1.0);
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.apply(&mut pose);
+        let mut last = pose.bones[0].local.rotation;
+        near(last, 85.0);
+        let mut worst = 0.0f32;
+        for step in 1..=64 {
+            state.update(&ir, 1.0 / 64.0);
+            state.apply(&mut pose);
+            let now = pose.bones[0].local.rotation;
+            worst = worst.max((now - last).abs());
+            last = now;
+            match step {
+                32 => near(now, 0.0),
+                48 => near(now, -44.375),
+                64 => near(now, -90.0),
+                _ => {}
+            }
+        }
+        assert!(worst <= 3.2, "largest step {worst}");
+    }
+
+    /// The channels only the outgoing animation keys, all with a setup value
+    /// the outgoing value differs from.
+    fn outgoing_only() -> Vec<Timeline> {
+        let both = |x: f32, y: f32| vec![Vec2Key::shared(0.0, Vec2::new(x, y), Interpolation::Linear)];
+        vec![
+            rot(0, vec![key(0.0, 40.0)]),
+            Timeline::BoneTranslate { bone: BoneId(0), axes: Axes::Both, keys: both(20.0, 30.0) },
+            Timeline::BoneShear { bone: BoneId(0), axes: Axes::Both, keys: both(6.0, 9.0) },
+            Timeline::BoneScale { bone: BoneId(0), axes: Axes::Both, keys: both(1.5, 2.0) },
+            Timeline::SlotAlpha { slot: SlotId(0), keys: vec![key(0.0, 0.0)] },
+            Timeline::SlotTwoColor {
+                slot: SlotId(1),
+                channels: ColorChannels::Rgba,
+                keys: vec![TwoColorKey::shared(
+                    0.0,
+                    Rgba::new(0.0, 0.0, 0.0, 1.0),
+                    Rgb::new(1.0, 1.0, 1.0),
+                    Interpolation::Linear,
+                )],
+            },
+            Timeline::Deform {
+                slot: SlotId(0),
+                skin: a2d_core::ir::ids::SkinId(0),
+                attachment: AttachmentId(0),
+                keys: vec![DeformKey { time: 0.0, offset: 0, values: vec![8.0; 4], interp: Interpolation::Linear }],
+            },
+            Timeline::IkConstraint {
+                constraint: IkConstraintId(0),
+                keys: vec![IkKey {
+                    time: 0.0,
+                    mix: 1.0,
+                    softness: 3.0,
+                    bend_positive: true,
+                    compress: false,
+                    stretch: false,
+                    interp: Interpolation::Linear,
+                }],
+            },
+            Timeline::TransformConstraint {
+                constraint: TransformConstraintId(0),
+                keys: vec![TransformKey {
+                    time: 0.0,
+                    mix_rotate: 1.0,
+                    mix_x: 0.9,
+                    mix_y: 0.8,
+                    mix_scale_x: 0.7,
+                    mix_scale_y: 0.6,
+                    mix_shear_y: 0.5,
+                    interp: Interpolation::Linear,
+                }],
+            },
+            Timeline::PathPosition { constraint: PathConstraintId(0), keys: vec![key(0.0, 10.0)] },
+            Timeline::PathSpacing { constraint: PathConstraintId(0), keys: vec![key(0.0, 10.0)] },
+            Timeline::PathMix {
+                constraint: PathConstraintId(0),
+                keys: vec![PathMixKey {
+                    time: 0.0,
+                    mix_rotate: 0.4,
+                    mix_x: 0.3,
+                    mix_y: 0.2,
+                    interp: Interpolation::Linear,
+                }],
+            },
+        ]
+    }
+
+    /// The outgoing-only values at fade weight `f` of the outgoing side (1 - w).
+    fn check_outgoing_only(pose: &SkeletonPose, f: f32) {
+        let b = &pose.bones[0].local;
+        near(b.rotation, 40.0 * f);
+        near(b.position.x, 20.0 * f);
+        near(b.position.y, 30.0 * f);
+        near(b.shear.x, 6.0 * f);
+        near(b.shear.y, 9.0 * f);
+        near(b.scale.x, 1.0 + 0.5 * f);
+        near(b.scale.y, 1.0 + 1.0 * f);
+        near(pose.slots[0].color.a, 1.0 - f);
+        // Dark colour: none in setup, so black; the light colour fades to white.
+        near(pose.slots[1].color.r, 1.0 - f);
+        let dark = pose.slots[1].dark_color.unwrap_or(Rgb::BLACK);
+        near(dark.g, f);
+        // Empty once nothing keys it; otherwise one value per vertex component.
+        assert!(pose.slots[0].deform.len() == 4 || (f == 0.0 && pose.slots[0].deform.is_empty()));
+        near(pose.slots[0].deform.get(3).copied().unwrap_or(0.0), 8.0 * f);
+        near(pose.ik[0].mix, f);
+        near(pose.ik[0].softness, 3.0 * f);
+        let t = &pose.transform[0];
+        for (got, want) in [
+            (t.mix_rotate, 1.0),
+            (t.mix_x, 0.9),
+            (t.mix_y, 0.8),
+            (t.mix_scale_x, 0.7),
+            (t.mix_scale_y, 0.6),
+            (t.mix_shear_y, 0.5),
+        ] {
+            near(got, want * f);
+        }
+        let p = &pose.path[0];
+        near(p.position, 10.0 * f);
+        near(p.spacing, 10.0 * f);
+        near(p.mix_rotate, 0.4 * f);
+        near(p.mix_x, 0.3 * f);
+        near(p.mix_y, 0.2 * f);
+    }
+
+    #[test]
+    fn what_only_the_outgoing_animation_keys_fades_out_with_no_jump() {
+        let (_, _, pose) = fade(outgoing_only(), vec![], 0.0);
+        check_outgoing_only(&pose, 1.0);
+        let (_, _, pose) = fade(outgoing_only(), vec![], 0.5);
+        check_outgoing_only(&pose, 0.5);
+        let (_, _, pose) = fade(outgoing_only(), vec![], 0.99);
+        check_outgoing_only(&pose, 0.01);
+        // The first frame after the fade is the setup pose: no jump.
+        let (_, _, pose) = fade(outgoing_only(), vec![], 1.0);
+        check_outgoing_only(&pose, 0.0);
+        assert!(pose.slots[1].dark_color.is_none(), "the incoming side invents no dark colour");
+    }
+
+    #[test]
+    fn what_only_the_incoming_animation_keys_fades_in_as_before() {
+        let (_, _, pose) = fade(vec![], outgoing_only(), 0.0);
+        check_outgoing_only(&pose, 0.0);
+        let (_, _, pose) = fade(vec![], outgoing_only(), 0.5);
+        check_outgoing_only(&pose, 0.5);
+        let (_, _, pose) = fade(vec![], outgoing_only(), 0.99);
+        check_outgoing_only(&pose, 0.99);
+    }
+
+    #[test]
+    fn an_incoming_first_key_after_the_fade_blends_toward_setup() {
+        let (_, _, pose) = fade(vec![rot(0, vec![key(0.0, 40.0)])], vec![rot(0, vec![key(2.0, 99.0)])], 0.5);
+        near(pose.bones[0].local.rotation, 20.0);
+    }
+
+    #[test]
+    fn attachment_and_draw_order_follow_the_incoming_side_from_the_first_frame() {
+        let switch = |name: &str| Timeline::SlotAttachment {
+            slot: SlotId(0),
+            keys: vec![AttachmentKey { time: 0.0, name: Some(name.into()) }],
+        };
+        let order =
+            Timeline::DrawOrder { keys: vec![DrawOrderKey { time: 0.0, order: Some(vec![SlotId(1), SlotId(0)]) }] };
+        let setup_order = vec![SlotId(0), SlotId(1)];
+        // Outgoing-only switches never show: setup attachment and order.
+        let (_, _, pose) = fade(vec![switch("b"), order.clone()], vec![], 0.0);
+        assert_eq!(pose.slots[0].attachment, Some(AttachmentId(0)));
+        assert_eq!(pose.draw_order, setup_order);
+        // Incoming switches show at once, even at the tiniest weight.
+        let (_, _, pose) = fade(vec![], vec![switch("b"), order], 0.01);
+        assert_eq!(pose.slots[0].attachment, Some(AttachmentId(1)));
+        assert_eq!(pose.draw_order, vec![SlotId(1), SlotId(0)]);
+    }
+
+    #[test]
+    fn a_deform_on_an_attachment_the_incoming_side_does_not_show_counts_as_zero() {
+        let on_b = Timeline::Deform {
+            slot: SlotId(0),
+            skin: a2d_core::ir::ids::SkinId(0),
+            attachment: AttachmentId(1),
+            keys: vec![DeformKey { time: 0.0, offset: 0, values: vec![8.0; 4], interp: Interpolation::Linear }],
+        };
+        let switch_b = Timeline::SlotAttachment {
+            slot: SlotId(0),
+            keys: vec![AttachmentKey { time: 0.0, name: Some("b".into()) }],
+        };
+        // Outgoing shows "b" deformed, incoming shows "a" undeformed.
+        let (_, _, pose) = fade(vec![switch_b.clone(), on_b.clone()], vec![], 0.5);
+        assert_eq!(pose.slots[0].attachment, Some(AttachmentId(0)));
+        assert!(pose.slots[0].deform.iter().all(|v| *v == 0.0), "{:?}", pose.slots[0].deform);
+        // Incoming shows "b" deformed, outgoing shows "a": the deform grows from zero.
+        let (_, _, pose) = fade(vec![], vec![switch_b, on_b], 0.5);
+        assert_eq!(pose.slots[0].deform.len(), 4);
+        near(pose.slots[0].deform[0], 4.0);
+        // Outgoing "b" deformed by 8, incoming "a" deformed by 2: the 8 does not
+        // count, so halfway is 1 (a lerp of 8 and 2 would give 5).
+        let on_a = Timeline::Deform {
+            slot: SlotId(0),
+            skin: a2d_core::ir::ids::SkinId(0),
+            attachment: AttachmentId(0),
+            keys: vec![DeformKey { time: 0.0, offset: 0, values: vec![2.0; 4], interp: Interpolation::Linear }],
+        };
+        let on_b = Timeline::Deform {
+            slot: SlotId(0),
+            skin: a2d_core::ir::ids::SkinId(0),
+            attachment: AttachmentId(1),
+            keys: vec![DeformKey { time: 0.0, offset: 0, values: vec![8.0; 4], interp: Interpolation::Linear }],
+        };
+        let switch_b = Timeline::SlotAttachment {
+            slot: SlotId(0),
+            keys: vec![AttachmentKey { time: 0.0, name: Some("b".into()) }],
+        };
+        let (_, _, pose) = fade(vec![switch_b, on_b], vec![on_a], 0.5);
+        assert_eq!(pose.slots[0].attachment, Some(AttachmentId(0)));
+        assert_eq!(pose.slots[0].deform.len(), 4);
+        near(pose.slots[0].deform[0], 1.0);
+    }
+
+    #[test]
+    fn ik_flags_follow_the_incoming_side_from_the_first_frame() {
+        let flags = |bend, compress, stretch| Timeline::IkConstraint {
+            constraint: IkConstraintId(0),
+            keys: vec![IkKey {
+                time: 0.0,
+                mix: 1.0,
+                softness: 0.0,
+                bend_positive: bend,
+                compress,
+                stretch,
+                interp: Interpolation::Linear,
+            }],
+        };
+        let got = |pose: &SkeletonPose| (pose.ik[0].bend_positive, pose.ik[0].compress, pose.ik[0].stretch);
+        // Setup is (true, false, false). Outgoing keeps it, incoming flips every flag.
+        let (_, _, pose) = fade(vec![flags(true, false, false)], vec![flags(false, true, true)], 0.0);
+        assert_eq!(got(&pose), (false, true, true));
+        // Outgoing flips every flag, incoming does not key them: setup.
+        let (_, _, pose) = fade(vec![flags(false, true, true)], vec![], 0.0);
+        assert_eq!(got(&pose), (true, false, false));
+    }
+
+    #[test]
+    fn a_scale_flip_takes_the_incoming_sign_at_once() {
+        let scale = |v: f32| Timeline::BoneScale {
+            bone: BoneId(0),
+            axes: Axes::Both,
+            keys: vec![Vec2Key::shared(0.0, Vec2::new(v, v), Interpolation::Linear)],
+        };
+        let (_, _, pose) = fade(vec![scale(1.5)], vec![scale(-0.5)], 0.0);
+        near(pose.bones[0].local.scale.x, -1.5);
+        let (_, _, pose) = fade(vec![scale(1.5)], vec![scale(-0.5)], 0.5);
+        near(pose.bones[0].local.scale.x, -1.0);
+        near(pose.bones[0].local.scale.y, -1.0);
+    }
+
+    #[test]
+    fn a_fade_on_a_higher_track_mixes_over_what_the_lower_track_left() {
+        let ir = rig(vec![
+            ("base", vec![rot(0, vec![key(0.0, 90.0)])]),
+            ("from", vec![rot(0, vec![key(0.0, 10.0)])]),
+            ("empty", vec![]),
+        ]);
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "base"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "from"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "empty"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 50.0);
+
+        // Outgoing side that keys nothing: it shows what the lower track left (90),
+        // not the setup pose (0), so the mix is 90 -> 10.
+        let ir = rig(vec![
+            ("base", vec![rot(0, vec![key(0.0, 90.0)])]),
+            ("to", vec![rot(0, vec![key(0.0, 10.0)])]),
+            ("empty", vec![]),
+        ]);
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "base"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "empty"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "to"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 50.0);
+    }
+
+    #[test]
+    fn a_new_fade_chooses_its_direction_afresh_and_dt_zero_changes_nothing() {
+        let ir = rig(vec![
+            ("x", vec![rot(0, vec![key(0.0, 0.0)])]),
+            ("y", vec![rot(0, vec![key(0.0, 179.0)])]),
+            ("z", vec![rot(0, vec![key(0.0, 79.0)])]),
+        ]);
+        let mut state = AnimationState::new();
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.set_animation(0, index(&ir, "x"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "y"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 89.5);
+        // Interrupt: y -> z is a 100 degree turn back. Had the 179 turn of the
+        // first fade been kept, the bone would swing the long way to 309.
+        state.set_animation(0, index(&ir, "z"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 129.0);
+        // Re-applying, with or without a zero step, changes nothing.
+        state.update(&ir, 0.0);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 129.0);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 129.0);
+    }
+
+    #[test]
+    fn a_one_shot_that_ends_inside_its_fade_leaves_no_fade_behind() {
+        let mut ir = rig(vec![
+            ("a", vec![rot(0, vec![key(0.0, 0.0)]), ev(0, 0.3)]),
+            ("b", vec![rot(0, vec![key(0.0, 179.0)]), ev(1, 0.2)]),
+            ("c", vec![rot(0, vec![key(0.0, -100.0)])]),
+        ]);
+        let b = index(&ir, "b");
+        if let Some(ir) = Arc::get_mut(&mut ir) {
+            ir.animations[b].duration = 0.25;
+        }
+        let mut state = AnimationState::new();
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, b, false, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.1);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 17.9);
+        // b ends at 0.25, inside its 1 s fade.
+        state.update(&ir, 0.4);
+        state.apply(&mut pose);
+        // Only the ending entry's last event window fires, once; the outgoing
+        // entry's last step does not (as before).
+        let names: Vec<_> = state.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["in"]);
+        state.apply(&mut pose);
+        assert!(state.events.is_empty());
+        assert!(state.track(0).unwrap().current().is_none());
+        assert!(state.track(0).unwrap().mixing_from.is_none());
+        assert!(state.track(0).unwrap().mix_dirs.is_empty());
+        // The next entry plays alone: no fade from a, no inherited direction.
+        state.add_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.1);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, -100.0);
+    }
+
+    #[test]
+    fn a_non_finite_rotation_sample_does_not_poison_the_held_direction() {
+        let ir = rig(vec![]);
+        let base = SkeletonPose::new(ir);
+        let (mut a, mut b) = (base.clone(), base.clone());
+        let mut pose = base.clone();
+        let mut dirs = Vec::new();
+        a.bones[0].local.rotation = 0.0;
+        b.bones[0].local.rotation = f32::NAN;
+        pose.mix_from(&a, &b, 0.5, &mut dirs);
+        assert_eq!(dirs[0], 0.0);
+        b.bones[0].local.rotation = 100.0;
+        pose.mix_from(&a, &b, 0.5, &mut dirs);
+        near(pose.bones[0].local.rotation, 50.0);
+        near(dirs[0], 100.0);
+    }
+
+    #[test]
+    fn a_takeover_during_a_fade_starts_its_own_fade_with_fresh_directions() {
+        let mut ir = rig(vec![
+            ("a", vec![rot(0, vec![key(0.0, 0.0)])]),
+            ("b", vec![rot(0, vec![key(0.0, 179.0)])]),
+            ("c", vec![rot(0, vec![key(0.0, 79.0)])]),
+        ]);
+        for name in ["a", "b"] {
+            let i = index(&ir, name);
+            if let Some(ir) = Arc::get_mut(&mut ir) {
+                ir.animations[i].duration = 0.5;
+            }
+        }
+        let mut state = AnimationState::new();
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.set_animation(0, index(&ir, "a"), false, 1.0, 0.0, 0.0);
+        state.add_animation(0, index(&ir, "b"), false, 1.0, 0.0, 1.0);
+        state.add_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        // a hands over to b at 0.5; at 0.6 the a -> b fade holds a 179 turn.
+        state.update(&ir, 0.6);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 17.9);
+        // b ends at 1.0, in the middle of that fade, and c takes over from it.
+        state.update(&ir, 0.5);
+        state.update(&ir, 0.4);
+        state.apply(&mut pose);
+        // b holds 179, c is 79: a 100 degree turn back, 129 halfway. The old 179
+        // turn would have gone 260 the other way (309).
+        near(pose.bones[0].local.rotation, 129.0);
+    }
+
+    #[test]
+    fn each_track_keeps_its_own_directions_when_a_lower_track_is_missing_or_delayed() {
+        let ir = rig(vec![
+            ("hold0", vec![rot(0, vec![key(0.0, 0.0)])]),
+            ("hold1", vec![rot(1, vec![key(0.0, 0.0)])]),
+            ("hi0", vec![rot(0, vec![key(0.0, 179.0)])]),
+            ("lo0", vec![rot(0, vec![key(0.0, 79.0)])]),
+            ("hi1", vec![rot(1, vec![key(0.0, -179.0)])]),
+            ("lo1", vec![rot(1, vec![key(0.0, -79.0)])]),
+            ("hi0n", vec![rot(0, vec![key(0.0, -179.0)])]),
+        ]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        // Two tracks turning the same bone opposite ways at once: the top track
+        // (-179, a turn of -179) must not read the 179 turn of the track below.
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "hold0"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "hold0"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "hi0"), true, 1.0, 0.0, 1.0);
+        state.set_animation(1, index(&ir, "hi0n"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, -89.5);
+
+        let mut state = AnimationState::new();
+        // Track 0 is delayed and contributes nothing, so the fading tracks are
+        // the second and third in the plan but tracks 1 and 2.
+        state.set_animation(0, index(&ir, "hold0"), true, 1.0, 100.0, 0.0);
+        state.set_animation(1, index(&ir, "hold0"), true, 1.0, 0.0, 0.0);
+        state.set_animation(2, index(&ir, "hold1"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "hi0"), true, 1.0, 0.0, 1.0);
+        state.set_animation(2, index(&ir, "hi1"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 89.5);
+        near(pose.bones[1].local.rotation, -89.5);
+        // Both tracks start a new fade: each turns the short way (100 back) from
+        // scratch, one the opposite way to the other.
+        state.set_animation(1, index(&ir, "lo0"), true, 1.0, 0.0, 1.0);
+        state.set_animation(2, index(&ir, "lo1"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 129.0);
+        near(pose.bones[1].local.rotation, -129.0);
+    }
+
+    #[test]
+    fn ending_a_fade_early_really_ends_it() {
+        let ir = rig(vec![
+            ("a", vec![rot(0, vec![key(0.0, 0.0)])]),
+            ("b", vec![rot(0, vec![key(0.0, 10.0)])]),
+            ("c", vec![rot(0, vec![key(0.0, 20.0)])]),
+        ]);
+        let (a, b, c) = (index(&ir, "a"), index(&ir, "b"), index(&ir, "c"));
+        // Halfway through a -> b (5), with c queued behind b.
+        let halfway = || {
+            let mut state = AnimationState::new();
+            state.set_animation(0, a, true, 1.0, 0.0, 0.0);
+            state.set_animation(0, b, true, 1.0, 0.0, 1.0);
+            state.add_animation(0, c, true, 1.0, 0.0, 0.0);
+            state.update(&ir, 0.5);
+            state
+        };
+        let rotation = |state: &mut AnimationState| {
+            let mut pose = SkeletonPose::new(ir.clone());
+            state.apply(&mut pose);
+            pose.bones[0].local.rotation
+        };
+        near(rotation(&mut halfway()), 5.0);
+        let mut state = halfway();
+        state.seek(0, 0.0);
+        near(rotation(&mut state), 10.0);
+        let mut state = halfway();
+        state.stop_animation(a);
+        near(rotation(&mut state), 10.0);
+        let mut state = halfway();
+        state.stop_animation(b);
+        near(rotation(&mut state), 20.0);
+        let mut state = halfway();
+        state.set_animation(0, c, true, 1.0, 0.0, 0.0);
+        near(rotation(&mut state), 20.0);
+    }
+
+    #[test]
+    fn known_limits_one_shot_shorter_than_its_fade_and_a_delayed_incoming_entry() {
+        let mut ir = rig(vec![("a", vec![rot(0, vec![key(0.0, 40.0)])]), ("b", vec![rot(0, vec![key(0.0, 90.0)])])]);
+        let b = index(&ir, "b");
+        if let Some(ir) = Arc::get_mut(&mut ir) {
+            ir.animations[b].duration = 0.25;
+        }
+        let mut pose = SkeletonPose::new(ir.clone());
+        // A one-shot that ends inside its fade with nothing queued: the track
+        // empties and the pose drops to setup at once.
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, b, false, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.2);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 40.0 + 50.0 * 0.2);
+        state.update(&ir, 0.1);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 0.0);
+        // An incoming entry with a delay shows the setup pose while the delay
+        // runs, although the fade clock is already running.
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.5, 1.0);
+        state.update(&ir, 0.25);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 0.0);
+    }
+
+    #[test]
+    fn known_limit_a_relative_local_transform_constraint_sees_the_wrapped_turn() {
+        // The target goes 0 -> 360 over the fade; the short way is no turn at all,
+        // so the target reads 0 during the fade and 360 after it, and the
+        // constraint scales that raw angle (0.5 * 360 = 180) when the fade ends.
+        let ir = rig(vec![("a", vec![rot(1, vec![key(0.0, 0.0)])]), ("b", vec![rot(1, vec![key(0.0, 360.0)])])]);
+        let mut ir = ir;
+        if let Some(ir) = Arc::get_mut(&mut ir) {
+            let c = &mut ir.transform_constraints[0];
+            (c.relative, c.local, c.mix_rotate) = (true, true, 0.5);
+        }
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.99);
+        state.apply(&mut pose);
+        same_angle(pose.bones[2].local.rotation, 0.0);
+        state.update(&ir, 0.02);
+        state.apply(&mut pose);
+        near(pose.bones[2].local.rotation, 180.0);
+    }
+
+    #[test]
+    fn events_fire_from_both_sides_outgoing_first() {
+        let ir = rig(vec![("from", vec![ev(0, 0.25)]), ("to", vec![ev(1, 0.4)])]);
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "from"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "to"), true, 1.0, 0.0, 1.0);
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        let names: Vec<_> = state.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["out", "in"]);
+        state.update(&ir, 0.25);
+        state.apply(&mut pose);
+        assert!(state.events.is_empty());
     }
 }

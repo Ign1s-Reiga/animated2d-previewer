@@ -24,8 +24,10 @@ use crate::spine::pose::SkeletonPose;
 pub enum MixBlend {
     /// Blend from the setup pose. Used by the lowest track.
     Setup,
-    /// Blend from whatever the pose currently holds. Used by higher tracks and
-    /// by the incoming animation of a crossfade.
+    /// Blend from whatever the pose currently holds. Used by tracks above the
+    /// lowest. A crossfade does not use partial alphas: each side of the fade is
+    /// posed at full weight on its own copy and the copies are mixed afterwards
+    /// (see `AnimationState::apply`).
     Replace,
     /// Add on top of the current pose.
     Add,
