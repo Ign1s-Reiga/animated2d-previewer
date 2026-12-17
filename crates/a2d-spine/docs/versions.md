@@ -43,6 +43,21 @@ weight on its own copy of the pose beneath the track, then mixes the two poses b
 - **Attachments, draw order and IK flags** do not interpolate. They follow the incoming side from
   the first faded frame, or what the tracks below left (setup on the lowest track) if it does not key
   them.
+- **A fade that starts while another is running** (a switch with a mix, or a queued takeover)
+  fades out of the pose the track last showed, held still, to the new animation, so nothing jumps.
+  That pose is the track's mix as local values before constraints ran (constraints run again on
+  the new mix), and it includes what lower tracks showed when it was taken: on a higher track, a
+  bone only a lower track keys is held at its last shown value and eases to the live lower track
+  over the new fade. If the running fade was never shown (two switches with no frame between),
+  the new fade fades out of what the earlier one was fading out of, still playing, with its clock
+  starting now. Directions start fresh, attachments, draw order and IK flags follow the incoming
+  side, and the deform rule uses the held pose's attachment. A third interruption works the same
+  way. A fade that has already completed leaves the live entry as the outgoing side. This is the
+  Cubism model's rule for a switch by hand, not checked against the official Spine runtime. At a
+  queued takeover Cubism freezes the mix at the takeover moment, where this holds the last frame
+  shown, so the pose during the new fade depends on when that frame was drawn (everything else
+  here is independent of frame boundaries); with two switches and no frame between, Cubism freezes
+  the first animation where this keeps it playing.
 - Events fire from both sides, outgoing first, except in the outgoing side's final step (see the
   limits below).
 
@@ -58,12 +73,14 @@ Known limits, none of them checked against the official runtime:
 
 - The outgoing animation's events in the final step of a fade (the fade completes, its one-shot
   ends, or another entry takes over) do not fire. This predates the crossfade mixing.
-- A fade interrupted by another still drops the older fade (the pose then snaps to the new one)
-  instead of fading from the blended pose; see the note on `GenericSpineModel`.
 - A one-shot that ends inside its own fade with nothing queued behind it leaves the track empty, so
   the pose drops to the lower tracks (setup on the lowest) at once rather than finishing the fade.
 - An incoming entry with a delay contributes nothing while the delay runs, so the track shows what
   the tracks below left (setup on the lowest) although the fade clock is already running.
+  Interrupting again during the delay starts from the pose shown before the delay.
+- Stopping the interrupted entry, or the held first entry, during the new fade ends that fade at
+  once (the pose drops to the incoming animation alone); in the second case the interrupted
+  entry's later events do not fire.
 - Rotation is mixed along the short way, so the result can sit a multiple of 360 degrees away from
   the incoming value. Transform constraints in relative-local mode scale the raw target angle, so
   the constrained bone can jump when such a fade ends (a target going 0 to 360 with a rotate mix of
