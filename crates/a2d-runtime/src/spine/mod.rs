@@ -33,11 +33,14 @@ pub use state::AnimationState;
 /// fire from both sides, outgoing first, except the outgoing side's final step.
 ///
 /// Queued entries follow the shared contract of [`PlayOptions::queued`] and
-/// [`PlayOptions::handover_at`]. One difference from the Cubism model: a
-/// takeover that happens while the track is still crossfading out an older
-/// entry drops that older mix, so the pose snaps to the new crossfade instead
-/// of fading from the blended pose. Chained mixing is not implemented because
-/// Spine data never carries handovers.
+/// [`PlayOptions::handover_at`]. A switch with a mix (or a queued takeover)
+/// while the track is still crossfading fades out of the pose last shown, held
+/// still, instead of jumping to the interrupted entry. That pose is the track's
+/// mix before constraints ran, and it includes what lower tracks showed at the
+/// time. This is the Cubism model's rule for a switch by hand. At a queued
+/// takeover Cubism freezes the mix at the takeover moment, where this holds the
+/// last frame shown; with two switches and no frame between, Cubism freezes the
+/// first animation where this keeps it playing.
 #[derive(Debug)]
 pub struct GenericSpineModel {
     ir: Arc<SpineIr>,

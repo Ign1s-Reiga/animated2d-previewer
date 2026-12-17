@@ -2,7 +2,9 @@
 //!
 //! Evaluation is delta-time based and independent of rendering frame rate
 //! (spec §12): the same sequence of `dt` values always produces the same pose,
-//! whatever wall-clock rate they arrive at.
+//! whatever wall-clock rate they arrive at. One exception: after a queued
+//! takeover inside a running fade, the new fade starts from the last frame
+//! shown, so the pose during it depends on when that frame was drawn.
 
 use std::collections::VecDeque;
 
@@ -83,12 +85,9 @@ impl TrackEntry {
     /// nothing queued behind it takes over. A zero-length animation hands over
     /// at once, carrying the whole step.
     ///
-    /// Differs from Cubism in one respect: if the takeover happens while the
-    /// track is still crossfading out an older entry, that older mix is dropped
-    /// and the pose snaps to the new crossfade, where Cubism freezes the blended
-    /// pose and fades from it. Chained mixing is not built because Spine data
-    /// never carries handovers, so the situation only arises from a host
-    /// queueing short entries behind one another.
+    /// If the takeover happens while the track is still crossfading out an
+    /// older entry, the new crossfade fades out of the pose last shown, held
+    /// still, as Cubism does (see `Track::begin_fade`).
     fn takeover(&self, before: f32, duration: f32, handover_at: Option<f32>) -> Option<(f32, f32)> {
         if duration.is_nan() || duration <= 0.0 {
             // Nothing to play out: hand over at once rather than stall the queue.
@@ -128,14 +127,26 @@ impl TrackEntry {
     }
 }
 
+/// Where the outgoing pose of a fade that interrupted an earlier fade comes
+/// from. Without one, the outgoing side is `mixing_from` posed live.
+#[derive(Debug, Clone)]
+enum Frozen {
+    /// The pose the track's mix showed on the last applied frame, held still.
+    Pose(SkeletonPose),
+    /// The earlier fade had never been applied, so nothing but its outgoing
+    /// entry was ever shown: that entry, still playing live.
+    Entry(TrackEntry),
+}
+
 /// One animation track. Higher-numbered tracks compose over lower ones.
 ///
 /// While the track crossfades, the outgoing and incoming animations are each
 /// posed at full strength on their own copy of the pose beneath this track, and
 /// the two copies are mixed by the fade weight (see [`AnimationState::apply`]).
 /// Continuous values blend; attachments, draw order and IK flags are discrete
-/// and take the incoming side from the first faded frame.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// and take the incoming side from the first faded frame. A fade that starts
+/// while another is running fades out of the pose last shown instead.
+#[derive(Debug, Clone, Default)]
 pub struct Track {
     current: Option<TrackEntry>,
     /// The entry being crossfaded out, if any.
@@ -152,6 +163,14 @@ pub struct Track {
     /// and every way a fade ends or starts (`end_fade`, `set_animation`,
     /// takeover) clears it, so each fade chooses its directions afresh.
     mix_dirs: Vec<f32>,
+    /// What this track's fade fades out from, when it interrupted an earlier
+    /// fade (see [`Track::begin_fade`]). `mixing_from` then only supplies the
+    /// outgoing entry's events. Dropped with the fade.
+    frozen: Option<Frozen>,
+    /// The pose after this track's mix on the last applied frame, before
+    /// constraints ran: what a fade that interrupts this one fades out from.
+    /// Only kept while the track is fading.
+    shown: Option<SkeletonPose>,
 }
 
 impl Track {
@@ -168,6 +187,33 @@ impl Track {
         self.mixing_from = None;
         self.mix_time = 0.0;
         self.mix_duration = 0.0;
+        self.mix_dirs.clear();
+        self.frozen = None;
+        self.shown = None;
+    }
+
+    /// Starts a fade out of `outgoing`, which is the entry that was playing.
+    ///
+    /// If an earlier fade is still running, the new one does not fade out of
+    /// `outgoing` but out of the pose last shown, held still; the earlier
+    /// fade's own outgoing entry is dropped. If that fade was never applied
+    /// there is no such pose, and the new fade fades out of what the earlier
+    /// one was fading out of, still playing. `outgoing` stays in `mixing_from`
+    /// either way, for its events. The caller sets the fade's clock.
+    fn begin_fade(&mut self, outgoing: TrackEntry) {
+        let running = self.mixing_from.is_some() && self.mix_alpha() < 1.0;
+        let frozen = if !running {
+            None
+        } else if let Some(shown) = self.shown.take() {
+            Some(Frozen::Pose(shown))
+        } else if self.frozen.is_some() {
+            self.frozen.take()
+        } else {
+            self.mixing_from.take().map(Frozen::Entry)
+        };
+        self.frozen = frozen;
+        self.shown = None;
+        self.mixing_from = Some(outgoing);
         self.mix_dirs.clear();
     }
 
@@ -242,10 +288,9 @@ impl AnimationState {
         let entry = TrackEntry { looping, speed, delay, mix_duration, ..TrackEntry::new(animation) };
         let t = self.track_mut(track);
         t.queue.clear();
-        t.mix_dirs.clear();
         if mix_duration > 0.0 {
             if let Some(outgoing) = t.current.take() {
-                t.mixing_from = Some(outgoing);
+                t.begin_fade(outgoing);
                 t.mix_time = 0.0;
                 t.mix_duration = mix_duration;
             }
@@ -311,7 +356,10 @@ impl AnimationState {
                 t.current = t.queue.pop_front();
                 t.end_fade();
             }
-            if t.mixing_from.as_ref().is_some_and(|e| e.animation == animation) {
+            let fading_out = |e: &TrackEntry| e.animation == animation;
+            if t.mixing_from.as_ref().is_some_and(fading_out)
+                || matches!(&t.frozen, Some(Frozen::Entry(e)) if fading_out(e))
+            {
                 t.end_fade();
             }
             t.queue.retain(|e| e.animation != animation);
@@ -350,6 +398,9 @@ impl AnimationState {
             // while it fades, rather than freezing on its last frame.
             if let Some(from) = &mut track.mixing_from {
                 advance(from, ir, dt * scale);
+            }
+            if let Some(Frozen::Entry(held)) = &mut track.frozen {
+                advance(held, ir, dt * scale);
             }
             if track.mixing_from.is_some() {
                 track.mix_time += dt * scale;
@@ -425,13 +476,15 @@ impl AnimationState {
                     next.last_time = if next.speed < 0.0 { start_time } else { 0.0 };
                 }
             }
-            // A takeover during a running crossfade replaces it outright (see
-            // `takeover`). The outgoing entry stays in `mixing_from` even when
-            // the overshoot already covers the whole fade (or the mix is zero),
-            // so its last event window fires on this frame; `update` clears it on
-            // the next step, and a full-weight mix shows only the incoming pose.
-            track.mixing_from = Some(outgoing);
-            track.mix_dirs.clear();
+            // A takeover during a running crossfade fades out of the pose last
+            // shown (see `Track::begin_fade`). The outgoing entry stays in
+            // `mixing_from` even when the overshoot already covers the whole fade
+            // (or the mix is zero), so its last event window fires on this
+            // frame; `update` clears it on the next step, and a full-weight mix
+            // shows only the incoming pose. The held pose is the last frame
+            // shown, so the pose during the new fade depends on when that frame
+            // was drawn, unlike everything else here.
+            track.begin_fade(outgoing);
             track.mix_time = over;
             track.mix_duration = next.mix_duration;
             track.current = Some(next);
@@ -484,7 +537,10 @@ impl AnimationState {
             // overshoot covered the whole mix) contributes only its last events.
             let faded = from.is_some() && mix_alpha < 1.0;
             if !faded {
-                self.tracks[track].mix_dirs.clear();
+                let t = &mut self.tracks[track];
+                t.mix_dirs.clear();
+                t.frozen = None;
+                t.shown = None;
                 if let Some((animation, time, last_time)) = from {
                     if let Some(a) = ir.animations.get(animation) {
                         collect_animation_events(pose, a, last_time, time, &mut self.events);
@@ -503,24 +559,61 @@ impl AnimationState {
             // Attachments, draw order and IK flags do not interpolate: they take
             // the incoming side from the first faded frame, so the outgoing
             // side's switches never show. Events are not mixed either: both
-            // sides fire their own, outgoing first (but see `final_window`). The copies are never
-            // world-updated, so nothing they could report is lost or repeated.
-            let mut outgoing = pose.clone();
-            let mut incoming = pose.clone();
-            if let Some((animation, time, last_time)) = from {
-                if let Some(a) = ir.animations.get(animation) {
-                    apply_animation(&mut outgoing, a, last_time, time, 1.0, blend, &mut self.events);
+            // sides fire their own, outgoing first (but see `final_window`).
+            // The copies are never world-updated, so nothing they could report
+            // is lost or repeated. A fade that interrupted another fades out of
+            // a held pose instead of a live outgoing animation; the interrupted
+            // entry still fires its events.
+            let frozen = self.tracks[track].frozen.take();
+            let live;
+            let outgoing: &SkeletonPose = match &frozen {
+                Some(Frozen::Pose(held_pose)) => {
+                    fire_events(pose, &ir, from, &mut self.events);
+                    held_pose
                 }
-            }
+                Some(Frozen::Entry(held)) => {
+                    let mut copy = pose.clone();
+                    if let Some(a) = ir.animations.get(held.animation) {
+                        let time = held.animation_time(a.duration);
+                        apply_animation(&mut copy, a, -1.0, time, 1.0, blend, &mut self.events);
+                    }
+                    fire_events(pose, &ir, from, &mut self.events);
+                    live = copy;
+                    &live
+                }
+                None => {
+                    let mut copy = pose.clone();
+                    if let Some((animation, time, last_time)) = from {
+                        if let Some(a) = ir.animations.get(animation) {
+                            apply_animation(&mut copy, a, last_time, time, 1.0, blend, &mut self.events);
+                        }
+                    }
+                    live = copy;
+                    &live
+                }
+            };
+            let mut incoming = pose.clone();
             if let Some((animation, time, last_time)) = current {
                 if let Some(a) = ir.animations.get(animation) {
                     apply_animation(&mut incoming, a, last_time, time, 1.0, blend, &mut self.events);
                 }
             }
-            pose.mix_from(&outgoing, &incoming, mix_alpha, &mut self.tracks[track].mix_dirs);
+            pose.mix_from(outgoing, &incoming, mix_alpha, &mut self.tracks[track].mix_dirs);
+            let t = &mut self.tracks[track];
+            t.frozen = frozen;
+            t.shown = Some(pose.clone());
         }
 
         pose.update_world_transforms();
+    }
+}
+
+/// Fires only the events of an outgoing entry's last window.
+fn fire_events(pose: &SkeletonPose, ir: &SpineIr, from: Option<(usize, f32, f32)>, events: &mut Vec<FiredEvent>) {
+    if let Some((animation, time, last_time)) = from {
+        if let Some(a) = ir.animations.get(animation) {
+            collect_animation_events(pose, a, last_time, time, events);
+        }
     }
 }
 
@@ -1858,18 +1951,19 @@ mod fade_tests {
         state.update(&ir, 0.5);
         state.apply(&mut pose);
         near(pose.bones[0].local.rotation, 89.5);
-        // Interrupt: y -> z is a 100 degree turn back. Had the 179 turn of the
-        // first fade been kept, the bone would swing the long way to 309.
+        // Interrupt: the new fade leaves the held 89.5 for z (79), a 10.5 degree
+        // turn back, 84.25 halfway. Had the 179 turn of the first fade been
+        // kept, the bone would swing the long way round.
         state.set_animation(0, index(&ir, "z"), true, 1.0, 0.0, 1.0);
         state.update(&ir, 0.5);
         state.apply(&mut pose);
-        near(pose.bones[0].local.rotation, 129.0);
+        near(pose.bones[0].local.rotation, 84.25);
         // Re-applying, with or without a zero step, changes nothing.
         state.update(&ir, 0.0);
         state.apply(&mut pose);
-        near(pose.bones[0].local.rotation, 129.0);
+        near(pose.bones[0].local.rotation, 84.25);
         state.apply(&mut pose);
-        near(pose.bones[0].local.rotation, 129.0);
+        near(pose.bones[0].local.rotation, 84.25);
     }
 
     #[test]
@@ -1931,7 +2025,7 @@ mod fade_tests {
         let mut ir = rig(vec![
             ("a", vec![rot(0, vec![key(0.0, 0.0)])]),
             ("b", vec![rot(0, vec![key(0.0, 179.0)])]),
-            ("c", vec![rot(0, vec![key(0.0, 79.0)])]),
+            ("c", vec![rot(0, vec![key(0.0, -80.0)])]),
         ]);
         for name in ["a", "b"] {
             let i = index(&ir, name);
@@ -1952,9 +2046,9 @@ mod fade_tests {
         state.update(&ir, 0.5);
         state.update(&ir, 0.4);
         state.apply(&mut pose);
-        // b holds 179, c is 79: a 100 degree turn back, 129 halfway. The old 179
-        // turn would have gone 260 the other way (309).
-        near(pose.bones[0].local.rotation, 129.0);
+        // The fade leaves the held 17.9 for c (-80): a 97.9 degree turn back, so
+        // -31.05 halfway. The old 179 turn would have gone 262.1 the other way.
+        near(pose.bones[0].local.rotation, -31.05);
     }
 
     #[test]
@@ -1992,14 +2086,17 @@ mod fade_tests {
         state.apply(&mut pose);
         near(pose.bones[0].local.rotation, 89.5);
         near(pose.bones[1].local.rotation, -89.5);
-        // Both tracks start a new fade: each turns the short way (100 back) from
-        // scratch, one the opposite way to the other.
+        // Both tracks start a new fade out of their held 89.5 and -89.5: each turns
+        // the short way (10.5 back) from scratch, one opposite to the other.
         state.set_animation(1, index(&ir, "lo0"), true, 1.0, 0.0, 1.0);
         state.set_animation(2, index(&ir, "lo1"), true, 1.0, 0.0, 1.0);
         state.update(&ir, 0.5);
         state.apply(&mut pose);
-        near(pose.bones[0].local.rotation, 129.0);
-        near(pose.bones[1].local.rotation, -129.0);
+        // Track 1 alone would show 84.25 on bone 0, but track 2's held pose also
+        // holds bone 0 at the 89.5 it was last shown at, and eases to track 1's
+        // live value over its own fade: (89.5 + 84.25) / 2.
+        near(pose.bones[0].local.rotation, 86.875);
+        near(pose.bones[1].local.rotation, -84.25);
     }
 
     #[test]
@@ -2105,5 +2202,341 @@ mod fade_tests {
         state.update(&ir, 0.25);
         state.apply(&mut pose);
         assert!(state.events.is_empty());
+    }
+
+    // ---- a fade interrupted by another
+
+    fn hold(name: &str, bone: u16, v: f32) -> (&str, Vec<Timeline>) {
+        (name, vec![rot(bone, vec![key(0.0, v)])])
+    }
+
+    fn rotation(state: &mut AnimationState, pose: &mut SkeletonPose, bone: usize) -> f32 {
+        state.apply(pose);
+        pose.bones[bone].local.rotation
+    }
+
+    #[test]
+    fn a_fade_interrupted_by_another_continues_from_the_pose_last_shown() {
+        let ir = rig(vec![hold("a", 0, 60.0), hold("b", 0, 0.0), hold("c", 0, 0.0)]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        // Two frames of the running fade before the interruption: the held pose
+        // is the last one shown, not the first.
+        state.update(&ir, 0.25);
+        near(rotation(&mut state, &mut pose, 0), 45.0);
+        state.update(&ir, 0.25);
+        near(rotation(&mut state, &mut pose, 0), 30.0);
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        // The interrupting frame (dt 0) still shows 30, and shows it again.
+        near(rotation(&mut state, &mut pose, 0), 30.0);
+        near(rotation(&mut state, &mut pose, 0), 30.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 15.0);
+        near(rotation(&mut state, &mut pose, 0), 15.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 0.0);
+        let track = state.track(0).unwrap();
+        assert!(track.mixing_from.is_none() && track.frozen.is_none() && track.shown.is_none());
+    }
+
+    /// a (60) fades into the one-shot b (0, 0.5 s long, an event at 0.4) over 1 s,
+    /// with c (10) queued behind b; the last frame shown is at 0.25 s: 45.
+    fn queued_takeover(then: f32) -> (AnimationState, SkeletonPose, Arc<SpineIr>) {
+        let mut ir =
+            rig(vec![hold("a", 0, 60.0), ("b", vec![rot(0, vec![key(0.0, 0.0)]), ev(1, 0.4)]), hold("c", 0, 10.0)]);
+        let b = index(&ir, "b");
+        if let Some(ir) = Arc::get_mut(&mut ir) {
+            ir.animations[b].duration = 0.5;
+        }
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, b, false, 1.0, 0.0, 1.0);
+        state.add_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.25);
+        near(rotation(&mut state, &mut pose, 0), 45.0);
+        // b ends at 0.5, in the middle of the a -> b fade, and c takes over.
+        state.update(&ir, then);
+        (state, pose, ir)
+    }
+
+    #[test]
+    fn a_queued_takeover_during_a_fade_fades_out_of_the_pose_last_shown() {
+        // No overshoot: the takeover lands exactly on the end of the step. The
+        // first frame after it shows 45, the pose last shown (at 0.25 s), held
+        // still: not 30, which a live a -> b mix would give at 0.5 s, and not
+        // b's 0.
+        let (mut state, mut pose, ir) = queued_takeover(0.25);
+        near(rotation(&mut state, &mut pose, 0), 45.0);
+        // The interrupted entry's last window fires once, on that frame only.
+        let names: Vec<_> = state.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["in"]);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 27.5);
+        assert!(state.events.is_empty());
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 10.0);
+
+        // With 0.125 s of overshoot the new fade is already 0.125 along: the
+        // held 45 toward c's 10 is 40.625.
+        let (mut state, mut pose, ir) = queued_takeover(0.375);
+        near(rotation(&mut state, &mut pose, 0), 40.625);
+        let names: Vec<_> = state.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["in"]);
+        state.update(&ir, 0.875);
+        near(rotation(&mut state, &mut pose, 0), 10.0);
+    }
+
+    #[test]
+    fn two_switches_with_no_frame_between_fade_out_of_the_first_animation_live() {
+        // a turns 10 deg/s. b was never shown, so c fades out of a, which keeps
+        // playing: a is at 1.5 s (15) halfway, and c (0) gives 7.5, where fading
+        // out of b (100) would give 50.
+        let ir = rig(vec![
+            ("a", vec![rot(0, vec![key(0.0, 0.0), key(4.0, 40.0)]), ev(0, 1.2)]),
+            ("b", vec![rot(0, vec![key(0.0, 100.0)]), ev(1, 0.3)]),
+            hold("c", 0, 0.0),
+            hold("d", 0, 0.0),
+        ]);
+        let build = || {
+            let mut pose = SkeletonPose::new(ir.clone());
+            let mut state = AnimationState::new();
+            state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+            state.update(&ir, 1.0);
+            near(rotation(&mut state, &mut pose, 0), 10.0);
+            state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+            state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+            (state, pose)
+        };
+        let (mut state, mut pose) = build();
+        near(rotation(&mut state, &mut pose, 0), 10.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 7.5);
+        // A third switch with still no frame between keeps fading out of a.
+        let (mut state, mut pose) = build();
+        state.set_animation(0, index(&ir, "d"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 7.5);
+        let (mut state, mut pose) = build();
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 7.5);
+        // The held side fires nothing (a's 1.2 s event is inside its window); the
+        // interrupted entry b still fires its own.
+        let names: Vec<_> = state.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["in"]);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 0.0);
+        // Stopping the entry that is being faded out of ends the fade.
+        let (mut state, mut pose) = build();
+        state.update(&ir, 0.25);
+        state.stop_animation(index(&ir, "a"));
+        near(rotation(&mut state, &mut pose, 0), 0.0);
+    }
+
+    #[test]
+    fn a_switch_after_a_queued_cut_leaves_from_the_cut_animation() {
+        // b (a one-shot, 0.5 s) ends inside the a -> b fade and the queued c (20)
+        // takes over with no mix. Picking d (100) before the next update fades
+        // out of c, not out of the 45 last shown of the older fade.
+        let mut ir = rig(vec![hold("a", 0, 60.0), hold("b", 0, 0.0), hold("c", 0, 20.0), hold("d", 0, 100.0)]);
+        let b = index(&ir, "b");
+        if let Some(ir) = Arc::get_mut(&mut ir) {
+            ir.animations[b].duration = 0.5;
+        }
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, b, false, 1.0, 0.0, 1.0);
+        state.add_animation(0, index(&ir, "c"), true, 1.0, 0.0, 0.0);
+        state.update(&ir, 0.25);
+        near(rotation(&mut state, &mut pose, 0), 45.0);
+        state.update(&ir, 0.25);
+        state.set_animation(0, index(&ir, "d"), true, 1.0, 0.0, 1.0);
+        near(rotation(&mut state, &mut pose, 0), 20.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 60.0);
+    }
+
+    #[test]
+    fn a_held_entry_with_an_unknown_animation_contributes_nothing_but_the_track_still_plays() {
+        let ir = rig(vec![hold("b", 0, 0.0), hold("c", 0, 40.0)]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        // The first entry names no animation; it ends up as the held entry.
+        state.set_animation(0, 99, true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 20.0);
+    }
+
+    #[test]
+    fn a_third_interruption_continues_from_the_second_fades_pose() {
+        let ir = rig(vec![hold("a", 0, 60.0), hold("b", 0, 0.0), hold("c", 0, 90.0), hold("d", 0, 0.0)]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 30.0);
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 60.0);
+        state.set_animation(0, index(&ir, "d"), true, 1.0, 0.0, 1.0);
+        near(rotation(&mut state, &mut pose, 0), 60.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 30.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 0.0);
+    }
+
+    #[test]
+    fn the_held_pose_turns_the_short_way_to_the_new_animation() {
+        let ir = rig(vec![hold("a", 0, 160.0), hold("b", 0, 180.0), hold("c", 0, -170.0)]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 0), 170.0);
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        // 170 -> -170 is a 20 degree turn: 180 halfway.
+        same_angle(rotation(&mut state, &mut pose, 0), 180.0);
+    }
+
+    #[test]
+    fn deform_colour_and_constraint_mixes_come_from_the_held_pose() {
+        let ir = rig(vec![("a", outgoing_only()), ("b", vec![]), ("c", vec![])]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        check_outgoing_only(&pose, 0.5);
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.apply(&mut pose);
+        check_outgoing_only(&pose, 0.5);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        check_outgoing_only(&pose, 0.25);
+    }
+
+    #[test]
+    fn the_deform_rule_uses_the_held_poses_attachment() {
+        let deform = |attachment: u32, v: f32| Timeline::Deform {
+            slot: SlotId(0),
+            skin: a2d_core::ir::ids::SkinId(0),
+            attachment: AttachmentId(attachment),
+            keys: vec![DeformKey { time: 0.0, offset: 0, values: vec![v; 4], interp: Interpolation::Linear }],
+        };
+        let switch_b = Timeline::SlotAttachment {
+            slot: SlotId(0),
+            keys: vec![AttachmentKey { time: 0.0, name: Some("b".into()) }],
+        };
+        // Held: "a" shown with a deform of 1 (2 halfway to b, which is empty).
+        let ir = rig(vec![("a", vec![deform(0, 2.0)]), ("b", vec![]), ("c", vec![switch_b, deform(1, 8.0)])]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.slots[0].deform[0], 1.0);
+        // c shows "b": the held deform on "a" counts as zero, so halfway is 4.
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        assert_eq!(pose.slots[0].attachment, Some(AttachmentId(1)));
+        near(pose.slots[0].deform[0], 4.0);
+    }
+
+    #[test]
+    fn a_constrained_bone_is_not_constrained_twice() {
+        // The transform constraint adds half of the target's 40 degrees to bone 2.
+        let mut ir = rig(vec![hold("a", 1, 40.0), hold("b", 1, 40.0), hold("c", 1, 40.0)]);
+        if let Some(ir) = Arc::get_mut(&mut ir) {
+            let c = &mut ir.transform_constraints[0];
+            (c.relative, c.local, c.mix_rotate) = (true, true, 0.5);
+        }
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(0, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 2), 20.0);
+        state.set_animation(0, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        near(rotation(&mut state, &mut pose, 2), 20.0);
+        state.update(&ir, 0.5);
+        near(rotation(&mut state, &mut pose, 2), 20.0);
+    }
+
+    #[test]
+    fn an_interrupted_fade_on_a_higher_track_holds_what_the_lower_track_showed() {
+        // Track 0 turns bone 1 at 10 deg/s and nothing above keys it. The held
+        // pose of track 1 holds bone 1 at the 5 it showed when interrupted, and
+        // eases to the live lower track over the new fade: 7.5 halfway (live
+        // would be 10), 15 once the fade is over. Bone 0 is track 1's own: 15.
+        let ir = rig(vec![
+            ("low", vec![rot(1, vec![key(0.0, 0.0), key(4.0, 40.0)])]),
+            hold("a", 0, 60.0),
+            hold("b", 0, 0.0),
+            hold("c", 0, 0.0),
+        ]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "low"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "a"), true, 1.0, 0.0, 0.0);
+        state.set_animation(1, index(&ir, "b"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 30.0);
+        near(pose.bones[1].local.rotation, 5.0);
+        state.set_animation(1, index(&ir, "c"), true, 1.0, 0.0, 1.0);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 15.0);
+        near(pose.bones[1].local.rotation, 7.5);
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        near(pose.bones[0].local.rotation, 0.0);
+        near(pose.bones[1].local.rotation, 15.0);
+    }
+
+    #[test]
+    fn ending_an_interrupting_fade_early_leaves_nothing_behind() {
+        let ir = rig(vec![hold("a", 0, 60.0), hold("b", 0, 0.0), hold("c", 0, 20.0), hold("d", 0, 40.0)]);
+        let (a, b, c, d) = (index(&ir, "a"), index(&ir, "b"), index(&ir, "c"), index(&ir, "d"));
+        // Halfway through c's fade out of the held 30 (a -> b at 0.5): 25.
+        let halfway = || {
+            let mut pose = SkeletonPose::new(ir.clone());
+            let mut state = AnimationState::new();
+            state.set_animation(0, a, true, 1.0, 0.0, 0.0);
+            state.set_animation(0, b, true, 1.0, 0.0, 1.0);
+            state.add_animation(0, d, true, 1.0, 0.0, 0.0);
+            state.update(&ir, 0.5);
+            state.apply(&mut pose);
+            state.set_animation(0, c, true, 1.0, 0.0, 1.0);
+            state.add_animation(0, d, true, 1.0, 0.0, 0.0);
+            state.update(&ir, 0.5);
+            (state, pose)
+        };
+        let (mut state, mut pose) = halfway();
+        near(rotation(&mut state, &mut pose, 0), 25.0);
+        let (mut state, mut pose) = halfway();
+        state.seek(0, 0.0);
+        near(rotation(&mut state, &mut pose, 0), 20.0);
+        let (mut state, mut pose) = halfway();
+        state.stop_animation(b);
+        near(rotation(&mut state, &mut pose, 0), 20.0);
+        let (mut state, mut pose) = halfway();
+        state.stop_animation(c);
+        near(rotation(&mut state, &mut pose, 0), 40.0);
+        let (mut state, mut pose) = halfway();
+        state.set_animation(0, d, true, 1.0, 0.0, 0.0);
+        near(rotation(&mut state, &mut pose, 0), 40.0);
     }
 }
