@@ -12,6 +12,7 @@ use a2d_core::ir::spine::{
     AttachmentKind, BoneLocal, ConstraintKind, PathConstraint, PathPositionMode, PathRotateMode, PathSpacingMode,
     SpineIr, TransformConstraint, TransformInherit, VertexData, DEFAULT_SKIN,
 };
+use a2d_core::math::lerp;
 use a2d_core::{Affine2, Degradation, LoadReport, Rgb, Rgba, Vec2};
 
 /// Per-bone pose: the applied local transform plus the derived world transform.
@@ -336,6 +337,80 @@ impl SkeletonPose {
         let resolved = name.and_then(|n| self.ir.resolve_attachment(self.skin, slot, n));
         if let Some(s) = self.slots.get_mut(slot.index()) {
             s.attachment = resolved;
+        }
+    }
+
+    /// Overwrites every animated value with the mix of `from` (the outgoing
+    /// animation posed on its own) and `to` (the incoming one), `w` of the way
+    /// from `from` to `to`. Both were posed from the same base this pose holds.
+    ///
+    /// Continuous values lerp; the rest follow `to` at once. Rotation takes the
+    /// shorter way round, chosen on the first mixed frame and then held: `dirs`
+    /// keeps, per bone, the signed turn from `from` to `to` last used, and each
+    /// frame picks the equivalent turn closest to it, so a pair that drifts past
+    /// half a turn apart keeps going the same way instead of flipping. `dirs`
+    /// must be empty at the start of a fade. The skeleton's own position, scale
+    /// and skin, and the reported degradations, are left alone.
+    pub(crate) fn mix_from(&mut self, from: &SkeletonPose, to: &SkeletonPose, w: f32, dirs: &mut Vec<f32>) {
+        dirs.resize(self.bones.len(), 0.0);
+        for (i, bone) in self.bones.iter_mut().enumerate() {
+            let (Some(a), Some(b)) = (from.bones.get(i), to.bones.get(i)) else { continue };
+            let (a, b) = (&a.local, &b.local);
+            let reference = dirs[i];
+            let d = reference + wrap_degrees(b.rotation - a.rotation - reference);
+            // A non-finite sample must not poison the held direction.
+            if d.is_finite() {
+                dirs[i] = d;
+            }
+            bone.local.rotation = a.rotation + d * w;
+            bone.local.position = a.position.lerp(b.position, w);
+            bone.local.shear = a.shear.lerp(b.shear, w);
+            // The incoming sign is taken at once, so a flip never shrinks
+            // through zero.
+            let flip = |a: f32, b: f32| if a * b < 0.0 { -a } else { a };
+            bone.local.scale = Vec2::new(
+                lerp(flip(a.scale.x, b.scale.x), b.scale.x, w),
+                lerp(flip(a.scale.y, b.scale.y), b.scale.y, w),
+            );
+        }
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            let (Some(a), Some(b)) = (from.slots.get(i), to.slots.get(i)) else { continue };
+            slot.color = a.color.lerp(b.color, w);
+            slot.dark_color = match (a.dark_color, b.dark_color) {
+                (None, None) => None,
+                (x, y) => Some(x.unwrap_or(Rgb::BLACK).lerp(y.unwrap_or(Rgb::BLACK), w)),
+            };
+            slot.attachment = b.attachment;
+            // A deform only means something on its own attachment, so when the
+            // two sides show different ones the outgoing deform counts as zeros.
+            let same = a.attachment == b.attachment;
+            let len = if same { a.deform.len().max(b.deform.len()) } else { b.deform.len() };
+            slot.deform.clear();
+            slot.deform.extend((0..len).map(|v| {
+                let x = if same { a.deform.get(v).copied().unwrap_or(0.0) } else { 0.0 };
+                lerp(x, b.deform.get(v).copied().unwrap_or(0.0), w)
+            }));
+        }
+        self.draw_order.clone_from(&to.draw_order);
+        for ((p, a), b) in self.ik.iter_mut().zip(&from.ik).zip(&to.ik) {
+            p.mix = lerp(a.mix, b.mix, w);
+            p.softness = lerp(a.softness, b.softness, w);
+            (p.bend_positive, p.compress, p.stretch) = (b.bend_positive, b.compress, b.stretch);
+        }
+        for ((p, a), b) in self.transform.iter_mut().zip(&from.transform).zip(&to.transform) {
+            p.mix_rotate = lerp(a.mix_rotate, b.mix_rotate, w);
+            p.mix_x = lerp(a.mix_x, b.mix_x, w);
+            p.mix_y = lerp(a.mix_y, b.mix_y, w);
+            p.mix_scale_x = lerp(a.mix_scale_x, b.mix_scale_x, w);
+            p.mix_scale_y = lerp(a.mix_scale_y, b.mix_scale_y, w);
+            p.mix_shear_y = lerp(a.mix_shear_y, b.mix_shear_y, w);
+        }
+        for ((p, a), b) in self.path.iter_mut().zip(&from.path).zip(&to.path) {
+            p.position = lerp(a.position, b.position, w);
+            p.spacing = lerp(a.spacing, b.spacing, w);
+            p.mix_rotate = lerp(a.mix_rotate, b.mix_rotate, w);
+            p.mix_x = lerp(a.mix_x, b.mix_x, w);
+            p.mix_y = lerp(a.mix_y, b.mix_y, w);
         }
     }
 
