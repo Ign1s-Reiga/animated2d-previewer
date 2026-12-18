@@ -15,6 +15,9 @@ pub mod math;
 pub mod model;
 pub mod render;
 pub mod report;
+/// Test-only corruption sweep, for the decoders' tests (`testing` feature).
+#[cfg(any(test, feature = "testing"))]
+pub mod sweep;
 
 pub use error::{DecodeError, ModelKind, RuntimeError};
 pub use math::{Aabb, Affine2, Bezier, Interpolation, Rgb, Rgba, Vec2};

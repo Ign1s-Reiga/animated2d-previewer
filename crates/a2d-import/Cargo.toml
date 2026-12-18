@@ -18,4 +18,5 @@ a2d-pack.workspace = true
 png = "0.18"
 
 [dev-dependencies]
+a2d-core = { workspace = true, features = ["testing"] }
 a2d-unity = { workspace = true, features = ["testing"] }

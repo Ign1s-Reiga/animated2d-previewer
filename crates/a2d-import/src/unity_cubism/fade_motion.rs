@@ -536,4 +536,15 @@ pub(super) mod tests {
         assert!(package.encode_model().is_ok());
         assert_eq!(package.manifest.animations.len(), 3);
     }
+
+    #[test]
+    fn corruption_sweep_fade_motion_body_never_panics() {
+        let bytes = body(&sample(), true);
+        assert!(decode_bytes(&bytes).is_ok(), "baseline must decode");
+        a2d_core::sweep::sweep("unity_cubism fade motion body", &bytes, |b| {
+            if let Ok(fade) = decode_bytes(b) {
+                let _ = to_motion(&fade, "m".into(), &mut LoadReport::new());
+            }
+        });
+    }
 }

@@ -197,4 +197,25 @@ mod tests {
         assert_eq!(textures.len(), 1);
         assert_eq!(textures[0].rgba, vec![1, 2, 3, 4]);
     }
+
+    #[test]
+    fn corruption_sweep_bundle_and_texture_readers_never_panic() {
+        let bytes = BundleBuilder::new().text_asset("a.skel", b"xyz").texture("page", 2, 2, &[7; 16]).build();
+        assert!(Bundle::parse(&bytes).is_ok(), "baseline must parse");
+        a2d_core::sweep::sweep("unity bundle", &bytes, |b| {
+            let Ok(bundle) = Bundle::parse(b) else { return };
+            for node in &bundle.nodes {
+                let Ok(data) = bundle.node_data(node) else { continue };
+                let Ok(file) = SerializedFile::parse(data) else { continue };
+                let _ = Inventory::build(&file);
+                let _ = read_textures(&file);
+            }
+        });
+        let serialized = BundleBuilder::new().texture("page", 2, 2, &[7; 16]).serialized_file();
+        a2d_core::sweep::sweep("unity serialized file + textures", &serialized, |b| {
+            if let Ok(file) = SerializedFile::parse(b) {
+                let _ = read_textures(&file);
+            }
+        });
+    }
 }

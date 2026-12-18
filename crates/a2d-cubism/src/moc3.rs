@@ -3010,4 +3010,20 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn corruption_sweep_moc3_never_panics() {
+        let variants = [
+            ("plain", Builder::new().build()),
+            ("two axis", Builder::new().two_axis().build()),
+            ("glued", Builder::new().glued(&[1.0; 3]).build()),
+            ("repeating", Builder::new().repeating(&[1]).build()),
+        ];
+        for (name, bytes) in variants {
+            assert!(Moc3::parse(&bytes).is_ok(), "{name}: baseline must parse");
+            a2d_core::sweep::sweep(&format!("moc3 {name}"), &bytes, |b| {
+                let _ = Moc3::parse(b);
+            });
+        }
+    }
 }

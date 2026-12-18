@@ -1837,4 +1837,34 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("skin index 1 out of range (1 available)"), "{err}");
     }
+
+    #[test]
+    fn corruption_sweep_v4_binary_never_panics() {
+        let rotate = fixture(|w| {
+            w.varint(0).varint(1).varint(0).varint(1);
+            w.u8(BONE_ROTATE).varint(2).varint(1);
+            w.f32(0.0).f32(0.0).f32(1.0).f32(90.0);
+            w.u8(CURVE_BEZIER);
+            w.f32(0.25).f32(22.5).f32(0.75).f32(67.5);
+            for _ in 0..6 {
+                w.varint(0);
+            }
+        });
+        let variants = [
+            ("empty animation", fixture(empty_animation)),
+            ("rotate animation", rotate),
+            // Two meshes in named skins and a deform timeline.
+            ("meshes and deform", empty_default_skin_fixture(1)),
+        ];
+        for (name, bytes) in variants {
+            let mut report = LoadReport::new();
+            assert!(
+                crate::decode_skeleton(&bytes, Atlas::default(), &mut report).is_ok(),
+                "{name}: baseline must decode"
+            );
+            a2d_core::sweep::sweep(&format!("spine v4 binary, {name}"), &bytes, |b| {
+                let _ = crate::decode_skeleton(b, Atlas::default(), &mut LoadReport::new());
+            });
+        }
+    }
 }
