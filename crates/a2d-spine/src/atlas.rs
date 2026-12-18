@@ -511,4 +511,19 @@ rotate: 90\n";
         let (atlas, _) = parse_atlas(text).unwrap();
         assert!(atlas.find("body/torso/front").is_some());
     }
+
+    #[test]
+    fn corruption_sweep_atlas_never_panics() {
+        for (name, text) in [("legacy", LEGACY), ("modern", MODERN)] {
+            assert!(parse_atlas(text).is_ok(), "{name}: baseline must parse");
+            let ok = std::cell::Cell::new(0usize);
+            // Printable-ASCII edits stay valid UTF-8, so every case reaches `parse_atlas`.
+            let cases = a2d_core::sweep::sweep_text(&format!("atlas {name}"), text.as_bytes(), |b| {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    ok.set(ok.get() + usize::from(parse_atlas(s).is_ok()));
+                }
+            });
+            println!("atlas {name}: {cases} cases, {} parsed Ok", ok.get());
+        }
+    }
 }

@@ -9,3 +9,7 @@ description = "Animated2D core: IR types, math, shared model trait, errors."
 
 [dependencies]
 thiserror.workspace = true
+
+[features]
+# Test helpers for other crates' tests; enabled from their dev-dependencies.
+testing = []

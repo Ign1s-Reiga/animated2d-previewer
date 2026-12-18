@@ -11,3 +11,6 @@ description = "Read and write the .a2dpack internal package format."
 a2d-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+a2d-core = { workspace = true, features = ["testing"] }

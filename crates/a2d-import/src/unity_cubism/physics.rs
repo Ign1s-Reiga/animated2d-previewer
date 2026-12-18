@@ -630,4 +630,15 @@ pub(super) mod tests {
         let physics = to_physics(&sample(), &mut LoadReport::new()).unwrap();
         assert!(physics.groups[1].outputs.is_empty());
     }
+
+    #[test]
+    fn corruption_sweep_physics_body_never_panics() {
+        let bytes = body(&sample(), false);
+        assert!(decode_bytes(&bytes).is_ok(), "baseline must decode");
+        a2d_core::sweep::sweep("unity_cubism physics body", &bytes, |b| {
+            if let Ok(raw) = decode_bytes(b) {
+                let _ = to_physics(&raw, &mut LoadReport::new());
+            }
+        });
+    }
 }

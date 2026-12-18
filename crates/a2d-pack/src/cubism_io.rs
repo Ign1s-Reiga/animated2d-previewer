@@ -2690,4 +2690,24 @@ mod tests {
         let notes: String = old.validate().warnings().iter().map(|w| w.to_string()).collect();
         assert!(!notes.to_lowercase().contains("hit"), "{notes}");
     }
+
+    #[test]
+    fn corruption_sweep_cubism_model_bin_never_panics() {
+        let models = [
+            ("base", model()),
+            ("motions", with_motions()),
+            ("glue", with_glue()),
+            ("physics", with_physics()),
+            ("handovers", with_handovers()),
+            ("look", with_look()),
+            ("hit areas", with_hit_areas()),
+        ];
+        for (name, ir) in models {
+            let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();
+            assert!(crate::Package::decode_model(&full).is_ok(), "{name}: baseline must decode");
+            a2d_core::sweep::sweep(&format!("a2dpack cubism model.bin, {name}"), &full, |b| {
+                let _ = crate::Package::decode_model(b);
+            });
+        }
+    }
 }

@@ -525,6 +525,10 @@ mod tests {
     /// `(path_id, type_index, bytes)` objects into a version-17 file with no
     /// type tree. Type 0 is GameObject, 1 MonoScript, 2 MonoBehaviour, 3 Transform, 4 Animator, 5 RectTransform.
     fn build(objects: &[(i64, usize, Vec<u8>)]) -> SerializedFile {
+        SerializedFile::parse(&build_bytes(objects)).expect("the synthetic file should parse")
+    }
+
+    fn build_bytes(objects: &[(i64, usize, Vec<u8>)]) -> Vec<u8> {
         // The 20-byte header is a multiple of four, so alignment inside the
         // metadata is the same as alignment from the start of the file.
         let mut meta = Vec::new();
@@ -564,7 +568,7 @@ mod tests {
         file.extend_from_slice(&[0, 0, 0, 0]); // little-endian, reserved
         file.extend_from_slice(&meta);
         file.extend_from_slice(&data);
-        SerializedFile::parse(&file).expect("the synthetic file should parse")
+        file
     }
 
     fn game_object(name: &str) -> Vec<u8> {
@@ -751,5 +755,28 @@ mod tests {
         let bad = build(&[(10, 0, go(&[11], "Root")), (11, 3, long), (99, 4, animator(10, 1))]);
         assert!(animator_hierarchy_paths(&bad).is_err());
         assert!(animator_hierarchy_paths(&one(&[], 0, 2, vec![])).is_err());
+    }
+
+    #[test]
+    fn corruption_sweep_serialized_file_readers_never_panic() {
+        let bytes = build_bytes(&[
+            (10, 0, game_object("Owner")),
+            (20, 1, mono_script("Thing")),
+            (30, 2, behaviour((0, 10), 20, "b1")),
+            (31, 2, behaviour((0, 99), 20, "dangling")),
+        ]);
+        assert!(SerializedFile::parse(&bytes).is_ok(), "baseline must parse");
+        a2d_core::sweep::sweep("unity serialized file + object readers", &bytes, |b| {
+            let Ok(file) = SerializedFile::parse(b) else { return };
+            let _ = Inventory::build(&file);
+            let _ = animator_hierarchy_paths(&file);
+            for o in &file.objects {
+                let _ = file.object_data(o);
+                let _ = read_name(&file, o);
+                let _ = behaviour_body(&file, o);
+                let _ = behaviour_owner_name(&file, o);
+                let _ = behaviour_owner_id(&file, o);
+            }
+        });
     }
 }

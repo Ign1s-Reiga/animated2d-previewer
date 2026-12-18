@@ -10,3 +10,6 @@ description = "Spine version detection, decoders and normalization into the Gene
 [dependencies]
 a2d-core.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+a2d-core = { workspace = true, features = ["testing"] }

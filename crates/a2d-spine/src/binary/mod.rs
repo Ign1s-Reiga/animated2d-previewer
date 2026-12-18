@@ -144,7 +144,7 @@ pub(crate) mod writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::writer::SkelWriter;
     use super::*;
     use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
@@ -159,7 +159,7 @@ mod tests {
     }
 
     /// Builds a Spine 3.8 skeleton covering every construct the decoder handles.
-    fn fixture(nonessential: bool) -> Vec<u8> {
+    pub(crate) fn fixture(nonessential: bool) -> Vec<u8> {
         fixture_with(nonessential, write_idle_animation)
     }
 
@@ -878,5 +878,19 @@ mod tests {
         let err = decode_empty_default(2).unwrap_err();
         assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
         assert!(err.to_string().contains("skin index 2 out of range (2 available)"), "{err}");
+    }
+
+    #[test]
+    fn corruption_sweep_v3_binary_never_panics() {
+        let full = fixture(true);
+        let mut report = LoadReport::new();
+        assert!(crate::decode_skeleton(&full, Atlas::default(), &mut report).is_ok(), "baseline must decode");
+        a2d_core::sweep::sweep("spine v3 binary", &full, |b| {
+            let _ = crate::decode_skeleton(b, Atlas::default(), &mut LoadReport::new());
+        });
+        let essential = fixture(false);
+        a2d_core::sweep::sweep("spine v3 binary (essential)", &essential, |b| {
+            let _ = crate::decode_skeleton(b, Atlas::default(), &mut LoadReport::new());
+        });
     }
 }

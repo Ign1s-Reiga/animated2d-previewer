@@ -992,4 +992,20 @@ mod tests {
         package.manifest.import_warnings.clear();
         assert!(package.validate().is_empty());
     }
+
+    #[test]
+    fn corruption_sweep_spine_model_bin_and_manifest_never_panic() {
+        let package = Package::from_spine(rich_ir(), "Hero");
+        let full = package.encode_model().unwrap();
+        assert!(Package::decode_model(&full).is_ok(), "baseline must decode");
+        a2d_core::sweep::sweep("a2dpack spine model.bin", &full, |b| {
+            let _ = Package::decode_model(b);
+        });
+        let json = package.manifest.to_json().unwrap();
+        a2d_core::sweep::sweep_text("a2dpack manifest.json", json.as_bytes(), |b| {
+            if let Ok(s) = std::str::from_utf8(b) {
+                let _ = Manifest::from_json(s);
+            }
+        });
+    }
 }

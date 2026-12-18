@@ -451,4 +451,16 @@ mod tests {
         let json = r#"{"bones":[{"name":"spine"}],"skeleton":{"spine":"3.8.99"}}"#;
         assert_eq!(detect(json.as_bytes()).unwrap().version, SpineVersion::new(3, 8, 99));
     }
+
+    #[test]
+    fn corruption_sweep_detect_never_panics() {
+        let json: &[u8] = br#"{"skeleton":{"spine":"4.1.23","hash":"abc"},"bones":[{"name":"root"}]}"#;
+        let v3 = crate::binary::tests::fixture(true);
+        for (name, bytes) in [("json", json), ("v3 binary", &v3[..])] {
+            assert!(detect(bytes).is_ok(), "{name}: baseline must detect");
+            a2d_core::sweep::sweep(&format!("detect {name}"), bytes, |b| {
+                let _ = detect(b);
+            });
+        }
+    }
 }

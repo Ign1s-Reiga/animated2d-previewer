@@ -1023,4 +1023,16 @@ mod tests {
         assert_eq!(animator_controller_pptr(&w.0).unwrap(), PPtr { file_index: 0, path_id: 77 });
         assert!(animator_controller_pptr(&w.0[..30]).is_err());
     }
+
+    #[test]
+    fn corruption_sweep_animator_controller_never_panics() {
+        let bytes = good();
+        assert!(AnimatorController::parse(&bytes).is_ok(), "baseline must parse");
+        a2d_core::sweep::sweep("unity AnimatorController", &bytes, |b| {
+            if let Ok(c) = AnimatorController::parse(b) {
+                let _ = c.unresolved_references();
+            }
+            let _ = animator_controller_pptr(b);
+        });
+    }
 }

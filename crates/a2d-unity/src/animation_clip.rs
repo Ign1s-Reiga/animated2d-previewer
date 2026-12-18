@@ -792,4 +792,13 @@ mod tests {
         frames[0].0 = f32::NAN;
         fails(Spec { stream: frames_to_bytes(&frames), ..good() }, "sentinel");
     }
+
+    #[test]
+    fn corruption_sweep_animation_clip_never_panics() {
+        let bytes = write(&good());
+        assert!(AnimationClip::parse(&bytes).is_ok(), "baseline must parse");
+        a2d_core::sweep::sweep("unity AnimationClip", &bytes, |b| {
+            let _ = AnimationClip::parse(b);
+        });
+    }
 }

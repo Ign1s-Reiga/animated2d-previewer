@@ -793,4 +793,209 @@ mod tests {
         assert!(ir.animation_by_name("idle").is_some());
         assert!(report.is_empty(), "{report}");
     }
+
+    // --- Corruption sweeps. ---
+
+    use a2d_core::sweep::{check_cases, sweep, sweep_text, Xorshift};
+    use std::cell::Cell;
+
+    /// A 3.x-style skeleton: object-form skins, one IK constraint, a mesh.
+    fn rich_3x() -> Vec<u8> {
+        skeleton(
+            r#""bones":[{"name":"root"},{"name":"arm","parent":"root","x":5,"rotation":10,"length":20}],
+               "slots":[{"name":"body","bone":"root","attachment":"torso","color":"ffffffff"},
+                        {"name":"hand","bone":"arm","attachment":"m"}],
+               "ik":[{"name":"ik1","bones":["arm"],"target":"root","mix":1}],
+               "skins":{"default":{"body":{"torso":{"width":10,"height":10}},
+                 "hand":{"m":{"type":"mesh","uvs":[0,0,1,0,1,1],"triangles":[0,1,2],"vertices":[0,0,1,0,1,1],"hull":3}}}},
+               "events":{"hit":{"int":1}},
+               "animations":{"idle":{"bones":{"arm":{"rotate":[{"time":0,"angle":0,"curve":[0.25,0,0.75,10]},{"time":1,"angle":10}],
+                 "translate":[{"time":0,"x":0,"y":0},{"time":1,"x":5,"y":5}]}},
+                 "slots":{"body":{"color":[{"time":0,"color":"ffffffff"},{"time":1,"color":"ff000000"}]}},
+                 "events":[{"time":0.5,"name":"hit"}]}}"#,
+        )
+    }
+
+    /// A 4.x-style skeleton: array-form skins, a weighted mesh, transform and
+    /// IK constraints, a deform timeline and Bezier curves.
+    fn rich_4x() -> Vec<u8> {
+        br#"{"skeleton":{"spine":"4.1.23","hash":"abc","x":-10,"y":-20,"width":100,"height":200},
+          "bones":[{"name":"root"},
+                   {"name":"arm","parent":"root","x":5,"rotation":10,"length":20},
+                   {"name":"hand","parent":"arm","x":20,"length":10}],
+          "slots":[{"name":"body","bone":"root","attachment":"torso"},
+                   {"name":"skin","bone":"arm","attachment":"wm","blend":"additive"},
+                   {"name":"flat","bone":"hand","attachment":"m"}],
+          "ik":[{"name":"ik1","order":0,"bones":["arm","hand"],"target":"root","mix":0.5,"bendPositive":false}],
+          "transform":[{"name":"tc1","order":1,"bones":["hand"],"target":"root","rotateMix":1,"mixRotate":1,"mixX":1}],
+          "skins":[{"name":"default","attachments":{
+              "body":{"torso":{"width":10,"height":10,"x":1,"y":2}},
+              "skin":{"wm":{"type":"mesh","uvs":[0,0,1,0,1,1],"triangles":[0,1,2],"hull":3,
+                            "vertices":[2,0,1,2,0.5,1,3,4,0.5, 1,1,5,6,1, 2,0,7,8,0.25,2,9,10,0.75]}},
+              "flat":{"m":{"type":"mesh","uvs":[0,0,1,0,1,1,0,1],"triangles":[0,1,2,0,2,3],
+                           "vertices":[0,0,1,0,1,1,0,1],"hull":4,"edges":[0,2,2,4,4,6,6,0]}}}},
+            {"name":"alt","attachments":{"body":{"torso":{"width":12,"height":12}}}}],
+          "events":{"hit":{"int":1,"float":0.5,"string":"s"}},
+          "animations":{"idle":{
+            "bones":{"arm":{"rotate":[{"time":0,"angle":0,"curve":[0.25,0,0.75,10]},{"time":0.5,"angle":10,"curve":"stepped"},{"time":1,"angle":0}],
+                            "translate":[{"time":0,"x":0,"y":0,"curve":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]},{"time":1,"x":5,"y":5}],
+                            "scale":[{"time":0,"x":1,"y":1},{"time":1,"x":2,"y":2}]}},
+            "slots":{"body":{"color":[{"time":0,"color":"ffffffff"},{"time":1,"color":"ff000000"}],
+                             "attachment":[{"time":0,"name":"torso"},{"time":0.5,"name":null}]}},
+            "ik":{"ik1":[{"time":0,"mix":1},{"time":1,"mix":0,"bendPositive":true}]},
+            "transform":{"tc1":[{"time":0,"mixRotate":1},{"time":1,"mixRotate":0}]},
+            "deform":{"default":{"flat":{"m":[{"time":0,"offset":2,"vertices":[1,2,3,4],"curve":[0.2,0,0.8,1]},{"time":1}]}}},
+            "drawOrder":[{"time":0.5,"offsets":[{"slot":"body","offset":1}]}],
+            "events":[{"time":0.5,"name":"hit","int":2}]}}}"#
+            .to_vec()
+    }
+
+    /// Decodes `b` and tallies `[cases, reached json::decode, decoded Ok]`.
+    /// "Reached" means detection passed and the bytes parsed as JSON, so the
+    /// decoder's own field handling ran.
+    fn tally(stats: &Cell<[usize; 3]>, b: &[u8]) {
+        let mut s = stats.get();
+        s[0] += 1;
+        let mut report = LoadReport::new();
+        let result = crate::decode_skeleton(b, Atlas::default(), &mut report);
+        if detect::detect(b).is_ok() && serde_json::from_slice::<Value>(b).is_ok() {
+            s[1] += 1;
+        }
+        if result.is_ok() {
+            s[2] += 1;
+        }
+        stats.set(s);
+    }
+
+    const EDGE_NUMBERS: [f64; 9] = [0.0, -1.0, 1.0, 1e9, -1e9, 65535.0, 65536.0, 2147483647.0, 0.5];
+
+    fn pointers(v: &Value, at: String, out: &mut Vec<String>) {
+        out.push(at.clone());
+        match v {
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, c)| pointers(c, format!("{at}/{i}"), out)),
+            Value::Object(m) => m
+                .iter()
+                .for_each(|(k, c)| pointers(c, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out)),
+            _ => {}
+        }
+    }
+
+    /// One seeded structural edit at a random node of `doc`.
+    fn mutate_node(doc: &mut Value, rng: &mut Xorshift) -> String {
+        let mut all = Vec::new();
+        pointers(doc, String::new(), &mut all);
+        let at = all[rng.below(all.len())].clone();
+        let Some(node) = doc.pointer_mut(&at) else { return String::new() };
+        let what = match node.clone() {
+            Value::Number(_) => match rng.below(3) {
+                0 => {
+                    let n = EDGE_NUMBERS[rng.below(EDGE_NUMBERS.len())];
+                    *node = serde_json::json!(n);
+                    format!("number={n}")
+                }
+                1 => {
+                    *node = Value::String(node.to_string());
+                    "number->string".into()
+                }
+                _ => {
+                    *node = serde_json::json!([]);
+                    "number->array".into()
+                }
+            },
+            Value::String(_) => match rng.below(4) {
+                0 => {
+                    *node = Value::String(String::new());
+                    "string=\"\"".into()
+                }
+                1 => {
+                    *node = Value::String("zz_unknown".into());
+                    "string=unknown".into()
+                }
+                2 => {
+                    *node = serde_json::json!(1);
+                    "string->number".into()
+                }
+                _ => {
+                    *node = Value::Null;
+                    "string->null".into()
+                }
+            },
+            Value::Array(a) => match rng.below(3) {
+                0 => {
+                    *node = Value::Array(Vec::new());
+                    "array emptied".into()
+                }
+                1 => {
+                    let keep = rng.below(a.len() + 1);
+                    *node = Value::Array(a[..keep].to_vec());
+                    format!("array truncated to {keep}")
+                }
+                _ => {
+                    *node = serde_json::json!({});
+                    "array->object".into()
+                }
+            },
+            Value::Object(m) => match rng.below(3) {
+                0 if !m.is_empty() => {
+                    let key = m.keys().nth(rng.below(m.len())).cloned().unwrap_or_default();
+                    if let Value::Object(m) = node {
+                        m.remove(&key);
+                    }
+                    format!("key {key} deleted")
+                }
+                1 => {
+                    *node = Value::Object(Default::default());
+                    "object emptied".into()
+                }
+                _ => {
+                    *node = serde_json::json!([]);
+                    "object->array".into()
+                }
+            },
+            _ => {
+                *node = serde_json::json!(-1);
+                "scalar=-1".into()
+            }
+        };
+        format!("{at}: {what}")
+    }
+
+    fn structural_cases(fixture: &[u8], n: usize) -> Vec<(String, Vec<u8>)> {
+        let base: Value = serde_json::from_slice(fixture).expect("fixture is JSON");
+        let mut rng = Xorshift(0xD1B5_4A32_D192_ED03 ^ fixture.len() as u64);
+        (0..n)
+            .map(|case| {
+                let mut doc = base.clone();
+                let edits: Vec<String> = (0..1 + rng.below(3)).map(|_| mutate_node(&mut doc, &mut rng)).collect();
+                (format!("case {case}: {}", edits.join("; ")), serde_json::to_vec(&doc).expect("serialises"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn corruption_sweep_json_never_panics() {
+        for (name, bytes) in [("3.x", rich_3x()), ("4.x", rich_4x())] {
+            let mut report = LoadReport::new();
+            let baseline = crate::decode_skeleton(&bytes, Atlas::default(), &mut report);
+            assert!(report.is_empty(), "{name}: the fixture should load cleanly: {report}");
+            assert!(baseline.is_ok(), "{name}: baseline must decode: {:?}", baseline.err());
+
+            // Raw bytes: includes the non-ASCII and truncation cases that detection refuses.
+            let raw = Cell::new([0; 3]);
+            sweep(&format!("spine json {name} bytes"), &bytes, |b| tally(&raw, b));
+            // Printable-ASCII, JSON-flavoured edits.
+            let text = Cell::new([0; 3]);
+            sweep_text(&format!("spine json {name} text"), &bytes, |b| tally(&text, b));
+            // Structural edits of the parsed document.
+            let structural = Cell::new([0; 3]);
+            check_cases(&format!("spine json {name} structural"), structural_cases(&bytes, 2000), |b| {
+                tally(&structural, b)
+            });
+            for (mode, c) in [("bytes", raw), ("text", text), ("structural", structural.clone())] {
+                let [n, reached, ok] = c.get();
+                println!("json {name} {mode}: {n} cases, {reached} reached json::decode, {ok} decoded Ok");
+            }
+            assert!(structural.get()[1] >= 1500, "{name}: most structural cases should reach the decoder");
+        }
+    }
 }
