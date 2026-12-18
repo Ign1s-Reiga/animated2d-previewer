@@ -76,10 +76,13 @@ fn read_animation(
     if let Some(path) = f.get("path") {
         read_path_timelines(path, &context, ir, family, &mut anim, report);
     }
-    // Spine 4.2 renamed `deform` to `attachments`.
-    let deform = f.get("deform").or_else(|| f.get("attachments"));
-    if let Some(deform) = deform {
-        read_deform_timelines(deform, &context, ir, family, &mut anim, report)?;
+    // Spine 4.1 moved deform timelines into `attachments`, as one object of
+    // named timelines (`deform`, `sequence`) per attachment.
+    if let Some(deform) = f.get("deform") {
+        read_deform_timelines(deform, false, &context, ir, family, &mut anim, report)?;
+    }
+    if let Some(attachments) = f.get("attachments") {
+        read_deform_timelines(attachments, true, &context, ir, family, &mut anim, report)?;
     }
     if let Some(order) = f.get("drawOrder").or_else(|| f.get("draworder")) {
         read_draw_order(order, &context, ir, &mut anim, report);
@@ -433,6 +436,7 @@ fn read_path_timelines(
 
 fn read_deform_timelines(
     value: &Value,
+    named: bool,
     context: &str,
     ir: &SpineIr,
     family: SpineFamily,
@@ -444,12 +448,49 @@ fn read_deform_timelines(
             report.warn(Degradation::MissingReference { kind: "skin".into(), name: skin_name.clone() });
             continue;
         };
+        if !slots.is_object() {
+            report.note(format!("{context}.{skin_name}: expected an object of slots, found {}", json_type(slots)));
+            continue;
+        }
         for (slot_name, attachments) in Fields::new(slots, context).entries() {
             let Some(slot) = ir.slot_by_name(slot_name) else {
                 report.warn(Degradation::MissingReference { kind: "slot".into(), name: slot_name.clone() });
                 continue;
             };
+            if !attachments.is_object() {
+                report.note(format!(
+                    "{context}.{skin_name}.{slot_name}: expected an object of attachments, found {}",
+                    json_type(attachments)
+                ));
+                continue;
+            }
             for (att_name, keys) in Fields::new(attachments, context).entries() {
+                let key = if named { "attachments" } else { "deform" };
+                let path = format!("{context}.{key}.{skin_name}.{slot_name}.{att_name}");
+                // 4.1 `attachments` holds named timelines; tolerate the 4.0 key array too.
+                let keys = match keys {
+                    Value::Object(timelines) if named => {
+                        for kind in timelines.keys().filter(|k| *k != "deform") {
+                            if kind == "sequence" {
+                                report.warn(Degradation::UnsupportedTimeline {
+                                    animation: anim.name.clone(),
+                                    kind: "attachment sequence".into(),
+                                });
+                            } else {
+                                report.note(format!("{path}: ignored unknown key `{kind}`"));
+                            }
+                        }
+                        match timelines.get("deform") {
+                            Some(keys) => keys,
+                            None => continue,
+                        }
+                    }
+                    other => other,
+                };
+                if !keys.is_array() {
+                    report.note(format!("{path}: expected an array of deform keys, found {}", json_type(keys)));
+                    continue;
+                }
                 let Some(attachment) = ir.resolve_attachment(skin, slot, att_name) else {
                     report.warn(Degradation::MissingReference {
                         kind: "deform target attachment".into(),
@@ -457,7 +498,7 @@ fn read_deform_timelines(
                     });
                     continue;
                 };
-                let context = format!("{context}.deform.{skin_name}.{slot_name}.{att_name}");
+                let context = path;
                 let deform_len =
                     ir.attachment(attachment).and_then(|a| a.kind.deformable_vertices()).map(|v| v.deform_len());
                 let Some(deform_len) = deform_len else {
@@ -815,6 +856,17 @@ fn resolve_one(raw: &RawCurve, component: usize, t0: f32, v0: f32, next: Option<
             _ => Interpolation::Linear,
         },
         Some((t1, v1)) => resolve(raw, component, t0, v0, t1, v1),
+    }
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
     }
 }
 

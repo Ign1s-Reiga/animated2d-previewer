@@ -794,6 +794,108 @@ mod tests {
         assert!(report.is_empty(), "{report}");
     }
 
+    /// A 4.1 skeleton with one mesh whose animation body is `anim`.
+    fn deform_doc(anim: &str) -> Vec<u8> {
+        br#"{"skeleton":{"spine":"4.1.23"},"bones":[{"name":"root"}],"slots":[{"name":"s","bone":"root"}],
+          "skins":[{"name":"default","attachments":{"s":{"m":{"type":"mesh","uvs":[0,0,1,0,1,1],
+            "triangles":[0,1,2],"vertices":[0,0,1,0,1,1],"hull":3}}}}],
+          "animations":{"idle":"#
+            .iter()
+            .copied()
+            .chain(anim.bytes())
+            .chain(*b"}}")
+            .collect()
+    }
+
+    fn only_deform(ir: &SpineIr) -> &a2d_core::ir::spine::Timeline {
+        let t = &ir.animations[0].timelines;
+        let n = t.iter().filter(|t| matches!(t, a2d_core::ir::spine::Timeline::Deform { .. })).count();
+        assert_eq!(n, 1, "expected exactly one deform timeline among {t:?}");
+        t.iter()
+            .find(|t| matches!(t, a2d_core::ir::spine::Timeline::Deform { .. }))
+            .expect("counted one deform timeline")
+    }
+
+    fn deform_count(ir: &SpineIr) -> usize {
+        ir.animations[0].timelines.len()
+    }
+
+    #[test]
+    fn a_4_1_attachments_object_decodes_its_deform_timeline() {
+        let (ir, report) = decode_str(&deform_doc(
+            r#"{"attachments":{"default":{"s":{"m":{"deform":[{"time":0,"offset":2,"vertices":[1,2]},{"time":1}]}}}}}"#,
+        ));
+        match only_deform(&ir) {
+            a2d_core::ir::spine::Timeline::Deform { slot, skin, attachment, keys } => {
+                assert_eq!(ir.slots[slot.0 as usize].name, "s");
+                assert_eq!(ir.skins[skin.0 as usize].name, "default");
+                assert!(ir.attachment(*attachment).is_some());
+                assert_eq!(keys.len(), 2);
+                assert_eq!((keys[0].offset, keys[0].values.clone()), (2, vec![1.0, 2.0]));
+            }
+            other => panic!("expected deform, got {other:?}"),
+        }
+        assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn a_sequence_timeline_is_reported_and_the_deform_beside_it_still_decodes() {
+        let (ir, report) = decode_str(&deform_doc(
+            r#"{"attachments":{"default":{"s":{"m":{"sequence":[{"time":0}],"deform":[{"time":0,"vertices":[1,2]}]}}}}}"#,
+        ));
+        assert_eq!(deform_count(&ir), 1);
+        assert!(
+            report.warnings().iter().any(|w| matches!(w,
+                a2d_core::Degradation::UnsupportedTimeline { animation, kind }
+                    if animation == "idle" && kind == "attachment sequence")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn an_array_under_attachments_still_decodes_as_deform_keys() {
+        let (ir, report) =
+            decode_str(&deform_doc(r#"{"attachments":{"default":{"s":{"m":[{"time":0,"vertices":[1,2]}]}}}}"#));
+        assert_eq!(deform_count(&ir), 1);
+        assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn deform_and_attachments_in_one_animation_are_both_read() {
+        let (ir, report) = decode_str(&deform_doc(
+            r#"{"deform":{"default":{"s":{"m":[{"time":0,"vertices":[1,2]}]}}},
+               "attachments":{"default":{"s":{"m":{"deform":[{"time":1,"vertices":[3,4]}]}}}}}"#,
+        ));
+        assert_eq!(deform_count(&ir), 2);
+        assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn the_4_0_and_4_1_spellings_decode_to_the_same_deform_timeline() {
+        let keys = r#"[{"time":0,"offset":2,"vertices":[1,2],"curve":[0.2,0,0.8,1]},{"time":1}]"#;
+        let old = deform_doc(&format!(r#"{{"deform":{{"default":{{"s":{{"m":{keys}}}}}}}}}"#));
+        let old = String::from_utf8(old).expect("utf-8").replace("4.1.23", "4.0.64").into_bytes();
+        let new = deform_doc(&format!(r#"{{"attachments":{{"default":{{"s":{{"m":{{"deform":{keys}}}}}}}}}}}"#));
+        let ((a, ra), (b, rb)) = (decode_str(&old), decode_str(&new));
+        assert!(ra.is_empty() && rb.is_empty(), "{ra} {rb}");
+        assert_eq!(only_deform(&a), only_deform(&b));
+    }
+
+    #[test]
+    fn a_non_array_deform_is_noted_not_dropped_silently() {
+        for body in [
+            r#"{"deform":{"default":{"s":{"m":{"time":0}}}}}"#,
+            r#"{"attachments":{"default":{"s":{"m":{"deform":{}}}}}}"#,
+            r#"{"attachments":{"default":{"s":{"m":{"deform":null}}}}}"#,
+            r#"{"attachments":{"default":{"s":{"m":{"x":1}}}}}"#,
+            r#"{"attachments":{"default":[]}}"#,
+        ] {
+            let (ir, report) = decode_str(&deform_doc(body));
+            assert_eq!(deform_count(&ir), 0, "{body}");
+            assert!(!report.is_empty(), "{body} loaded silently");
+        }
+    }
+
     // --- Corruption sweeps. ---
 
     use a2d_core::sweep::{check_cases, sweep, sweep_text, Xorshift};
@@ -844,7 +946,7 @@ mod tests {
                              "attachment":[{"time":0,"name":"torso"},{"time":0.5,"name":null}]}},
             "ik":{"ik1":[{"time":0,"mix":1},{"time":1,"mix":0,"bendPositive":true}]},
             "transform":{"tc1":[{"time":0,"mixRotate":1},{"time":1,"mixRotate":0}]},
-            "deform":{"default":{"flat":{"m":[{"time":0,"offset":2,"vertices":[1,2,3,4],"curve":[0.2,0,0.8,1]},{"time":1}]}}},
+            "attachments":{"default":{"flat":{"m":{"deform":[{"time":0,"offset":2,"vertices":[1,2,3,4],"curve":[0.2,0,0.8,1]},{"time":1}]}}}},
             "drawOrder":[{"time":0.5,"offsets":[{"slot":"body","offset":1}]}],
             "events":[{"time":0.5,"name":"hit","int":2}]}}}"#
             .to_vec()
