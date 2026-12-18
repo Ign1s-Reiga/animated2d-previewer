@@ -429,8 +429,13 @@ impl SkeletonPose {
     /// Computes one bone's world transform from its applied local transform and
     /// its parent's world transform.
     fn update_bone_world(&mut self, index: usize) {
+        self.bones[index].world = self.compose_world(index, self.bones[index].local);
+    }
+
+    /// The world transform `local` would give bone `index` under its parent's
+    /// current world transform. Pure: nothing is written.
+    fn compose_world(&self, index: usize, local: BoneLocal) -> Affine2 {
         let data = &self.ir.bones[index];
-        let local = self.bones[index].local;
         let (sx, sy) = (self.scale.x, self.scale.y);
 
         let Some(parent_id) = data.parent else {
@@ -438,7 +443,7 @@ impl SkeletonPose {
             let rotation_y = local.rotation + 90.0 + local.shear.y;
             let rx = (local.rotation + local.shear.x).to_radians();
             let ry = rotation_y.to_radians();
-            self.bones[index].world = Affine2 {
+            return Affine2 {
                 a: rx.cos() * local.scale.x * sx,
                 b: ry.cos() * local.scale.y * sx,
                 c: rx.sin() * local.scale.x * sy,
@@ -446,7 +451,6 @@ impl SkeletonPose {
                 tx: local.position.x * sx + self.position.x,
                 ty: local.position.y * sy + self.position.y,
             };
-            return;
         };
 
         let p = self.bones[parent_id.index()].world;
@@ -462,7 +466,7 @@ impl SkeletonPose {
                 let lb = ry.cos() * local.scale.y;
                 let lc = rx.sin() * local.scale.x;
                 let ld = ry.sin() * local.scale.y;
-                self.bones[index].world = Affine2 {
+                return Affine2 {
                     a: pa * la + pb * lc,
                     b: pa * lb + pb * ld,
                     c: pc * la + pd * lc,
@@ -470,7 +474,6 @@ impl SkeletonPose {
                     tx,
                     ty,
                 };
-                return;
             }
             TransformInherit::OnlyTranslation => {
                 let rx = (local.rotation + local.shear.x).to_radians();
@@ -531,7 +534,105 @@ impl SkeletonPose {
 
         // Every non-`Normal` mode ignores part of the parent's transform, so the
         // skeleton scale has to be reapplied here.
-        self.bones[index].world = Affine2 { a: a * sx, b: b * sx, c: c * sy, d: d * sy, tx, ty };
+        Affine2 { a: a * sx, b: b * sx, c: c * sy, d: d * sy, tx, ty }
+    }
+
+    /// Sets bone `index`'s local transform to one that `compose_world` maps back
+    /// onto its current world matrix, leaving `world` as a constraint wrote it.
+    ///
+    /// World-mode constraints write only `world`; without this a later IK or
+    /// local-mode constraint reads the stale local and recomposes it away.
+    /// Every inherit mode is linear in the local 2x2 matrix once the parent (and
+    /// for the NoScale modes, the rotation) is fixed, so `W2 = B * L` with `B`
+    /// found by composing an identity probe, and `L` is then decomposed exactly.
+    fn local_from_world(&mut self, index: usize) {
+        let (Some(data), Some(pose)) = (self.ir.bones.get(index), self.bones.get(index)) else { return };
+        let (inherit, parent) = (data.inherit, data.parent);
+        let (cur, w) = (pose.local, pose.world);
+
+        let position = match parent {
+            None => {
+                if self.scale.x == 0.0 || self.scale.y == 0.0 {
+                    return;
+                }
+                Vec2::new((w.tx - self.position.x) / self.scale.x, (w.ty - self.position.y) / self.scale.y)
+            }
+            Some(p) => {
+                let Some(pw) = self.bones.get(p.index()).map(|b| b.world) else { return };
+                let Some(v) = pw.world_to_local(w.translation()) else { return };
+                v
+            }
+        };
+
+        // The NoScale basis depends on the rotation, so the probe keeps it there.
+        let keep =
+            parent.is_some() && matches!(inherit, TransformInherit::NoScale | TransformInherit::NoScaleOrReflection);
+        // There the rotation is whatever carries the world x axis, in the
+        // parent's space, so that the shear left over stays near zero and the
+        // bone looks like a Normal one to a later local-mode constraint.
+        let rotation = match (keep, parent.and_then(|p| self.bones.get(p.index()).map(|b| b.world))) {
+            (true, Some(pw)) => {
+                let p2 = Affine2::new(pw.a, pw.b, pw.c, pw.d, 0.0, 0.0);
+                match p2.inverse() {
+                    Some(inv) => {
+                        let v = inv.transform_vector(Vec2::new(w.a, w.c));
+                        if v.length() > 1e-6 && v.x.is_finite() && v.y.is_finite() {
+                            v.y.atan2(v.x).to_degrees()
+                        } else {
+                            cur.rotation
+                        }
+                    }
+                    None => cur.rotation,
+                }
+            }
+            _ => 0.0,
+        };
+        let probe = BoneLocal { position: cur.position, rotation, scale: Vec2::ONE, shear: Vec2::ZERO };
+        let b = self.compose_world(index, probe);
+        let b = Affine2::new(b.a, b.b, b.c, b.d, 0.0, 0.0);
+        let det = b.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return;
+        }
+        let Some(inv) = b.inverse() else { return };
+        let r = inv.then(Affine2::new(w.a, w.b, w.c, w.d, 0.0, 0.0));
+        if !r.is_finite() {
+            return;
+        }
+
+        let (c0, c1) = (Vec2::new(r.a, r.c), Vec2::new(r.b, r.d));
+        let k = if r.determinant() < 0.0 { -1.0f32 } else { 1.0 };
+        let mut sx = c0.length();
+        let sy = k * c1.length();
+        let angle1 = (k * c1.y).atan2(k * c1.x).to_degrees();
+        let (angle0, shear_rel) = if sx < 1e-6 {
+            sx = 0.0;
+            (angle1 - 90.0, 0.0)
+        } else {
+            let a0 = c0.y.atan2(c0.x).to_degrees();
+            (a0, wrap_degrees(angle1 - a0 - 90.0))
+        };
+
+        let local = &mut self.bones[index].local;
+        local.position = position;
+        local.scale = Vec2::new(sx, sy);
+        if keep {
+            local.rotation = rotation;
+            local.shear = Vec2::new(angle0, wrap_degrees(shear_rel + angle0));
+        } else {
+            local.rotation = angle0;
+            local.shear = Vec2::new(0.0, shear_rel);
+        }
+    }
+
+    /// Derives the locals of bones a world-mode constraint moved. Done after the
+    /// constraint's whole bone list, once every world is final: a list holding
+    /// both a bone and its parent would otherwise derive the child against a
+    /// parent that has not moved yet.
+    fn derive_locals(&mut self, bones: &[usize]) {
+        for &i in bones {
+            self.local_from_world(i);
+        }
     }
 
     /// Applies the constraints in declared order, IK -> Transform -> Path as
@@ -546,20 +647,19 @@ impl SkeletonPose {
     ///
     /// Known differences from the reference runtime, none of which a rig in
     /// the target set is known to hit:
-    /// - A bone X whose locals an earlier constraint changed (IK, local mode),
-    ///   when a later constraint moves an ancestor of X and a still later one
+    /// - A bone X whose locals an earlier constraint changed (IK, local mode,
+    ///   or a world-mode transform or path constraint, whose placement is kept
+    ///   as derived locals), when a later constraint moves an ancestor of X and a still later one
     ///   is a local-mode transform on X or a 2-bone IK with X as its child:
     ///   the reference keeps the first result on X (its cache only unmarks X
     ///   and the last constraint does not re-sort it); here X is reset to its
-    ///   animated local when the ancestor's constraint re-updates it.
+    ///   animated local when the ancestor's constraint re-updates it. (For a
+    ///   world-mode or path first constraint the reference likewise keeps its
+    ///   placement of X; here X goes back to its animated pose.)
     /// - A 2-bone IK at mix 0: the reference's `child.updateWorldTransform()`
     ///   drops an earlier local-mode result on the child; the early return
     ///   here keeps it.
     /// - `skin_required` constraints are always applied (pre-existing).
-    /// - World-mode transform and path constraints write only the world
-    ///   matrix, so a later IK or local-mode constraint reads a stale `local`
-    ///   where the reference recomputes the applied values
-    ///   (`updateAppliedTransform`). Pre-existing gap, tracked as a follow-up.
     ///
     /// Two details carry over from the reference on purpose:
     /// - the descendant update runs whether or not the constraint did anything
@@ -877,6 +977,7 @@ impl SkeletonPose {
         let offset_shear_y = constraint.offset_shear_y.to_radians() * reflect;
         let offset_world = t.transform_point(Vec2::new(constraint.offset_x, constraint.offset_y));
 
+        let mut changed = Vec::new();
         for bone_id in &constraint.bones {
             let i = bone_id.index();
             let Some(pose) = self.bones.get_mut(i) else { continue };
@@ -927,8 +1028,10 @@ impl SkeletonPose {
 
             if modified {
                 pose.world = w;
+                changed.push(i);
             }
         }
+        self.derive_locals(&changed);
     }
 
     /// Adds the world transform of the target on top, rather than replacing.
@@ -938,6 +1041,7 @@ impl SkeletonPose {
         let offset_rotation = constraint.offset_rotation.to_radians() * reflect;
         let offset_shear_y = constraint.offset_shear_y.to_radians() * reflect;
 
+        let mut changed = Vec::new();
         for bone_id in &constraint.bones {
             let i = bone_id.index();
             let Some(pose) = self.bones.get_mut(i) else { continue };
@@ -989,8 +1093,10 @@ impl SkeletonPose {
 
             if modified {
                 pose.world = w;
+                changed.push(i);
             }
         }
+        self.derive_locals(&changed);
     }
 
     /// Replaces the *local* transform of each bone with that of the target.
@@ -1125,6 +1231,7 @@ impl SkeletonPose {
         let tip = constraint.offset_rotation == 0.0 && constraint.rotate_mode == PathRotateMode::Chain;
 
         let mut here = samples[0].point;
+        let mut changed = Vec::new();
         for i in 0..bone_count {
             let bone_index = constraint.bones[i].index();
             let Some(bone) = self.bones.get_mut(bone_index) else { continue };
@@ -1182,8 +1289,10 @@ impl SkeletonPose {
             }
 
             bone.world = w;
+            changed.push(bone_index);
             here = next;
         }
+        self.derive_locals(&changed);
     }
 
     /// Resolves the path a constraint follows and measures it in world space.
@@ -2605,5 +2714,396 @@ mod tests {
         pose.reset_to_setup();
         pose.update_world_transforms();
         assert_eq!(first, pose.bones);
+    }
+
+    // ------------------------------------------- applied transform (world modes)
+
+    const INHERITS: [TransformInherit; 5] = [
+        TransformInherit::Normal,
+        TransformInherit::OnlyTranslation,
+        TransformInherit::NoRotationOrReflection,
+        TransformInherit::NoScale,
+        TransformInherit::NoScaleOrReflection,
+    ];
+
+    fn random_local(rng: &mut crate::idle::Rng) -> BoneLocal {
+        let scale = |rng: &mut crate::idle::Rng| {
+            let m = rng.range(0.5, 2.0);
+            if rng.unit() < 0.3 {
+                -m
+            } else {
+                m
+            }
+        };
+        BoneLocal {
+            position: Vec2::new(rng.range(-80.0, 80.0), rng.range(-80.0, 80.0)),
+            rotation: rng.range(-180.0, 180.0),
+            scale: Vec2::new(scale(rng), scale(rng)),
+            shear: Vec2::new(rng.range(-40.0, 40.0), rng.range(-40.0, 40.0)),
+        }
+    }
+
+    fn assert_affine_close(a: Affine2, b: Affine2, what: &str) {
+        // The 2x2 part and the translation get their own tolerances, so large
+        // translations do not loosen the matrix check.
+        let lin = [a.a, a.b, a.c, a.d, b.a, b.b, b.c, b.d];
+        let eps_lin = 2e-4 * (1.0 + lin.iter().fold(0.0f32, |x, v| x.max(v.abs())));
+        let eps_t = 2e-4 * (1.0 + [a.tx, a.ty, b.tx, b.ty].iter().fold(0.0f32, |x, v| x.max(v.abs())));
+        let ok = (a.a - b.a).abs() < eps_lin
+            && (a.b - b.b).abs() < eps_lin
+            && (a.c - b.c).abs() < eps_lin
+            && (a.d - b.d).abs() < eps_lin
+            && (a.tx - b.tx).abs() < eps_t
+            && (a.ty - b.ty).abs() < eps_t;
+        assert!(ok, "{what}: {a:?} != {b:?}");
+    }
+
+    #[test]
+    fn local_from_world_round_trips_through_compose_world() {
+        let mut rng = crate::idle::Rng::new(1234);
+        for round in 0..300 {
+            // Bone 0 is a root, bone 1 a child of it in each inherit mode; both
+            // go through the same code, so a root case is checked every round.
+            for inherit in INHERITS {
+                let ir = chain_ir(vec![
+                    bone("root", None, random_local(&mut rng), 0.0),
+                    Bone { inherit, ..bone("child", Some(0), random_local(&mut rng), 0.0) },
+                ]);
+                let mut pose = SkeletonPose::new(ir);
+                pose.position = Vec2::new(rng.range(-50.0, 50.0), rng.range(-50.0, 50.0));
+                pose.scale = Vec2::new(rng.range(0.5, 2.0), rng.range(0.5, 2.0));
+                if round % 3 == 1 {
+                    pose.scale.x = -pose.scale.x;
+                }
+                if round % 3 == 2 {
+                    pose.scale = Vec2::new(-pose.scale.x, -pose.scale.y);
+                }
+                for index in [0usize, 1] {
+                    // A world matrix some constraint could plausibly have written.
+                    pose.bones[0].local = random_local(&mut rng);
+                    pose.update_bone_world(0);
+                    let local = random_local(&mut rng);
+                    pose.bones[index].local = local;
+                    pose.update_bone_world(index);
+                    let world = pose.bones[index].world;
+                    // A stale local: the result must come from the world alone (for the NoScale
+                    // modes that includes the rotation, which is re-derived, not kept).
+                    pose.bones[index].local = random_local(&mut rng);
+                    pose.local_from_world(index);
+                    assert_eq!(pose.bones[index].world, world, "world is left as written");
+                    let back = pose.compose_world(index, pose.bones[index].local);
+                    assert_affine_close(back, world, &format!("{inherit:?} bone {index} round {round}"));
+                    if index == 1
+                        && matches!(inherit, TransformInherit::NoScale | TransformInherit::NoScaleOrReflection)
+                    {
+                        // The rotation carries the x axis, so shear x is left at
+                        // 0; a negative scale x comes back as positive scale with
+                        // the rotation turned 180 instead.
+                        let sx = pose.bones[1].local.shear.x.abs();
+                        assert!(sx < 1e-2, "{inherit:?} round {round}: shear x {sx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A world-mode transform constraint (copy the target's position) followed
+    /// by IK on the same bone. Bones: root, target T at (100,0), goal G at
+    /// (100,50), constrained bone X at the origin.
+    fn transform_then_ik(
+        inherit: TransformInherit,
+        ik_bones: &[u16],
+        extra: Option<Bone>,
+        root_rotation: f32,
+    ) -> SkeletonPose {
+        // T and G are placed so that their *world* positions are (100,0) and
+        // (100,50) whatever the root's rotation.
+        let (sin, cos) = (-root_rotation).to_radians().sin_cos();
+        let under_root = |x: f32, y: f32| at(cos * x - sin * y, sin * x + cos * y);
+        let mut bones = vec![
+            bone("root", None, BoneLocal { rotation: root_rotation, ..BoneLocal::default() }, 0.0),
+            bone("t", Some(0), under_root(100.0, 0.0), 0.0),
+            bone("g", Some(0), under_root(100.0, 50.0), 0.0),
+            Bone { inherit, ..bone("x", Some(0), BoneLocal::default(), 100.0) },
+        ];
+        bones.extend(extra);
+        let mut ir = SpineIr { bones, ..Default::default() };
+        ir.transform_constraints.push(TransformConstraint {
+            name: "tc".into(),
+            order: 0,
+            skin_required: false,
+            bones: vec![BoneId(3)],
+            target: BoneId(1),
+            offset_rotation: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_scale_x: 0.0,
+            offset_scale_y: 0.0,
+            offset_shear_y: 0.0,
+            mix_rotate: 0.0,
+            mix_x: 1.0,
+            mix_y: 1.0,
+            mix_scale_x: 0.0,
+            mix_scale_y: 0.0,
+            mix_shear_y: 0.0,
+            relative: false,
+            local: false,
+        });
+        ir.ik_constraints.push(IkConstraint {
+            name: "ik".into(),
+            order: 1,
+            skin_required: false,
+            bones: ik_bones.iter().map(|&b| BoneId(b)).collect(),
+            target: BoneId(2),
+            mix: 1.0,
+            softness: 0.0,
+            bend_positive: true,
+            compress: false,
+            stretch: false,
+            uniform: false,
+        });
+        ir.rebuild_derived();
+        SkeletonPose::new(Arc::new(ir))
+    }
+
+    #[test]
+    fn ik_keeps_the_position_a_world_transform_constraint_gave_the_bone() {
+        let pose = transform_then_ik(TransformInherit::Normal, &[3], None, 0.0);
+        let w = pose.bones[3].world;
+        // Before the applied transform was recovered this was origin (0,0) and
+        // about 26.57 degrees: the IK recomposed the stale local.
+        assert_close(w.tx, 100.0, "x");
+        assert_close(w.ty, 0.0, "y");
+        assert_close(w.rotation_x_rad().to_degrees(), 90.0, "rotation");
+    }
+
+    #[test]
+    fn ik_keeps_the_world_transform_constraint_for_a_no_rotation_bone() {
+        // The root is turned 40 degrees so the parent-rotation fold of this
+        // mode is part of the forward maths being inverted. The IK runs at half
+        // mix: the derived rotation is 0 and the IK adds half of its 90 degree
+        // turn, so 45. At mix 1 the IK would replace the rotation outright and
+        // hide a wrong fold (off by 40, it would end at 25 or 65 here).
+        let mut pose = transform_then_ik(TransformInherit::NoRotationOrReflection, &[3], None, 40.0);
+        pose.reset_to_setup();
+        pose.ik[0].mix = 0.5;
+        pose.update_world_transforms();
+        let w = pose.bones[3].world;
+        assert_close(w.tx, 100.0, "x");
+        assert_close(w.ty, 0.0, "y");
+        assert_close(w.rotation_x_rad().to_degrees(), 45.0, "rotation");
+    }
+
+    #[test]
+    fn two_bone_ik_keeps_a_parent_moved_by_a_world_transform_constraint() {
+        let child = Bone::new("c", Some(BoneId(3)));
+        let child = Bone { length: 100.0, setup: at(100.0, 0.0), ..child };
+        let pose = transform_then_ik(TransformInherit::Normal, &[3, 4], Some(child), 0.0);
+        let w = pose.bones[3].world;
+        assert_close(w.tx, 100.0, "parent x");
+        assert_close(w.ty, 0.0, "parent y");
+        // Goal (100,50) is 50 from the moved parent, inside its 200 reach.
+        let tip = pose.bones[4].world.transform_point(Vec2::new(100.0, 0.0));
+        assert!((tip - Vec2::new(100.0, 50.0)).length() < 0.5, "tip {tip:?}");
+    }
+
+    #[test]
+    fn a_world_constraint_with_every_mix_zero_leaves_local_bit_identical() {
+        for relative in [false, true] {
+            let mut tc = Tc::new(false, relative);
+            tc.constrained = BoneLocal {
+                position: Vec2::new(7.0, 8.0),
+                rotation: 33.0,
+                scale: Vec2::new(-1.3, 0.7),
+                shear: Vec2::new(5.0, -9.0),
+            };
+            tc.mix = 0.0;
+            let expected = tc.constrained;
+            let pose = tc.pose();
+            assert_eq!(pose.bones[2].local, expected);
+        }
+    }
+
+    /// Constraint-order-0 world transform constraint (absolute unless
+    /// `relative`) on `tc_bones`, then a 1-bone IK (order 1) on `ik_bone`
+    /// aimed at `goal`. Offsets are applied in x only.
+    fn world_tc_then_ik(
+        bones: Vec<Bone>,
+        tc_bones: &[u16],
+        target: u16,
+        relative: bool,
+        offset_x: f32,
+        ik_bone: u16,
+        goal: u16,
+    ) -> SkeletonPose {
+        let mut ir = SpineIr { bones, ..Default::default() };
+        ir.transform_constraints.push(TransformConstraint {
+            name: "tc".into(),
+            order: 0,
+            skin_required: false,
+            bones: tc_bones.iter().map(|&b| BoneId(b)).collect(),
+            target: BoneId(target),
+            offset_rotation: 0.0,
+            offset_x,
+            offset_y: 0.0,
+            offset_scale_x: 0.0,
+            offset_scale_y: 0.0,
+            offset_shear_y: 0.0,
+            mix_rotate: 0.0,
+            mix_x: 1.0,
+            mix_y: 1.0,
+            mix_scale_x: 0.0,
+            mix_scale_y: 0.0,
+            mix_shear_y: 0.0,
+            relative,
+            local: false,
+        });
+        ir.ik_constraints.push(IkConstraint {
+            name: "ik".into(),
+            order: 1,
+            skin_required: false,
+            bones: vec![BoneId(ik_bone)],
+            target: BoneId(goal),
+            mix: 1.0,
+            softness: 0.0,
+            bend_positive: true,
+            compress: false,
+            stretch: false,
+            uniform: false,
+        });
+        ir.rebuild_derived();
+        SkeletonPose::new(Arc::new(ir))
+    }
+
+    #[test]
+    fn a_constraint_listing_a_bone_and_its_parent_derives_after_both_moved() {
+        // T (100,0); P at the origin; X child of P at (10,0). The constraint
+        // lists [X, P]: X goes to (100,0), then P goes to (100,0) and carries X
+        // with it unless X's local was derived afterwards. Derived against the
+        // unmoved P (per bone) X would end at (200,0) aiming ~153 degrees.
+        let pose = world_tc_then_ik(
+            vec![
+                bone("root", None, BoneLocal::default(), 0.0),
+                bone("t", Some(0), at(100.0, 0.0), 0.0),
+                bone("g", Some(0), at(100.0, 50.0), 0.0),
+                bone("p", Some(0), BoneLocal::default(), 0.0),
+                bone("x", Some(3), at(10.0, 0.0), 100.0),
+            ],
+            &[4, 3],
+            1,
+            false,
+            0.0,
+            4,
+            2,
+        );
+        let w = pose.bones[4].world;
+        assert_close(w.tx, 100.0, "x");
+        assert_close(w.ty, 0.0, "y");
+        assert_close(w.rotation_x_rad().to_degrees(), 90.0, "rotation");
+    }
+
+    #[test]
+    fn ik_keeps_the_placement_a_relative_world_constraint_gave_the_bone() {
+        // Relative world: the target (identity world) contributes offset_x = 100
+        // in its own basis, so X moves from (0,0) to (100,0). Without the derived
+        // local the IK recomposes (0,0) and aims at ~26.57 degrees.
+        let pose = world_tc_then_ik(
+            vec![
+                bone("root", None, BoneLocal::default(), 0.0),
+                bone("t", Some(0), BoneLocal::default(), 0.0),
+                bone("g", Some(0), at(100.0, 50.0), 0.0),
+                bone("x", Some(0), BoneLocal::default(), 100.0),
+            ],
+            &[3],
+            1,
+            true,
+            100.0,
+            3,
+            2,
+        );
+        let w = pose.bones[3].world;
+        assert_close(w.tx, 100.0, "x");
+        assert_close(w.ty, 0.0, "y");
+        assert_close(w.rotation_x_rad().to_degrees(), 90.0, "rotation");
+    }
+
+    #[test]
+    fn ik_keeps_the_placement_a_path_constraint_gave_the_bone() {
+        // The tangent chain puts the single bone at 25 along the straight path,
+        // pointing along +X. The IK then aims it at (25,50): origin stays
+        // (25,0), rotation 90. Without the derived local the origin is (0,0).
+        let mut pc = Pc::new(1);
+        pc.position = 25.0;
+        let mut ir = pc.ir();
+        ir.bones.push(bone("goal", Some(0), at(25.0, 50.0), 0.0));
+        ir.ik_constraints.push(IkConstraint {
+            name: "ik".into(),
+            order: 1,
+            skin_required: false,
+            bones: vec![BoneId(1)],
+            target: BoneId(2),
+            mix: 1.0,
+            softness: 0.0,
+            bend_positive: true,
+            compress: false,
+            stretch: false,
+            uniform: false,
+        });
+        ir.rebuild_derived();
+        let pose = SkeletonPose::new(Arc::new(ir));
+        let w = pose.bones[1].world;
+        assert_close(w.tx, 25.0, "x");
+        assert_close(w.ty, 0.0, "y");
+        assert_close(w.rotation_x_rad().to_degrees(), 90.0, "rotation");
+    }
+
+    #[test]
+    fn a_rotated_no_scale_bone_reads_as_a_rotation_to_a_later_local_constraint() {
+        // Constraint 0 (world, absolute) turns the NoScale bone to its target's
+        // 30 degrees; constraint 1 (absolute local, rotate and shear y at mix 1)
+        // targets the same bone. The derived local must be rotation 30 with no
+        // shear, so the local constraint changes nothing and the axes stay 90
+        // degrees apart. Stored as rotation 0 / shear x 30 instead, the local
+        // constraint would set rotation 30 on top of shear x 30 (x axis at 60)
+        // and shear y 30 -> 0 (y axis at 120 in world space).
+        let mut ir = SpineIr {
+            bones: vec![
+                bone("root", None, BoneLocal::default(), 0.0),
+                bone("t", Some(0), BoneLocal { rotation: 30.0, ..BoneLocal::default() }, 0.0),
+                Bone { inherit: TransformInherit::NoScale, ..bone("x", Some(0), BoneLocal::default(), 0.0) },
+            ],
+            ..Default::default()
+        };
+        let tc = |order: u32, local: bool| TransformConstraint {
+            name: format!("tc{order}"),
+            order,
+            skin_required: false,
+            bones: vec![BoneId(2)],
+            target: BoneId(1),
+            offset_rotation: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_scale_x: 0.0,
+            offset_scale_y: 0.0,
+            offset_shear_y: 0.0,
+            mix_rotate: 1.0,
+            mix_x: 0.0,
+            mix_y: 0.0,
+            mix_scale_x: 0.0,
+            mix_scale_y: 0.0,
+            mix_shear_y: if local { 1.0 } else { 0.0 },
+            relative: false,
+            local,
+        };
+        ir.transform_constraints.push(tc(0, false));
+        ir.transform_constraints.push(tc(1, true));
+        ir.rebuild_derived();
+        let pose = SkeletonPose::new(Arc::new(ir));
+        let w = pose.bones[2].world;
+        assert_close(w.rotation_x_rad().to_degrees(), 30.0, "rotation");
+        assert_close(w.a * w.b + w.c * w.d, 0.0, "axes stay perpendicular");
+        let l = pose.bones[2].local;
+        assert_close(l.rotation, 30.0, "local rotation");
+        assert_close(l.shear.x, 0.0, "local shear x");
     }
 }
