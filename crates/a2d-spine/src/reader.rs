@@ -121,6 +121,17 @@ impl<'a> BinaryReader<'a> {
         Ok(result)
     }
 
+    /// Varint used as an id-type index into a collection of `len` items.
+    /// Rejects values at or past `len`, which also rejects anything above
+    /// `u16::MAX` that would wrap into a valid-looking id.
+    pub fn index(&mut self, what: &str, len: usize) -> Result<u16, DecodeError> {
+        let v = self.varint()?;
+        match u16::try_from(v) {
+            Ok(id) if usize::from(id) < len => Ok(id),
+            _ => Err(DecodeError::corrupt_at(format!("{what} {v} out of range ({len} available)"), self.pos as u64)),
+        }
+    }
+
     /// Varint holding a 32-bit value directly, without the zig-zag step.
     ///
     /// Spine's binary format carries signed numbers two different ways and
@@ -288,6 +299,18 @@ mod tests {
         let bytes = [3u8, 0xff, 0xfe];
         let err = BinaryReader::new(&bytes).string_opt().unwrap_err();
         assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn index_accepts_in_range_and_rejects_the_count_and_beyond_u16() {
+        let ok = |v: u32, len: usize| BinaryReader::new(&encode_varint(v)).index("bone index", len);
+        assert_eq!(ok(1, 2).unwrap(), 1);
+        assert_eq!(ok(65535, 65536).unwrap(), 65535);
+        for (v, len) in [(2, 2), (65536, 70000)] {
+            let err = ok(v, len).unwrap_err();
+            assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+            assert!(err.to_string().contains(&format!("bone index {v} out of range")), "{err}");
+        }
     }
 
     #[test]

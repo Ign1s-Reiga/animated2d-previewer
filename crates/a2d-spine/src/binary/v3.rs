@@ -682,7 +682,7 @@ fn read_animation(
 
     // Slot timelines.
     for _ in 0..r.count("slot timeline")? {
-        let slot = SlotId(r.varint()? as u16);
+        let slot = SlotId(r.index("slot index", ir.slots.len())?);
         for _ in 0..r.count("slot timeline channel")? {
             let kind = r.u8()?;
             let frames = r.count("keyframe")?;
@@ -733,7 +733,7 @@ fn read_animation(
 
     // Bone timelines.
     for _ in 0..r.count("bone timeline")? {
-        let bone = BoneId(r.varint()? as u16);
+        let bone = BoneId(r.index("bone index", ir.bones.len())?);
         for _ in 0..r.count("bone timeline channel")? {
             let kind = r.u8()?;
             let frames = r.count("keyframe")?;
@@ -777,7 +777,7 @@ fn read_animation(
 
     // IK constraint timelines.
     for _ in 0..r.count("ik timeline")? {
-        let constraint = IkConstraintId(r.varint()? as u16);
+        let constraint = IkConstraintId(r.index("ik constraint index", ir.ik_constraints.len())?);
         let frames = r.count("keyframe")?;
         let mut keys = Vec::with_capacity(frames);
         for i in 0..frames {
@@ -795,7 +795,7 @@ fn read_animation(
 
     // Transform constraint timelines.
     for _ in 0..r.count("transform timeline")? {
-        let constraint = TransformConstraintId(r.varint()? as u16);
+        let constraint = TransformConstraintId(r.index("transform constraint index", ir.transform_constraints.len())?);
         let frames = r.count("keyframe")?;
         let mut keys = Vec::with_capacity(frames);
         for i in 0..frames {
@@ -821,7 +821,7 @@ fn read_animation(
 
     // Path constraint timelines.
     for _ in 0..r.count("path timeline")? {
-        let constraint = PathConstraintId(r.varint()? as u16);
+        let constraint = PathConstraintId(r.index("path constraint index", ir.path_constraints.len())?);
         for _ in 0..r.count("path timeline channel")? {
             let kind = r.u8()?;
             let frames = r.count("keyframe")?;
@@ -863,9 +863,9 @@ fn read_animation(
 
     // Deform timelines.
     for _ in 0..r.count("deform skin")? {
-        let skin = SkinId(r.varint()? as u16);
+        let skin = SkinId(r.index("skin index", ir.skins.len())?);
         for _ in 0..r.count("deform slot")? {
-            let slot = SlotId(r.varint()? as u16);
+            let slot = SlotId(r.index("slot index", ir.slots.len())?);
             for _ in 0..r.count("deform attachment")? {
                 let att_name = ctx.string_ref(r)?.unwrap_or_default();
                 let attachment = ir.resolve_attachment(skin, slot, &att_name);
@@ -911,7 +911,7 @@ fn read_animation(
             let offset_count = r.count("draw order offset")?;
             let mut moves = Vec::with_capacity(offset_count);
             for _ in 0..offset_count {
-                let slot = SlotId(r.varint()? as u16);
+                let slot = SlotId(r.index("slot index", ir.slots.len())?);
                 let offset = r.varint_i32()?;
                 moves.push((slot, offset));
             }
@@ -953,7 +953,9 @@ fn read_animation(
                 if default.audio_path.is_some() { (r.f32()?, r.f32()?) } else { (default.volume, default.balance) };
             keys.push(EventKey {
                 time,
-                event: EventId(index as u16),
+                event: EventId(u16::try_from(index).map_err(|_| {
+                    DecodeError::corrupt_at(format!("event index {index} exceeds u16"), r.position() as u64)
+                })?),
                 int_value,
                 float_value,
                 string_value,
