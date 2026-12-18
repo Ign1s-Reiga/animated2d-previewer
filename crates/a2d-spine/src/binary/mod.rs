@@ -662,7 +662,8 @@ mod tests {
     fn deform_keyframes_keep_their_sparse_window() {
         let (ir, _) = decode_fixture(true);
         match timeline(&ir, |t| matches!(t, Timeline::Deform { .. })) {
-            Timeline::Deform { keys, attachment, .. } => {
+            Timeline::Deform { keys, attachment, skin, .. } => {
+                assert_eq!(*skin, SkinId(0), "file skin 0 is the default skin when the file has one");
                 assert_eq!(*attachment, AttachmentId(0));
                 assert!(keys[0].values.is_empty(), "an empty run means no deformation");
                 assert_eq!(keys[1].offset, 2);
@@ -809,5 +810,73 @@ mod tests {
             decode(&[0u8; 32], &detection, Atlas::default(), &mut report),
             Err(DecodeError::UnsupportedVersion { .. })
         ));
+    }
+
+    /// A skeleton whose default skin is empty (slot count 0) and which has two
+    /// named skins, `a` and `b`, each with a mesh named `m` on the same slot,
+    /// plus one deform timeline aimed at `file_skin`.
+    fn empty_default_skin_fixture(file_skin: u32) -> Vec<u8> {
+        let names = ["m", "a", "b"];
+        let mut w = SkelWriter::new();
+        w.string(Some("HASH1234567")).string(Some("3.8.99"));
+        w.f32(0.0).f32(0.0).f32(100.0).f32(100.0).bool(false);
+        w.varint(names.len() as u32);
+        for n in names {
+            w.string(Some(n));
+        }
+        w.varint(1); // one root bone
+        w.string(Some("root"));
+        w.f32(0.0).f32(0.0).f32(0.0).f32(1.0).f32(1.0).f32(0.0).f32(0.0).f32(0.0);
+        w.varint(0).bool(false);
+        w.varint(1); // one slot
+        w.string(Some("body")).varint(0).u32(0xffff_ffff).u32(0xffff_ffff).string_ref(None).varint(0);
+        w.varint(0).varint(0).varint(0); // no constraints
+        w.varint(0); // default skin: no slots, i.e. no default skin
+        w.varint(2); // named skins
+        for skin in [2usize, 3] {
+            w.string_ref(Some(skin - 1)).varint(0).varint(0).varint(0).varint(0);
+            w.varint(1).varint(0).varint(1); // one slot, slot 0, one entry
+            w.string_ref(Some(0)).string_ref(Some(0)).u8(2); // placeholder, name, mesh
+            w.string_ref(Some(0)).u32(0xffff_ffff);
+            w.varint(3).floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+            w.varint(3).u16(0).u16(1).u16(2);
+            w.bool(false).floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+            w.varint(3); // hull length
+        }
+        w.varint(0); // events
+        w.varint(1).string(Some("idle"));
+        w.varint(0).varint(0).varint(0).varint(0).varint(0); // slot..path timelines
+        w.varint(1).varint(file_skin).varint(1).varint(0).varint(1); // deform: skin, slot 0, one attachment
+        w.string_ref(Some(0));
+        w.varint(1).f32(0.0).varint(2).varint(0).f32(1.0).f32(2.0); // one key
+        w.varint(0).varint(0); // draw order, events
+        w.finish()
+    }
+
+    fn decode_empty_default(file_skin: u32) -> Result<SpineIr, DecodeError> {
+        let bytes = empty_default_skin_fixture(file_skin);
+        let detection = crate::detect::detect(&bytes).expect("fixture should be detected");
+        decode(&bytes, &detection, Atlas::default(), &mut LoadReport::new())
+    }
+
+    #[test]
+    fn deform_skin_indices_skip_an_absent_default_skin() {
+        for (file_skin, ir_skin) in [(0, SkinId(1)), (1, SkinId(2))] {
+            let ir = decode_empty_default(file_skin).expect("should decode");
+            let expected = ir.resolve_attachment(ir_skin, SlotId(0), "m").expect("mesh should be bound");
+            match timeline(&ir, |t| matches!(t, Timeline::Deform { .. })) {
+                Timeline::Deform { skin, attachment, .. } => {
+                    assert_eq!((*skin, *attachment), (ir_skin, expected), "file skin {file_skin}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_deform_skin_index_counts_only_the_files_own_skins() {
+        let err = decode_empty_default(2).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("skin index 2 out of range (2 available)"), "{err}");
     }
 }

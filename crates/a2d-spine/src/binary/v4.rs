@@ -110,14 +110,14 @@ pub fn decode(
     let mut ir = SpineIr { atlas, ..Default::default() };
     let nonessential = read_header(&mut r, detection, &mut ir)?;
     let strings = read_string_table(&mut r)?;
-    let ctx = Ctx { strings, nonessential };
+    let mut ctx = Ctx { strings, nonessential, has_default_skin: true };
 
     read_bones(&mut r, &ctx, &mut ir, report)?;
     read_slots(&mut r, &ctx, &mut ir, report)?;
     read_ik(&mut r, &mut ir, report)?;
     read_transform(&mut r, &mut ir)?;
     read_path(&mut r, &mut ir)?;
-    read_skins(&mut r, &ctx, &mut ir, report)?;
+    ctx.has_default_skin = read_skins(&mut r, &ctx, &mut ir, report)?;
     read_events(&mut r, &ctx, &mut ir)?;
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
@@ -143,6 +143,8 @@ pub fn decode(
 struct Ctx {
     strings: Vec<Option<String>>,
     nonessential: bool,
+    /// False when the file's default skin is empty; the official runtimes then omit it from the skin list.
+    has_default_skin: bool,
 }
 
 impl Ctx {
@@ -445,7 +447,7 @@ fn read_skins(
     ctx: &Ctx,
     ir: &mut SpineIr,
     report: &mut LoadReport,
-) -> Result<(), DecodeError> {
+) -> Result<bool, DecodeError> {
     ir.skins.clear();
     // The default skin is written first, with only its slot count: no name and
     // no constraint lists. A zero count means there is no default skin at all.
@@ -476,7 +478,7 @@ fn read_skins(
         read_skin_body(r, ctx, ir, &mut skin, slots, report)?;
         ir.skins.push(skin);
     }
-    Ok(())
+    Ok(default_slots > 0)
 }
 
 fn read_skin_body(
@@ -1207,7 +1209,14 @@ fn read_deform_timelines(
     report: &mut LoadReport,
 ) -> Result<(), DecodeError> {
     for _ in 0..r.count("attachment timeline skin")? {
-        let skin = SkinId(r.index("skin index", ir.skins.len())?);
+        // The file indexes the runtime's skin list, which omits an empty default skin; the IR always has it at 0.
+        let offset = usize::from(!ctx.has_default_skin);
+        let file_skin = r.index("skin index", ir.skins.len() - offset)?;
+        let skin = SkinId(
+            file_skin
+                .checked_add(offset as u16)
+                .ok_or_else(|| DecodeError::corrupt("skin index beyond the u16 id range"))?,
+        );
         for _ in 0..r.count("attachment timeline slot")? {
             let slot = SlotId(r.index("slot index", ir.slots.len())?);
             for _ in 0..r.count("attachment timeline")? {
@@ -1744,5 +1753,88 @@ mod tests {
         assert!(check_minor(&detection("4.1.23", 1)).is_ok());
         let err = check_minor(&detection("4.2.07", 2)).unwrap_err();
         assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{err}");
+    }
+
+    /// A skeleton whose default skin is empty (slot count 0) and which has two
+    /// named skins, `a` and `b`, each with a mesh named `m` on the same slot,
+    /// plus one deform timeline aimed at `file_skin`.
+    fn empty_default_skin_fixture(file_skin: u32) -> Vec<u8> {
+        let names = ["m", "a", "b"];
+        let mut w = SkelWriter::new();
+        w.u64(0x0123_4567_89ab_cdef).string(Some("4.1.23"));
+        w.f32(0.0).f32(0.0).f32(100.0).f32(100.0).bool(false);
+        w.varint(names.len() as u32);
+        for n in names {
+            w.string(Some(n));
+        }
+        w.varint(1); // one root bone
+        w.string(Some("root"));
+        w.f32(0.0).f32(0.0).f32(0.0).f32(1.0).f32(1.0).f32(0.0).f32(0.0).f32(0.0);
+        w.varint(0).bool(false);
+        w.varint(1); // one slot
+        w.string(Some("body")).varint(0).u32(0xFFFF_FFFF).u32(0xFFFF_FFFF).string_ref(None).varint(0);
+        w.varint(0).varint(0).varint(0); // no constraints
+        w.varint(0); // default skin: no slots, i.e. no default skin
+        w.varint(2); // named skins
+        for name in [1usize, 2] {
+            w.string_ref(Some(name)).varint(0).varint(0).varint(0).varint(0);
+            w.varint(1).varint(0).varint(1); // one slot, slot 0, one entry
+            w.string_ref(Some(0)).string_ref(Some(0)).u8(TYPE_MESH); // placeholder, name
+            w.string_ref(Some(0)).u32(0xFFFF_FFFF);
+            w.varint(3).floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+            w.varint(3).u16(0).u16(1).u16(2);
+            w.bool(false).floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+            w.varint(3).bool(false); // hull length, no sequence
+        }
+        w.varint(0); // events
+        w.varint(1).string(Some("idle"));
+        w.varint(0).varint(0).varint(0).varint(0).varint(0); // slot..path timelines
+        w.varint(1).varint(file_skin).varint(1).varint(0).varint(1); // deform: skin, slot 0, one attachment
+        w.string_ref(Some(0)).u8(ATTACHMENT_DEFORM);
+        w.varint(1).varint(0); // one frame, no beziers
+        w.f32(0.0).varint(2).varint(0).f32(1.0).f32(2.0);
+        w.varint(0).varint(0); // draw order, events
+        w.out
+    }
+
+    #[test]
+    fn deform_skin_indices_skip_an_absent_default_skin() {
+        for (file_skin, ir_skin) in [(0, SkinId(1)), (1, SkinId(2))] {
+            let (ir, _) = decode_fixture(&empty_default_skin_fixture(file_skin)).expect("should decode");
+            let expected = ir.resolve_attachment(ir_skin, SlotId(0), "m").expect("mesh should be bound");
+            match ir.animations[0].timelines.as_slice() {
+                [Timeline::Deform { skin, attachment, .. }] => {
+                    assert_eq!((*skin, *attachment), (ir_skin, expected), "file skin {file_skin}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_deform_skin_index_counts_only_the_files_own_skins() {
+        let err = decode_fixture(&empty_default_skin_fixture(2)).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("skin index 2 out of range (2 available)"), "{err}");
+    }
+
+    #[test]
+    fn deform_skin_index_zero_is_the_default_skin_when_the_file_has_one() {
+        // The shared fixture has a default skin; its mesh-less region is not
+        // deformable, but the skin index must still be accepted as skin 0.
+        let bytes = fixture(|w| {
+            w.varint(0).varint(0).varint(0).varint(0).varint(0);
+            w.varint(1).varint(0).varint(1).varint(0).varint(1);
+            w.string_ref(index_of("body")).u8(ATTACHMENT_DEFORM);
+            w.varint(0).varint(0);
+            w.varint(0).varint(0);
+        });
+        assert!(decode_fixture(&bytes).is_ok());
+        let err = decode_fixture(&fixture(|w| {
+            w.varint(0).varint(0).varint(0).varint(0).varint(0);
+            w.varint(1).varint(1);
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("skin index 1 out of range (1 available)"), "{err}");
     }
 }
