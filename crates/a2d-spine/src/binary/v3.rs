@@ -56,14 +56,14 @@ pub fn decode(
     let mut ir = SpineIr { atlas, ..Default::default() };
     let nonessential = read_header(&mut r, detection, &mut ir)?;
     let strings = read_string_table(&mut r)?;
-    let ctx = Ctx { strings, nonessential };
+    let mut ctx = Ctx { strings, nonessential, has_default_skin: true };
 
     read_bones(&mut r, &ctx, &mut ir, report)?;
     read_slots(&mut r, &ctx, &mut ir, report)?;
     read_ik(&mut r, &mut ir, report)?;
     read_transform(&mut r, &mut ir)?;
     read_path(&mut r, &mut ir)?;
-    read_skins(&mut r, &ctx, &mut ir, report)?;
+    ctx.has_default_skin = read_skins(&mut r, &ctx, &mut ir, report)?;
     read_events(&mut r, &ctx, &mut ir)?;
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
@@ -76,6 +76,8 @@ pub fn decode(
 struct Ctx {
     strings: Vec<Option<String>>,
     nonessential: bool,
+    /// False when the file's default skin is empty; the official runtimes then omit it from the skin list.
+    has_default_skin: bool,
 }
 
 impl Ctx {
@@ -370,7 +372,7 @@ fn read_skins(
     ctx: &Ctx,
     ir: &mut SpineIr,
     report: &mut LoadReport,
-) -> Result<(), DecodeError> {
+) -> Result<bool, DecodeError> {
     // The default skin is always index 0 in the IR, even when the file has none.
     ir.skins.push(Skin::new("default"));
     let mut pending_clips: Vec<(AttachmentId, usize)> = Vec::new();
@@ -425,7 +427,7 @@ fn read_skins(
                 .warn(Degradation::MissingReference { kind: "clipping end slot".into(), name: end_index.to_string() }),
         }
     }
-    Ok(())
+    Ok(default_slot_count > 0)
 }
 
 fn read_skin_body(
@@ -863,7 +865,14 @@ fn read_animation(
 
     // Deform timelines.
     for _ in 0..r.count("deform skin")? {
-        let skin = SkinId(r.index("skin index", ir.skins.len())?);
+        // The file indexes the runtime's skin list, which omits an empty default skin; the IR always has it at 0.
+        let offset = usize::from(!ctx.has_default_skin);
+        let file_skin = r.index("skin index", ir.skins.len() - offset)?;
+        let skin = SkinId(
+            file_skin
+                .checked_add(offset as u16)
+                .ok_or_else(|| DecodeError::corrupt("skin index beyond the u16 id range"))?,
+        );
         for _ in 0..r.count("deform slot")? {
             let slot = SlotId(r.index("slot index", ir.slots.len())?);
             for _ in 0..r.count("deform attachment")? {
