@@ -38,6 +38,24 @@ const REACTION_MIX: Duration = Duration::from_millis(200);
 /// hand over a delta of minutes and teleport the character mid-animation.
 const MAX_FRAME_STEP: Duration = Duration::from_millis(100);
 
+/// The animation step for a measured frame delta: smoothed by the clock, then
+/// capped, so a long gap (a minimized window, a sleeping machine) is one
+/// bounded step.
+fn frame_dt(clock: &mut FrameClock, measured: Duration) -> Duration {
+    clock.step(measured, MAX_FRAME_STEP).min(MAX_FRAME_STEP)
+}
+
+/// How often a minimized viewer wakes to poll the tray, the exit deadline and
+/// the window state.
+const IDLE_WAKE: Duration = Duration::from_millis(250);
+
+/// When to wake next if the viewer should sleep instead of drawing: while the
+/// window is minimized. A hidden (scripted) run is never idle; it draws
+/// straight from `about_to_wait`.
+fn idle_wake(minimized: bool, hidden: bool, now: Instant) -> Option<Instant> {
+    (minimized && !hidden).then(|| now + IDLE_WAKE)
+}
+
 /// How to run the viewer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
@@ -178,6 +196,7 @@ pub fn run_with(
         clock: FrameClock::default(),
         stats: PacingStats::default(),
         last_present: None,
+        idle: Duration::ZERO,
         refresh_period: None,
         cursor: None,
         hovered: false,
@@ -205,8 +224,9 @@ pub fn run_with(
         return Err(unsupported(format!("could not start the viewer: {failure}")));
     }
     // Time spent drawing, falling back to the whole run if a window never came
-    // up. Counting start-up would report a frame rate the viewer never had.
-    let elapsed = app.active_since.map_or_else(|| started.elapsed(), |at| at.elapsed());
+    // up. Counting start-up, or time asleep while minimized, would report a
+    // frame rate the viewer never had.
+    let elapsed = app.active_since.map_or_else(|| started.elapsed(), |at| at.elapsed()).saturating_sub(app.idle);
     Ok(RunSummary {
         frames: app.frames,
         elapsed,
@@ -385,6 +405,8 @@ struct App {
     stats: PacingStats,
     /// When the previous frame was presented, for the late-frame statistics.
     last_present: Option<Instant>,
+    /// Time spent asleep while minimized, left out of the run's frame rate.
+    idle: Duration,
     /// Refresh period of the monitor the window is on, when known.
     refresh_period: Option<Duration>,
     /// Cursor position in physical pixels. Tracked because a drag needs it and
@@ -652,9 +674,14 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        // Backstop: a redraw requested elsewhere (hover, a move) while the
+        // window is minimized must not advance or draw the model either.
+        if !self.hidden && self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true)) {
+            return;
+        }
         let now = Instant::now();
         let measured = now.duration_since(self.last_frame);
-        let dt = self.clock.step(measured, MAX_FRAME_STEP).min(MAX_FRAME_STEP);
+        let dt = frame_dt(&mut self.clock, measured);
         self.last_frame = now;
 
         let paused = self.state.is_paused();
@@ -1102,6 +1129,23 @@ impl ApplicationHandler for App {
             return;
         }
         self.update_hover();
+        let minimized = self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true));
+        if let Some(wake) = idle_wake(minimized, self.hidden, Instant::now()) {
+            // Nobody can see a minimized window, and Windows still paints it
+            // whenever we ask. Sleep instead, waking often enough for the tray,
+            // the exit deadline and the restore. Resetting the frame and
+            // present times means the first frame after the restore sees a
+            // normal delta and no false stall; the slept time is kept out of
+            // the run's frame rate.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+            let now = Instant::now();
+            self.idle += now.duration_since(self.last_frame);
+            self.last_frame = now;
+            self.last_present = None;
+            self.clock.reset();
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Poll);
         if self.hidden {
             // Windows delivers no `RedrawRequested` to an invisible window
             // (there is nothing to paint), so asking would leave a scripted run
@@ -1117,6 +1161,24 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_minimized_window_sleeps_and_anything_else_draws() {
+        let now = Instant::now();
+        assert_eq!(idle_wake(true, false, now), Some(now + IDLE_WAKE));
+        assert_eq!(idle_wake(false, false, now), None);
+        assert_eq!(idle_wake(true, true, now), None);
+        assert_eq!(idle_wake(false, true, now), None);
+    }
+
+    #[test]
+    fn a_long_gap_is_one_clamped_step() {
+        let mut clock = FrameClock::new(Some(Duration::from_secs_f64(1.0 / 60.0)));
+        for _ in 0..30 {
+            frame_dt(&mut clock, Duration::from_secs_f64(1.0 / 60.0));
+        }
+        assert_eq!(frame_dt(&mut clock, Duration::from_secs(3600)), MAX_FRAME_STEP);
+    }
 
     #[test]
     fn every_zone_resizes_in_its_own_direction() {
