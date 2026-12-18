@@ -30,6 +30,7 @@ env:
 jobs:
   linux:
     name: Format, lints and tests (Linux)
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -64,6 +65,7 @@ jobs:
     # The DirectComposition surface and the global cursor query are compiled
     # only on Windows, so a Linux run never type-checks them.
     name: Lints (Windows)
+    timeout-minutes: 30
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
