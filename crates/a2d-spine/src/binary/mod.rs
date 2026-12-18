@@ -160,6 +160,10 @@ mod tests {
 
     /// Builds a Spine 3.8 skeleton covering every construct the decoder handles.
     fn fixture(nonessential: bool) -> Vec<u8> {
+        fixture_with(nonessential, write_idle_animation)
+    }
+
+    fn fixture_with(nonessential: bool, animation: impl FnOnce(&mut SkelWriter)) -> Vec<u8> {
         let mut w = SkelWriter::new();
 
         // Header.
@@ -327,7 +331,7 @@ mod tests {
         // Animations.
         w.varint(1);
         w.string(Some("idle"));
-        write_idle_animation(&mut w);
+        animation(&mut w);
         w.finish()
     }
 
@@ -699,6 +703,32 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_timeline_target_index_beyond_u16_is_corrupt_not_wrapped() {
+        // 65536 would wrap to slot 0, which exists.
+        let bytes = fixture_with(true, |w| {
+            w.varint(1).varint(65536);
+        });
+        let detection = crate::detect::detect(&bytes).expect("fixture should be detected");
+        let mut report = LoadReport::new();
+        let err = decode(&bytes, &detection, Atlas::default(), &mut report).unwrap_err();
+        assert!(matches!(err, crate::DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("slot index 65536"), "{err}");
+    }
+
+    #[test]
+    fn a_timeline_target_past_the_slot_count_is_corrupt() {
+        // The fixture has two slots, so slot 2 fits in a u16 but does not exist.
+        let bytes = fixture_with(true, |w| {
+            w.varint(1).varint(2);
+        });
+        let detection = crate::detect::detect(&bytes).expect("fixture should be detected");
+        let mut report = LoadReport::new();
+        let err = decode(&bytes, &detection, Atlas::default(), &mut report).unwrap_err();
+        assert!(matches!(err, crate::DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("slot index 2 out of range (2 available)"), "{err}");
     }
 
     #[test]

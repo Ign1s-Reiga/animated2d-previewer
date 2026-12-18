@@ -826,11 +826,11 @@ fn read_animation(
 ) -> Result<Animation, DecodeError> {
     let mut anim = Animation::new(name);
 
-    read_slot_timelines(r, ctx, &mut anim)?;
-    read_bone_timelines(r, &mut anim)?;
-    read_ik_timelines(r, &mut anim)?;
-    read_transform_timelines(r, &mut anim)?;
-    read_path_timelines(r, &mut anim)?;
+    read_slot_timelines(r, ctx, ir, &mut anim)?;
+    read_bone_timelines(r, ir, &mut anim)?;
+    read_ik_timelines(r, ir, &mut anim)?;
+    read_transform_timelines(r, ir, &mut anim)?;
+    read_path_timelines(r, ir, &mut anim)?;
     read_deform_timelines(r, ctx, ir, &mut anim, report)?;
     read_draw_order_timeline(r, ir, &mut anim, report)?;
     read_event_timeline(r, ir, &mut anim)?;
@@ -840,9 +840,14 @@ fn read_animation(
     Ok(anim)
 }
 
-fn read_slot_timelines(r: &mut BinaryReader<'_>, ctx: &Ctx, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_slot_timelines(
+    r: &mut BinaryReader<'_>,
+    ctx: &Ctx,
+    ir: &SpineIr,
+    anim: &mut Animation,
+) -> Result<(), DecodeError> {
     for _ in 0..r.count("slot timeline")? {
-        let slot = SlotId(r.varint()? as u16);
+        let slot = SlotId(r.index("slot index", ir.slots.len())?);
         for _ in 0..r.count("slot timeline channel")? {
             let kind = r.u8()?;
             match kind {
@@ -985,9 +990,9 @@ fn color_interp(raw: &RawCurve, t0: f32, a: Rgba, t1: f32, b: Rgba, with_alpha: 
     ]
 }
 
-fn read_bone_timelines(r: &mut BinaryReader<'_>, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_bone_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
     for _ in 0..r.count("bone timeline")? {
-        let bone = BoneId(r.varint()? as u16);
+        let bone = BoneId(r.index("bone index", ir.bones.len())?);
         for _ in 0..r.count("bone timeline channel")? {
             let kind = r.u8()?;
             let timeline = match kind {
@@ -1040,9 +1045,9 @@ fn read_bone_timelines(r: &mut BinaryReader<'_>, anim: &mut Animation) -> Result
     Ok(())
 }
 
-fn read_ik_timelines(r: &mut BinaryReader<'_>, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_ik_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
     for _ in 0..r.count("ik timeline")? {
-        let constraint = IkConstraintId(r.varint()? as u16);
+        let constraint = IkConstraintId(r.index("ik constraint index", ir.ik_constraints.len())?);
         // Mix and softness are curved; the three flags are discrete.
         let frames = read_frame_header(r, 2, "ik timeline")?;
         let mut keys: Vec<IkKey> = Vec::with_capacity(frames);
@@ -1089,9 +1094,9 @@ fn read_ik_timelines(r: &mut BinaryReader<'_>, anim: &mut Animation) -> Result<(
     Ok(())
 }
 
-fn read_transform_timelines(r: &mut BinaryReader<'_>, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_transform_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
     for _ in 0..r.count("transform timeline")? {
-        let constraint = TransformConstraintId(r.varint()? as u16);
+        let constraint = TransformConstraintId(r.index("transform constraint index", ir.transform_constraints.len())?);
         let frames = read_frame_header(r, 6, "transform timeline")?;
         let mut keys: Vec<TransformKey> = Vec::with_capacity(frames);
         if frames > 0 {
@@ -1135,9 +1140,9 @@ fn transform_key(time: f32, m: [f32; 6], interp: Interpolation) -> TransformKey 
     }
 }
 
-fn read_path_timelines(r: &mut BinaryReader<'_>, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_path_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
     for _ in 0..r.count("path timeline")? {
-        let constraint = PathConstraintId(r.varint()? as u16);
+        let constraint = PathConstraintId(r.index("path constraint index", ir.path_constraints.len())?);
         for _ in 0..r.count("path timeline channel")? {
             let kind = r.u8()?;
             match kind {
@@ -1202,9 +1207,9 @@ fn read_deform_timelines(
     report: &mut LoadReport,
 ) -> Result<(), DecodeError> {
     for _ in 0..r.count("attachment timeline skin")? {
-        let skin = SkinId(r.varint()? as u16);
+        let skin = SkinId(r.index("skin index", ir.skins.len())?);
         for _ in 0..r.count("attachment timeline slot")? {
-            let slot = SlotId(r.varint()? as u16);
+            let slot = SlotId(r.index("slot index", ir.slots.len())?);
             for _ in 0..r.count("attachment timeline")? {
                 let att_name = ctx.string_ref(r)?.unwrap_or_default();
                 let timeline_type = r.u8()?;
@@ -1298,7 +1303,7 @@ fn read_draw_order_timeline(
         let offset_count = r.count("draw order offset")?;
         let mut moves = Vec::with_capacity(offset_count);
         for _ in 0..offset_count {
-            let slot = SlotId(r.varint()? as u16);
+            let slot = SlotId(r.index("slot index", ir.slots.len())?);
             let offset = r.varint_i32()?;
             moves.push((slot, offset));
         }
@@ -1343,7 +1348,9 @@ fn read_event_timeline(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
             if default.audio_path.is_some() { (r.f32()?, r.f32()?) } else { (default.volume, default.balance) };
         keys.push(EventKey {
             time,
-            event: EventId(index as u16),
+            event: EventId(u16::try_from(index).map_err(|_| {
+                DecodeError::corrupt_at(format!("event index {index} exceeds u16"), r.position() as u64)
+            })?),
             int_value,
             float_value,
             string_value,
@@ -1514,6 +1521,28 @@ mod tests {
         // spec §4.9; a silent load would be the thing that rule forbids.
         let (_, report) = decode_fixture(&fixture(empty_animation)).expect("should decode");
         assert!(report.to_string().contains("not been checked against a real export"), "{report}");
+    }
+
+    #[test]
+    fn a_timeline_target_index_beyond_u16_is_corrupt_not_wrapped() {
+        // 65536 would wrap to slot 0, which exists.
+        let bytes = fixture(|w| {
+            w.varint(1).varint(65536);
+        });
+        let err = decode_fixture(&bytes).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("slot index 65536"), "{err}");
+    }
+
+    #[test]
+    fn a_timeline_target_past_the_slot_count_is_corrupt() {
+        // The fixture has one slot, so slot 1 fits in a u16 but does not exist.
+        let bytes = fixture(|w| {
+            w.varint(1).varint(1);
+        });
+        let err = decode_fixture(&bytes).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("slot index 1 out of range (1 available)"), "{err}");
     }
 
     #[test]
