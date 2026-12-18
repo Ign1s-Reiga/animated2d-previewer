@@ -119,7 +119,10 @@ impl GpuContext {
             required_features: wgpu::Features::empty(),
             // Downlevel defaults so integrated and older GPUs are not excluded.
             required_limits: limits,
-            memory_hints: wgpu::MemoryHints::default(),
+            // On DX12 and Vulkan this asks for small allocation blocks, so a mascot
+            // holding a few textures does not reserve hundreds of MB it never
+            // fills. Metal and GL ignore it.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| RenderError::DeviceRequest(e.to_string()))?;
