@@ -21,14 +21,16 @@
 //! | `Space` | pause / resume |
 //! | `Tab` | next animation |
 //! | `M` | next model |
+//! | `L` | follow the cursor (Cubism models with a look rig) |
 //! | `T` | toggle always-on-top |
 //! | `C` | toggle click-through |
 //! | `F` | mirror horizontally |
 //! | `R` | reset size and position |
 //! | `Esc` | quit |
 //!
-//! Everything above is also in the tray menu, which stays reachable when
-//! click-through is on and the window receives no mouse events.
+//! Every key above is also in the tray menu except `F`; the mouse actions
+//! (moving, clicking, scaling, resizing) are not. The tray stays reachable
+//! when click-through is on and the window receives no mouse events.
 //!
 //! A click is a press released before the pointer has moved about 4 logical
 //! pixels; past that it is a drag. A model that declares hit areas reacts only

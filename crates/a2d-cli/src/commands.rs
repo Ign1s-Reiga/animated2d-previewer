@@ -411,10 +411,7 @@ fn open_spine_bundle(
 Opening {} in the desktop viewer.",
         path.display()
     )?;
-    writeln!(
-        out,
-        "  drag to move, scroll to scale, Space pauses, Tab cycles animations, L follows the cursor, Esc quits."
-    )?;
+    print_controls(out)?;
     if let Some(after) = flags.exit_after {
         writeln!(out, "  quitting automatically after {:.1}s.", after.as_secs_f32())?;
     }
@@ -571,10 +568,7 @@ fn preview_cubism(
 Opening {} in the desktop viewer.",
         path.display()
     )?;
-    writeln!(
-        out,
-        "  drag to move, scroll to scale, Space pauses, Tab cycles animations, L follows the cursor, Esc quits."
-    )?;
+    print_controls(out)?;
     if let Some(after) = flags.exit_after {
         writeln!(out, "  quitting automatically after {:.1}s.", after.as_secs_f32())?;
     }
@@ -751,13 +745,19 @@ pub fn preview(
     }
 }
 
-fn open_viewer(out: &mut dyn std::io::Write, package_dir: &Path, flags: ViewerFlags) -> Result<(), CliError> {
-    writeln!(out, "Opening {} in the desktop viewer.", package_dir.display())?;
+/// The viewer's controls, printed whenever it opens.
+fn print_controls(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
         "  drag to move, scroll to scale, Space pauses, Tab cycles animations, L follows the cursor, Esc quits."
     )?;
-    writeln!(out, "  everything is also in the tray menu.")?;
+    writeln!(out, "  M next model, T always on top, C click-through, F mirror, R resets size and position.")?;
+    writeln!(out, "  the tray menu has all of these except moving, scaling and mirroring.")
+}
+
+fn open_viewer(out: &mut dyn std::io::Write, package_dir: &Path, flags: ViewerFlags) -> Result<(), CliError> {
+    writeln!(out, "Opening {} in the desktop viewer.", package_dir.display())?;
+    print_controls(out)?;
     if let Some(after) = flags.exit_after {
         writeln!(out, "  quitting automatically after {:.1}s.", after.as_secs_f32())?;
     }
