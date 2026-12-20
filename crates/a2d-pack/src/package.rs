@@ -367,6 +367,29 @@ mod tests {
     use a2d_core::ir::spine::*;
     use a2d_core::{BlendMode, Interpolation, Rgb, Rgba, Vec2};
 
+    #[test]
+    fn a_mesh_whose_triangles_leave_its_vertices_is_corrupt() {
+        // Each damage alone must be refused: an index past the vertices, and a
+        // triangle list that is not whole triangles (indices still in range).
+        let damages: [fn(&mut MeshAttachment); 2] = [|m| m.triangles[1] = 5, |m| m.triangles.push(0)];
+        for damage in damages {
+            let mut ir = rich_ir();
+            let mesh = ir
+                .attachments
+                .iter_mut()
+                .find_map(|a| match &mut a.kind {
+                    AttachmentKind::Mesh(m) if m.triangles.len() >= 3 => Some(m),
+                    _ => None,
+                })
+                .expect("rich_ir has a mesh");
+            damage(mesh); // the mesh has two vertices
+            let bytes = Package::from_spine(ir, "t").encode_model().expect("encodes");
+            let err = Package::decode_model(&bytes).expect_err("must be refused");
+            assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+            assert!(err.to_string().contains("do not match its 2 uvs"), "{err}");
+        }
+    }
+
     /// A skeleton exercising every construct the encoder handles.
     fn rich_ir() -> SpineIr {
         let mut ir = SpineIr {

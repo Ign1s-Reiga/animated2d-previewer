@@ -458,6 +458,18 @@ fn read_attachment(r: &mut Reader<'_>) -> Result<Attachment, DecodeError> {
         }),
         other => return Err(DecodeError::corrupt(format!("unknown attachment tag {other}"))),
     };
+    if let AttachmentKind::Mesh(m) = &kind {
+        // The renderer draws a mesh only if its triangles index its own vertices.
+        let n = m.uvs.len();
+        if m.vertices.vertex_count() != n
+            || m.triangles.len() % 3 != 0
+            || m.triangles.iter().any(|&t| usize::from(t) >= n)
+        {
+            return Err(DecodeError::corrupt(format!(
+                "mesh {name:?}: its triangles or vertices do not match its {n} uvs"
+            )));
+        }
+    }
     Ok(Attachment { name, kind })
 }
 

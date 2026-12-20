@@ -571,6 +571,12 @@ fn read_attachment(
             } else {
                 (Vec::new(), Vec2::ZERO)
             };
+            if triangles.len() % 3 != 0 {
+                return Err(DecodeError::corrupt_at(
+                    format!("{context}: {} triangle indices is not a whole number of triangles", triangles.len()),
+                    r.position() as u64,
+                ));
+            }
             if let Some(&max) = triangles.iter().max() {
                 if max as usize >= vertex_count {
                     return Err(DecodeError::corrupt_at(

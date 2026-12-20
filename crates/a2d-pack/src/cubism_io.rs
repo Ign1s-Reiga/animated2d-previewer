@@ -672,6 +672,12 @@ fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
                 return Err(out_of_range("clipping mask", *mask as usize, ir.drawables.len()));
             }
         }
+        if d.indices.len() % 3 != 0 {
+            return Err(DecodeError::corrupt(format!(
+                "drawable {i} has {} indices, not a whole number of triangles",
+                d.indices.len()
+            )));
+        }
         // Every index must land inside the drawable's own vertices, which is
         // the check that stops a stale package drawing another mesh's shape.
         for index in &d.indices {
