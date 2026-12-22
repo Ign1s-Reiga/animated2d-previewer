@@ -11,11 +11,11 @@ pub mod fields;
 
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
-use a2d_core::ir::spine::EventData;
 use a2d_core::ir::spine::{
     Attachment, AttachmentKind, Bone, BoneLocal, IkConstraint, PathConstraint, PathPositionMode, PathRotateMode,
     PathSpacingMode, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, TransformConstraint, TransformInherit,
 };
+use a2d_core::ir::spine::{EventData, DEFAULT_SKIN};
 use a2d_core::{BlendMode, DecodeError, Degradation, LoadReport, Rgb, Rgba, Vec2};
 use serde_json::Value;
 
@@ -434,8 +434,12 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
         ir.skins.push(Skin::new(name));
     }
     ir.check_handles()?;
-    if indices.iter().filter(|&&i| i == 0).count() > 1 {
-        report.note("skins: a second skin named \"default\" is merged into the default skin");
+    let merged_default = indices.iter().filter(|&&i| i == 0).count() > 1;
+    if merged_default {
+        report.note(
+            "skins: a second skin named \"default\" is merged into the default skin; where both bind a \
+             placeholder the later one wins, and the later entry's bone list replaces the earlier one",
+        );
     }
 
     for ((skin_name, attachments, meta), index) in skins.into_iter().zip(indices) {
@@ -484,6 +488,15 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
                 ir.skins[skin_id.index()].entries.push(SkinEntry { slot, name: placeholder.clone(), attachment: id });
             }
         }
+    }
+    if merged_default {
+        // Spine makes the last `default` entry the default skin, so a later binding
+        // wins: reversed, a stable sort puts it first among equal keys, and dedup
+        // keeps the first.
+        let skin = &mut ir.skins[DEFAULT_SKIN.index()];
+        skin.entries.reverse();
+        skin.sort_entries();
+        skin.entries.dedup_by(|a, b| a.slot == b.slot && a.name == b.name);
     }
 
     for (id, end_name) in pending_clips {
@@ -687,6 +700,23 @@ mod tests {
         let text = report.to_string();
         assert!(text.contains("1 repeated skin name(s) (\"blue\")"), "{text}");
         assert!(text.contains("second skin named \"default\" is merged"), "{text}");
+    }
+
+    #[test]
+    fn a_later_default_entry_wins_a_shared_placeholder() {
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"},{"name":"arm","parent":"root"}],"slots":[{"name":"body","bone":"root"}],
+               "skins":[{"name":"default","bones":["arm"],"attachments":{"body":{"shirt":{"path":"old"},"hat":{}}}},
+                        {"name":"default","attachments":{"body":{"shirt":{"path":"new"}}}}]"#,
+        );
+        let (ir, report) = decode_str(&bytes);
+        let shirt = ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "shirt").expect("bound");
+        assert_eq!(ir.attachment(shirt).unwrap().kind.region_path(), Some("new"));
+        let shirts = ir.skins[0].entries.iter().filter(|e| e.name == "shirt").count();
+        assert_eq!(shirts, 1, "the later entry replaces the earlier one");
+        assert!(ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "hat").is_some(), "unshared placeholders merge");
+        assert!(ir.skins[0].bones.is_empty(), "the later entry's (empty) bone list wins too");
+        assert!(report.to_string().contains("the later one wins"), "{report}");
     }
 
     #[test]
