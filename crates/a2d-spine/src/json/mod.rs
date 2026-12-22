@@ -11,11 +11,11 @@ pub mod fields;
 
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
-use a2d_core::ir::spine::EventData;
 use a2d_core::ir::spine::{
     Attachment, AttachmentKind, Bone, BoneLocal, IkConstraint, PathConstraint, PathPositionMode, PathRotateMode,
     PathSpacingMode, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, TransformConstraint, TransformInherit,
 };
+use a2d_core::ir::spine::{EventData, DEFAULT_SKIN};
 use a2d_core::{BlendMode, DecodeError, Degradation, LoadReport, Rgb, Rgba, Vec2};
 use serde_json::Value;
 
@@ -434,21 +434,16 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
         ir.skins.push(Skin::new(name));
     }
     ir.check_handles()?;
-    if indices.iter().filter(|&&i| i == 0).count() > 1 {
+    let merged_default = indices.iter().filter(|&&i| i == 0).count() > 1;
+    if merged_default {
         report.note(
             "skins: a second skin named \"default\" is merged into the default skin; where both bind a \
-             placeholder, or list bones, the later one wins",
+             placeholder the later one wins, and the later entry's bone list replaces the earlier one",
         );
     }
 
-    let mut default_entries = 0;
     for ((skin_name, attachments, meta), index) in skins.into_iter().zip(indices) {
         let skin_id = SkinId::from_index(index).ok_or_else(|| DecodeError::corrupt("skin index out of range"))?;
-        // Spine makes the last `default` entry the default skin, so a later one wins.
-        let merging = index == 0 && {
-            default_entries += 1;
-            default_entries > 1
-        };
 
         if let Some(meta) = meta {
             let mut m = Fields::new(meta, format!("skins.{skin_name}"));
@@ -490,16 +485,18 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
                     pending_clips.push((id, end.to_string()));
                 }
                 ir.attachments.push(attachment);
-                let entries = &mut ir.skins[skin_id.index()].entries;
-                // Only a merge can repeat a placeholder, so only a merge pays for the search.
-                let earlier =
-                    if merging { entries.iter_mut().find(|e| e.slot == slot && e.name == *placeholder) } else { None };
-                match earlier {
-                    Some(entry) => entry.attachment = id,
-                    None => entries.push(SkinEntry { slot, name: placeholder.clone(), attachment: id }),
-                }
+                ir.skins[skin_id.index()].entries.push(SkinEntry { slot, name: placeholder.clone(), attachment: id });
             }
         }
+    }
+    if merged_default {
+        // Spine makes the last `default` entry the default skin, so a later binding
+        // wins: reversed, a stable sort puts it first among equal keys, and dedup
+        // keeps the first.
+        let skin = &mut ir.skins[DEFAULT_SKIN.index()];
+        skin.entries.reverse();
+        skin.sort_entries();
+        skin.entries.dedup_by(|a, b| a.slot == b.slot && a.name == b.name);
     }
 
     for (id, end_name) in pending_clips {
