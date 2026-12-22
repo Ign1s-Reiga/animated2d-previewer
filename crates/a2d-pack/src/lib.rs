@@ -12,6 +12,8 @@ pub mod cubism_io;
 pub mod manifest;
 pub mod package;
 pub mod spine_io;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod validate;
 
 pub use manifest::{AnimationEntry, Manifest, ModelType, TextureEntry, FORMAT_VERSION};
