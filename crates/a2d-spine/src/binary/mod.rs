@@ -853,6 +853,30 @@ pub(crate) mod tests {
         w.finish()
     }
 
+    #[test]
+    fn more_events_than_a_handle_can_address_is_corrupt() {
+        let mut w = SkelWriter::new();
+        w.string(Some("HASH1234567")).string(Some("3.8.99"));
+        w.f32(0.0).f32(0.0).f32(100.0).f32(100.0).bool(false);
+        w.varint(1).string(Some("e")); // string table
+        w.varint(1).string(Some("root")); // one root bone
+        w.f32(0.0).f32(0.0).f32(0.0).f32(1.0).f32(1.0).f32(0.0).f32(0.0).f32(0.0);
+        w.varint(0).bool(false);
+        w.varint(0); // no slots
+        w.varint(0).varint(0).varint(0); // no constraints
+        w.varint(0).varint(0); // no default skin, no named skins
+        w.varint(65_537); // one more event than an EventId can address
+        for _ in 0..65_537 {
+            w.string_ref(Some(0)).varint(0).f32(0.0).string(Some("")).string(None);
+        }
+        w.varint(0); // no animations
+        let bytes = w.finish();
+        let detection = crate::detect::detect(&bytes).expect("fixture should be detected");
+        let err = decode(&bytes, &detection, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("65537 events"), "{err}");
+    }
+
     fn decode_empty_default(file_skin: u32) -> Result<SpineIr, DecodeError> {
         let bytes = empty_default_skin_fixture(file_skin);
         let detection = crate::detect::detect(&bytes).expect("fixture should be detected");

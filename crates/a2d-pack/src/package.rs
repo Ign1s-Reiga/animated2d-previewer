@@ -390,6 +390,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn more_events_than_a_handle_can_address_is_corrupt() {
+        let mut ir = rich_ir();
+        ir.events = vec![ir.events[0].clone(); 65_537];
+        let bytes = Package::from_spine(ir, "t").encode_model().expect("encodes");
+        let err = Package::decode_model(&bytes).expect_err("must be refused");
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("65537 events"), "{err}");
+    }
+
     /// A skeleton exercising every construct the encoder handles.
     fn rich_ir() -> SpineIr {
         let mut ir = SpineIr {

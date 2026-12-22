@@ -56,6 +56,8 @@ pub fn decode(
     read_skins(&mut f, &mut ir, report)?;
     read_events(&mut f, &mut ir, report);
 
+    // Timelines narrow constraint and event positions to their u16 handles.
+    ir.check_handles()?;
     // Skins must be complete before animations, because deform timelines
     // address attachments through them.
     ir.rebuild_derived();
@@ -515,6 +517,17 @@ mod tests {
 
     fn skeleton(body: &str) -> Vec<u8> {
         format!("{{\"skeleton\":{{\"spine\":\"3.8.99\",\"hash\":\"abc\"}},{body}}}").into_bytes()
+    }
+
+    #[test]
+    fn more_events_than_a_handle_can_address_is_corrupt() {
+        // Past 65,536 an event timeline's EventId would wrap to an earlier event.
+        let events: Vec<String> = (0..65_537).map(|i| format!("\"e{i}\":{{}}")).collect();
+        let bytes = skeleton(&format!("\"bones\":[{{\"name\":\"root\"}}],\"events\":{{{}}}", events.join(",")));
+        let d = detect::detect(&bytes).expect("detectable");
+        let err = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("65537 events"), "{err}");
     }
 
     fn decode_str(bytes: &[u8]) -> (SpineIr, LoadReport) {

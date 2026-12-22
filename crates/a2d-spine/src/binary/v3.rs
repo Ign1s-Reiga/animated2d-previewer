@@ -65,6 +65,7 @@ pub fn decode(
     read_path(&mut r, &mut ir)?;
     ctx.has_default_skin = read_skins(&mut r, &ctx, &mut ir, report)?;
     read_events(&mut r, &ctx, &mut ir)?;
+    ir.check_handles()?;
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
 
