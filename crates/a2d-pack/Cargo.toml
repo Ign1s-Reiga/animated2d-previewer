@@ -12,5 +12,9 @@ a2d-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[features]
+# Cubism IR fixtures for other crates' tests; never enabled in release builds.
+testing = []
+
 [dev-dependencies]
 a2d-core = { workspace = true, features = ["testing"] }

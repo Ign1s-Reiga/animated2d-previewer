@@ -28,4 +28,5 @@ a2d-desktop.workspace = true
 
 [dev-dependencies]
 a2d-core = { workspace = true, features = ["testing"] }
+a2d-pack = { workspace = true, features = ["testing"] }
 a2d-unity = { workspace = true, features = ["testing"] }
