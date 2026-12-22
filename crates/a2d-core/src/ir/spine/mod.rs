@@ -33,7 +33,11 @@ pub use constraint::{
 pub use skeleton::{Bone, BoneLocal, SkeletonMetadata, Skin, SkinEntry, Slot, TransformInherit, DEFAULT_SKIN};
 
 use crate::ir::atlas::Atlas;
-use crate::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
+use crate::ir::ids::{
+    AtlasPageId, AtlasRegionId, AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, SkinId, SlotId,
+    TransformConstraintId,
+};
+use crate::DecodeError;
 
 /// A fully normalised Spine skeleton.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -108,10 +112,40 @@ impl SpineIr {
         None
     }
 
+    /// Rejects an arena holding more entries than its handle type can address.
+    ///
+    /// Past the limit a handle would wrap to an earlier, valid-looking entry,
+    /// so every decoder calls this before the IR is used.
+    pub fn check_handles(&self) -> Result<(), DecodeError> {
+        // Whether the handle type can address this index.
+        type Addressable = fn(usize) -> bool;
+        let arenas: [(&str, usize, Addressable); 10] = [
+            ("bones", self.bones.len(), |i| BoneId::from_index(i).is_some()),
+            ("slots", self.slots.len(), |i| SlotId::from_index(i).is_some()),
+            ("skins", self.skins.len(), |i| SkinId::from_index(i).is_some()),
+            ("attachments", self.attachments.len(), |i| AttachmentId::from_index(i).is_some()),
+            ("ik constraints", self.ik_constraints.len(), |i| IkConstraintId::from_index(i).is_some()),
+            ("transform constraints", self.transform_constraints.len(), |i| {
+                TransformConstraintId::from_index(i).is_some()
+            }),
+            ("path constraints", self.path_constraints.len(), |i| PathConstraintId::from_index(i).is_some()),
+            ("events", self.events.len(), |i| EventId::from_index(i).is_some()),
+            ("atlas pages", self.atlas.pages.len(), |i| AtlasPageId::from_index(i).is_some()),
+            ("atlas regions", self.atlas.regions.len(), |i| AtlasRegionId::from_index(i).is_some()),
+        ];
+        for (what, len, addressable) in arenas {
+            if len > 0 && !addressable(len - 1) {
+                return Err(DecodeError::corrupt(format!("skeleton has {len} {what}, more than a handle can address")));
+            }
+        }
+        Ok(())
+    }
+
     /// Restores every sorted-order invariant and rebuilds the constraint order.
     ///
     /// Decoders call this once, at the end of normalisation. Everything that
-    /// binary-searches depends on it.
+    /// binary-searches depends on it. Constraint indices are only meaningful
+    /// once [`check_handles`](Self::check_handles) has passed.
     pub fn rebuild_derived(&mut self) {
         for skin in &mut self.skins {
             skin.sort_entries();
@@ -217,5 +251,30 @@ mod tests {
         let before = a.clone();
         a.rebuild_derived();
         assert_eq!(a, before);
+    }
+
+    #[test]
+    fn an_arena_past_its_handle_range_is_corrupt() {
+        let event = |i: usize| EventData {
+            name: format!("e{i}"),
+            int_value: 0,
+            float_value: 0.0,
+            string_value: String::new(),
+            audio_path: None,
+            volume: 1.0,
+            balance: 0.0,
+        };
+        let mut model = ir();
+        assert!(model.check_handles().is_ok());
+        // 65,536 entries is the most a u16 handle can address.
+        model.events = (0..65_536).map(event).collect();
+        assert!(model.check_handles().is_ok());
+        model.events.push(event(65_536));
+        let err = model.check_handles().unwrap_err().to_string();
+        assert!(err.contains("65537 events"), "{err}");
+
+        let mut model = ir();
+        model.bones = (0..65_537).map(|i| Bone::new(format!("b{i}"), None)).collect();
+        assert!(model.check_handles().unwrap_err().to_string().contains("65537 bones"));
     }
 }

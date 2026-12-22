@@ -119,6 +119,7 @@ pub fn decode(
     read_path(&mut r, &mut ir)?;
     ctx.has_default_skin = read_skins(&mut r, &ctx, &mut ir, report)?;
     read_events(&mut r, &ctx, &mut ir)?;
+    ir.check_handles()?;
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
 
@@ -1423,6 +1424,11 @@ mod tests {
     /// Laid out by hand against the layout documented at the top of this
     /// module. If the decoder and this disagree, the round-trip fails.
     fn fixture(animation: impl FnOnce(&mut SkelWriter)) -> Vec<u8> {
+        fixture_with_events(0, animation)
+    }
+
+    /// [`fixture`] declaring `events` events, all named `body`.
+    fn fixture_with_events(events: u32, animation: impl FnOnce(&mut SkelWriter)) -> Vec<u8> {
         let mut w = SkelWriter::new();
 
         // Header: an integer hash, then version, origin, size, and no editor data.
@@ -1476,7 +1482,10 @@ mod tests {
         w.bool(false); // no sequence
 
         w.varint(0); // no named skins
-        w.varint(0); // no events
+        w.varint(events);
+        for _ in 0..events {
+            w.string_ref(index_of("body")).varint(0).f32(0.0).string(Some("")).string(None);
+        }
 
         // One animation.
         w.varint(1);
@@ -1497,6 +1506,14 @@ mod tests {
         let mut report = LoadReport::new();
         let ir = decode(bytes, &detection("4.1.23", 1), Atlas::default(), &mut report)?;
         Ok((ir, report))
+    }
+
+    #[test]
+    fn more_events_than_a_handle_can_address_is_corrupt() {
+        let err = decode_fixture(&fixture_with_events(65_537, empty_animation)).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("65537 events"), "{err}");
+        assert!(decode_fixture(&fixture_with_events(65_536, empty_animation)).is_ok());
     }
 
     #[test]

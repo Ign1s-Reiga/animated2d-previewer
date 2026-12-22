@@ -50,6 +50,7 @@ pub fn read(r: &mut Reader<'_>) -> Result<SpineIr, DecodeError> {
         atlas: read_atlas(r)?,
         constraint_order: Vec::new(),
     };
+    ir.check_handles()?;
     ir.rebuild_derived();
     validate_references(&ir)?;
     Ok(ir)
