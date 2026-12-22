@@ -8,6 +8,7 @@ pub mod animation;
 pub mod attachment;
 pub mod curve;
 pub mod fields;
+mod keys;
 
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
@@ -36,6 +37,14 @@ pub fn decode(
 ) -> Result<SpineIr, DecodeError> {
     let root: Value = serde_json::from_slice(bytes)
         .map_err(|e| DecodeError::corrupt_at(format!("skeleton JSON is not parseable: {e}"), e.line() as u64))?;
+    let (repeated, total) = keys::repeated_keys(bytes, 5);
+    if total > 0 {
+        let more = if total > repeated.len() { ", ..." } else { "" };
+        report.note(format!(
+            "{total} repeated JSON key(s) ({}{more}); only the last value of each is read",
+            repeated.join(", ")
+        ));
+    }
     let family = detection.family().ok_or_else(|| {
         DecodeError::unsupported_version(
             a2d_core::ModelKind::Spine,
@@ -1187,5 +1196,20 @@ mod tests {
             }
             assert!(structural.get()[1] >= 1500, "{name}: most structural cases should reach the decoder");
         }
+    }
+
+    #[test]
+    fn a_repeated_object_key_is_noted_and_its_last_value_read() {
+        // The 3.7 object form keys skins by name, so a repeated skin is a repeated key.
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"}],"slots":[{"name":"body","bone":"root"}],
+               "skins":{"default":{},"blue":{"body":{"shirt":{}}},"blue":{"body":{"hat":{}}}}"#,
+        );
+        let (ir, report) = decode_str(&bytes);
+        let blue = ir.skin_by_name("blue").expect("one blue skin");
+        assert!(ir.resolve_attachment(blue, SlotId(0), "hat").is_some());
+        assert!(ir.resolve_attachment(blue, SlotId(0), "shirt").is_none());
+        let text = report.to_string();
+        assert!(text.contains("1 repeated JSON key(s) (skeleton.skins.blue)"), "{text}");
     }
 }
