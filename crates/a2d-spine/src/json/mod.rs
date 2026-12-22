@@ -422,36 +422,20 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
 
     // The default skin is always index 0, so lookups never special-case it.
     // Every other entry is its own skin, as in the binary format, even when a
-    // name repeats; a lookup by name then finds the first.
+    // name repeats (`normalize::finish` notes that).
     ir.skins.push(Skin::new("default"));
     let mut indices = Vec::with_capacity(skins.len());
-    let mut seen = std::collections::HashSet::new();
-    let (mut repeated, mut default_repeats) = (Vec::new(), false);
     for (name, _, _) in &skins {
-        let again = !seen.insert(name.as_str());
         if name == "default" {
-            default_repeats |= again;
             indices.push(0);
             continue;
-        }
-        if again {
-            repeated.push(format!("{name:?}"));
         }
         indices.push(ir.skins.len());
         ir.skins.push(Skin::new(name));
     }
     ir.check_handles()?;
-    // One note each, so a file full of repeats is not reported name by name.
-    if default_repeats {
+    if indices.iter().filter(|&&i| i == 0).count() > 1 {
         report.note("skins: a second skin named \"default\" is merged into the default skin");
-    }
-    if !repeated.is_empty() {
-        let shown = repeated.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        let more = if repeated.len() > 5 { ", ..." } else { "" };
-        report.note(format!(
-            "skins: {} repeated skin name(s) ({shown}{more}); a lookup by name finds the first",
-            repeated.len()
-        ));
     }
 
     for ((skin_name, attachments, meta), index) in skins.into_iter().zip(indices) {
