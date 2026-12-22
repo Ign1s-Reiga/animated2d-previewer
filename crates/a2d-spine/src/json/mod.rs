@@ -10,7 +10,7 @@ pub mod curve;
 pub mod fields;
 
 use a2d_core::ir::atlas::Atlas;
-use a2d_core::ir::ids::{AttachmentId, BoneId, SlotId};
+use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
 use a2d_core::ir::spine::EventData;
 use a2d_core::ir::spine::{
     Attachment, AttachmentKind, Bone, BoneLocal, IkConstraint, PathConstraint, PathPositionMode, PathRotateMode,
@@ -421,18 +421,41 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
     };
 
     // The default skin is always index 0, so lookups never special-case it.
+    // Every other entry is its own skin, as in the binary format, even when a
+    // name repeats; a lookup by name then finds the first.
     ir.skins.push(Skin::new("default"));
+    let mut indices = Vec::with_capacity(skins.len());
+    let mut seen = std::collections::HashSet::new();
+    let (mut repeated, mut default_repeats) = (Vec::new(), false);
     for (name, _, _) in &skins {
-        if name != "default" {
-            ir.skins.push(Skin::new(name));
+        let again = !seen.insert(name.as_str());
+        if name == "default" {
+            default_repeats |= again;
+            indices.push(0);
+            continue;
         }
+        if again {
+            repeated.push(format!("{name:?}"));
+        }
+        indices.push(ir.skins.len());
+        ir.skins.push(Skin::new(name));
     }
-    // Past the handle's range `skin_by_name` below would find nothing.
     ir.check_handles()?;
+    // One note each, so a file full of repeats is not reported name by name.
+    if default_repeats {
+        report.note("skins: a second skin named \"default\" is merged into the default skin");
+    }
+    if !repeated.is_empty() {
+        let shown = repeated.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let more = if repeated.len() > 5 { ", ..." } else { "" };
+        report.note(format!(
+            "skins: {} repeated skin name(s) ({shown}{more}); a lookup by name finds the first",
+            repeated.len()
+        ));
+    }
 
-    for (skin_name, attachments, meta) in skins {
-        let skin_id =
-            ir.skin_by_name(&skin_name).ok_or_else(|| DecodeError::corrupt("skin vanished between passes"))?;
+    for ((skin_name, attachments, meta), index) in skins.into_iter().zip(indices) {
+        let skin_id = SkinId::from_index(index).ok_or_else(|| DecodeError::corrupt("skin index out of range"))?;
 
         if let Some(meta) = meta {
             let mut m = Fields::new(meta, format!("skins.{skin_name}"));
@@ -655,6 +678,31 @@ mod tests {
         let id = ir.resolve_attachment(blue, SlotId(0), "shirt").unwrap();
         assert_eq!(ir.attachment(id).unwrap().kind.region_path(), Some("shirt_blue"));
         assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn a_repeated_skin_name_keeps_each_skin_apart() {
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"}],"slots":[{"name":"body","bone":"root"}],
+               "skins":[{"name":"blue","attachments":{"body":{"shirt":{}}}},
+                        {"name":"blue","attachments":{"body":{"hat":{}}}},
+                        {"name":"default","attachments":{"body":{"a":{}}}},
+                        {"name":"default","attachments":{"body":{"b":{}}}}]"#,
+        );
+        let (ir, report) = decode_str(&bytes);
+        // As in the binary format: each entry is its own skin, and the name finds the first.
+        assert_eq!(ir.skins.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["default", "blue", "blue"]);
+        let (first, second) = (SkinId(1), SkinId(2));
+        assert_eq!(ir.skin_by_name("blue"), Some(first));
+        assert!(ir.skins[1].find(SlotId(0), "shirt").is_some() && ir.skins[1].find(SlotId(0), "hat").is_none());
+        assert!(ir.skins[2].find(SlotId(0), "hat").is_some() && ir.skins[2].find(SlotId(0), "shirt").is_none());
+        assert!(ir.resolve_attachment(second, SlotId(0), "hat").is_some());
+        // Two default entries have only one place to go.
+        assert!(ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "a").is_some());
+        assert!(ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "b").is_some());
+        let text = report.to_string();
+        assert!(text.contains("1 repeated skin name(s) (\"blue\")"), "{text}");
+        assert!(text.contains("second skin named \"default\" is merged"), "{text}");
     }
 
     #[test]
