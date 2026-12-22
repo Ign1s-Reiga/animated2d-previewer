@@ -731,6 +731,15 @@ pub fn preview(
         let package = a2d_import::import_bundle(&bytes, &mut report)?;
         return preview_cubism(out, package_dir, &package, report, frames_dir, flags);
     }
+    // A package already records its importer, so the flag would change nothing.
+    // A missing path falls through to the loader, which says it is missing.
+    if flags.game.is_some() && package_dir.exists() {
+        return Err(DecodeError::UnsupportedFormat(format!(
+            "--game chooses the importer for a Unity bundle, and {} is not one",
+            package_dir.display()
+        ))
+        .into());
+    }
 
     if let Ok(package) = Package::read_from(package_dir) {
         if package.manifest.model_type == a2d_pack::ModelType::Cubism {

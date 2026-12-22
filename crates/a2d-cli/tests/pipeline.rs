@@ -190,6 +190,25 @@ fn preview_exports_the_regression_timestamps() {
 }
 
 #[test]
+fn preview_refuses_game_for_a_package() {
+    let dir = temp_dir("preview-game");
+    Fixture::spine_json().write_to(dir.path());
+    let package_dir = dir.path().join("hero.a2dpack");
+    capture(|out| a2d_cli::import(out, dir.path(), &package_dir, None).map_err(|e| e.to_string()));
+
+    // --game only picks a bundle's importer; on a package it would be silently ignored.
+    let flags =
+        a2d_cli::ViewerFlags { game: a2d_cli::parse_game(Some("spine_bytes")).expect("name"), ..Default::default() };
+    let err = a2d_cli::preview(&mut Vec::new(), &package_dir, Some(&dir.path().join("frames")), flags).unwrap_err();
+    assert!(err.to_string().contains("--game chooses the importer for a Unity bundle"), "{err}");
+
+    // A mistyped path is reported as missing, not blamed on the flag.
+    let missing = dir.path().join("typo.a2dpack");
+    let err = a2d_cli::preview(&mut Vec::new(), &missing, Some(&dir.path().join("frames")), flags).unwrap_err();
+    assert!(!err.to_string().contains("--game"), "{err}");
+}
+
+#[test]
 fn a_missing_texture_is_reported_rather_than_failing_the_import() {
     let dir = temp_dir("missing-texture");
     let mut fixture = Fixture::spine_json();
