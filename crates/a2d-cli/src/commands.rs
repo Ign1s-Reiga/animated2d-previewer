@@ -90,7 +90,7 @@ fn resolve_importer(input: &Path, requested: Option<&str>) -> Result<Importer, D
             // A bundle is identified by what it holds, and one that holds both
             // shapes or neither is an error rather than a guess (spec §10).
             if let Some(bytes) = unity_bundle_bytes(input) {
-                return games::identify_bundle(&bytes);
+                return games::identify_bundle(&bytes).map_err(game_hint);
             }
             Ok(games::guess_importer(input))
         }
@@ -106,6 +106,16 @@ fn named_importer(name: &str) -> Result<Importer, DecodeError> {
             Importer::all().iter().map(|i| i.as_str()).collect::<Vec<_>>().join(", ")
         ))
     })
+}
+
+/// A bundle that could be either family lists the flags that choose one.
+fn game_hint(e: DecodeError) -> DecodeError {
+    match e {
+        DecodeError::Ambiguous { candidates } if candidates.iter().all(|c| Importer::parse(c).is_some()) => {
+            DecodeError::Ambiguous { candidates: candidates.iter().map(|c| format!("--game {c}")).collect() }
+        }
+        other => other,
+    }
 }
 
 /// Reads an optional `--game` value for `preview`.
@@ -715,7 +725,7 @@ pub fn preview(
         // error from the same check `import` uses rather than a pick.
         let importer = match flags.game {
             Some(importer) => importer,
-            None => games::identify_bundle(&bytes)?,
+            None => games::identify_bundle(&bytes).map_err(game_hint)?,
         };
         match importer {
             Importer::UnitySpine => {
@@ -1025,7 +1035,7 @@ fn inspect_unity_bundle(out: &mut dyn std::io::Write, bytes: &[u8], game: Option
     // neither is still described below, since that is what inspect is for.
     let chosen = match game {
         Some(name) => Some(named_importer(name)?),
-        None => games::detect_bundle(bytes)?,
+        None => games::detect_bundle(bytes).map_err(game_hint)?,
     };
     match chosen {
         Some(Importer::UnitySpine) => {
@@ -1266,6 +1276,18 @@ fn classify_path(path: &Path) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use a2d_core::Degradation;
+
+    #[test]
+    fn a_bundle_of_either_family_names_the_flags_that_choose() {
+        let both = DecodeError::Ambiguous { candidates: vec!["unity_spine".into(), "unity_cubism".into()] };
+        assert_eq!(
+            game_hint(both).to_string(),
+            "ambiguous format detection, candidates: --game unity_spine, --game unity_cubism"
+        );
+        // Ambiguity --game cannot settle, such as two rigs, is left as it is.
+        let rigs = DecodeError::Ambiguous { candidates: vec!["hero".into(), "zed".into()] };
+        assert_eq!(game_hint(rigs).to_string(), "ambiguous format detection, candidates: hero, zed");
+    }
 
     #[test]
     fn hit_areas_print_by_name_then_drawable_id_then_index() {
