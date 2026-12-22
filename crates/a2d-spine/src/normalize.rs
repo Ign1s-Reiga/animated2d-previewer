@@ -11,10 +11,32 @@ use a2d_core::{Degradation, LoadReport};
 
 /// Resolves linked meshes and atlas regions, then rebuilds sorted invariants.
 pub fn finish(ir: &mut SpineIr, report: &mut LoadReport) {
+    note_repeated_skin_names(ir, report);
     ir.rebuild_derived();
     resolve_linked_meshes(ir, report);
     resolve_regions(ir, report);
     ir.rebuild_derived();
+}
+
+/// Notes skin names that repeat, once for all of them: each such skin is kept,
+/// but a lookup by name finds the first.
+fn note_repeated_skin_names(ir: &SpineIr, report: &mut LoadReport) {
+    let (mut seen, mut listed) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    // Each repeated name once, however many times it repeats.
+    let repeated: Vec<String> = ir
+        .skins
+        .iter()
+        .filter(|s| !seen.insert(s.name.as_str()) && listed.insert(s.name.as_str()))
+        .map(|s| format!("{:?}", s.name))
+        .collect();
+    if !repeated.is_empty() {
+        let shown = repeated.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let more = if repeated.len() > 5 { ", ..." } else { "" };
+        report.note(format!(
+            "skins: {} repeated skin name(s) ({shown}{more}); a lookup by name finds the first",
+            repeated.len()
+        ));
+    }
 }
 
 /// Rewrites rotate keys so that interpolating them directly takes the shortest arc.
@@ -162,6 +184,23 @@ mod tests {
 
     fn values(keys: &[ScalarKey]) -> Vec<f32> {
         keys.iter().map(|k| k.value).collect()
+    }
+
+    #[test]
+    fn repeated_skin_names_are_noted_once() {
+        let skins = ["default", "a", "a", "a", "b", "default", "b", "c"];
+        let mut ir = SpineIr { skins: skins.iter().map(|n| Skin::new(*n)).collect(), ..Default::default() };
+        let mut report = LoadReport::new();
+        finish(&mut ir, &mut report);
+        assert_eq!(ir.skins.len(), 8, "every skin is kept");
+        let text = report.to_string();
+        assert!(text.contains("3 repeated skin name(s) (\"a\", \"default\", \"b\")"), "{text}");
+        assert_eq!(report.warnings().len(), 1, "{text}");
+
+        let mut ir = SpineIr { skins: vec![Skin::new("default"), Skin::new("a")], ..Default::default() };
+        let mut report = LoadReport::new();
+        finish(&mut ir, &mut report);
+        assert!(report.is_empty(), "{report}");
     }
 
     #[test]
