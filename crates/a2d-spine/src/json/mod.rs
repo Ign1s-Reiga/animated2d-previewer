@@ -435,11 +435,20 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
     }
     ir.check_handles()?;
     if indices.iter().filter(|&&i| i == 0).count() > 1 {
-        report.note("skins: a second skin named \"default\" is merged into the default skin");
+        report.note(
+            "skins: a second skin named \"default\" is merged into the default skin; where both bind a \
+             placeholder, or list bones, the later one wins",
+        );
     }
 
+    let mut default_entries = 0;
     for ((skin_name, attachments, meta), index) in skins.into_iter().zip(indices) {
         let skin_id = SkinId::from_index(index).ok_or_else(|| DecodeError::corrupt("skin index out of range"))?;
+        // Spine makes the last `default` entry the default skin, so a later one wins.
+        let merging = index == 0 && {
+            default_entries += 1;
+            default_entries > 1
+        };
 
         if let Some(meta) = meta {
             let mut m = Fields::new(meta, format!("skins.{skin_name}"));
@@ -481,7 +490,14 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
                     pending_clips.push((id, end.to_string()));
                 }
                 ir.attachments.push(attachment);
-                ir.skins[skin_id.index()].entries.push(SkinEntry { slot, name: placeholder.clone(), attachment: id });
+                let entries = &mut ir.skins[skin_id.index()].entries;
+                // Only a merge can repeat a placeholder, so only a merge pays for the search.
+                let earlier =
+                    if merging { entries.iter_mut().find(|e| e.slot == slot && e.name == *placeholder) } else { None };
+                match earlier {
+                    Some(entry) => entry.attachment = id,
+                    None => entries.push(SkinEntry { slot, name: placeholder.clone(), attachment: id }),
+                }
             }
         }
     }
@@ -687,6 +703,23 @@ mod tests {
         let text = report.to_string();
         assert!(text.contains("1 repeated skin name(s) (\"blue\")"), "{text}");
         assert!(text.contains("second skin named \"default\" is merged"), "{text}");
+    }
+
+    #[test]
+    fn a_later_default_entry_wins_a_shared_placeholder() {
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"},{"name":"arm","parent":"root"}],"slots":[{"name":"body","bone":"root"}],
+               "skins":[{"name":"default","bones":["arm"],"attachments":{"body":{"shirt":{"path":"old"},"hat":{}}}},
+                        {"name":"default","attachments":{"body":{"shirt":{"path":"new"}}}}]"#,
+        );
+        let (ir, report) = decode_str(&bytes);
+        let shirt = ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "shirt").expect("bound");
+        assert_eq!(ir.attachment(shirt).unwrap().kind.region_path(), Some("new"));
+        let shirts = ir.skins[0].entries.iter().filter(|e| e.name == "shirt").count();
+        assert_eq!(shirts, 1, "the later entry replaces the earlier one");
+        assert!(ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "hat").is_some(), "unshared placeholders merge");
+        assert!(ir.skins[0].bones.is_empty(), "the later entry's (empty) bone list wins too");
+        assert!(report.to_string().contains("the later one wins"), "{report}");
     }
 
     #[test]
