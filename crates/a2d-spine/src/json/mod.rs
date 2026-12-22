@@ -427,6 +427,8 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
             ir.skins.push(Skin::new(name));
         }
     }
+    // Past the handle's range `skin_by_name` below would find nothing.
+    ir.check_handles()?;
 
     for (skin_name, attachments, meta) in skins {
         let skin_id =
@@ -528,6 +530,17 @@ mod tests {
         let err = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).unwrap_err();
         assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
         assert!(err.to_string().contains("65537 events"), "{err}");
+    }
+
+    #[test]
+    fn more_skins_than_a_handle_can_address_names_the_count() {
+        // 65,536 named skins plus the implicit default is one past the handle's range.
+        let skins: Vec<String> = (0..65_536).map(|i| format!("{{\"name\":\"s{i}\"}}")).collect();
+        let bytes = skeleton(&format!("\"bones\":[{{\"name\":\"root\"}}],\"skins\":[{}]", skins.join(",")));
+        let d = detect::detect(&bytes).expect("detectable");
+        let err = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+        assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("65537 skins"), "{err}");
     }
 
     fn decode_str(bytes: &[u8]) -> (SpineIr, LoadReport) {
