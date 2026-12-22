@@ -95,6 +95,7 @@ name = "a2d-spine"
 version = "0.1.0"
 dependencies = [
  "a2d-core",
+ "serde",
  "serde_json",
 ]
 
