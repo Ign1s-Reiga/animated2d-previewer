@@ -162,6 +162,10 @@ pub struct ExpressionInfo {
 ///   `waitress` do not. Cubism models commonly ship mood motions
 ///   (`<prefix>_happy`, `_normal`, `_shy`) and no idle, where the first by name
 ///   is an arbitrary mood rather than the resting face;
+/// * `moren` as a whole part: pinyin for "default", which real expression rigs
+///   name their resting face (`E_moren` among `E_biyan`, "eyes closed", and so
+///   on, with no idle). It is a zero-length pose, but so is every other
+///   expression on those rigs, so nothing that moves is passed over;
 /// * otherwise the first animation.
 ///
 /// `stop` is deliberately not in the list: it reads as a standing pose but is
@@ -180,6 +184,7 @@ pub fn preferred_animation(all: &[AnimationInfo]) -> Option<&str> {
         .or_else(|| exact("wait"))
         .or_else(|| part("normal"))
         .or_else(|| part("wait"))
+        .or_else(|| part("moren"))
         .or_else(|| all.first())
         .map(|a| a.name.as_str())
 }
@@ -349,6 +354,13 @@ mod tests {
         for name in ["Live_normal", "pose_wait_01", "pose-normal2", "a.wait"] {
             assert_eq!(preferred_animation(&named(&["pose_happy", name])), Some(name), "{name}");
         }
+    }
+
+    #[test]
+    fn moren_is_the_resting_face_when_nothing_better_is_named() {
+        assert_eq!(preferred_animation(&named(&["E_biyan", "E_moren"])), Some("E_moren"));
+        assert_eq!(preferred_animation(&named(&["E_moren", "Stand"])), Some("Stand"));
+        assert_eq!(preferred_animation(&named(&["E_biyan", "smorend"])), Some("E_biyan"));
     }
 
     #[test]
