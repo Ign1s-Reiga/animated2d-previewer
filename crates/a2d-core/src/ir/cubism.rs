@@ -806,8 +806,14 @@ impl Physics {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Motion {
     pub name: String,
-    /// Length of one pass, in seconds. Looping wraps at this, not at the last key.
+    /// Authored length in seconds, not the time of the last key. A motion
+    /// played once ends here; a looping pass runs `loop_gap` longer.
     pub duration: f32,
+    /// Seconds a looping pass runs past `duration`. Above 0, each curve runs
+    /// linearly from its last key's time to its first key's value at the end of
+    /// the pass, or holds if its final segment is stepped. 0 wraps at `duration`
+    /// with every curve held after its last key.
+    pub loop_gap: f32,
     /// Seconds to fade in. Stored, not applied.
     pub fade_in: f32,
     /// Seconds to fade out. Stored, not applied.

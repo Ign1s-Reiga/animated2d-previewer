@@ -1287,6 +1287,40 @@ mod tests {
     /// 1/16 s, exact in f32; an update caps a step at 0.1 s.
     const STEP: Duration = Duration::from_micros(62_500);
 
+    /// A looping ramp with a half second gap, with a hold at 4 queued behind it.
+    fn queued_behind_a_gap(at: Option<f32>) -> GenericCubismModel {
+        let gapped = Motion { loop_gap: 0.5, ..ramp("A") };
+        let mut m = with_source(vec![gapped, hold("B", "ParamExtra", 4.0)], None, Vec::new());
+        m.play_animation("A", PlayOptions::looping()).expect("known");
+        let mut opts = PlayOptions::looping().with_mix(Duration::from_secs(1)).queued();
+        if let Some(at) = at {
+            opts = opts.with_handover_at(Duration::from_secs_f32(at));
+        }
+        m.play_animation("B", opts).expect("known");
+        m
+    }
+
+    #[test]
+    fn a_takeover_behind_a_gapped_loop_waits_for_the_whole_pass_and_fades_from_its_end() {
+        let mut m = queued_behind_a_gap(None);
+        steps(&mut m, 20, STEP);
+        assert_eq!(m.current_animation(), Some("A"));
+        assert!((value(&m, "ParamExtra") - 5.0).abs() < 1e-4, "halfway back at 1.25 s");
+        steps(&mut m, 4, STEP);
+        assert_eq!(m.current_animation(), Some("B"));
+        assert!(value(&m, "ParamExtra").abs() < 1e-4, "the first key, not the last");
+        steps(&mut m, 8, STEP);
+        assert!((value(&m, "ParamExtra") - 2.0).abs() < 1e-4, "halfway from 0 to 4");
+    }
+
+    #[test]
+    fn a_handover_mid_pass_plays_out_the_gap_under_the_fade() {
+        let mut m = queued_behind_a_gap(Some(0.75));
+        steps(&mut m, 20, STEP);
+        // The outgoing side is at 1.25 s (5) and the fade halfway to 4.
+        assert!((value(&m, "ParamExtra") - 4.5).abs() < 1e-4, "{}", value(&m, "ParamExtra"));
+    }
+
     #[test]
     fn then_comes_from_the_handovers() {
         let m = with_source(
@@ -1558,6 +1592,15 @@ mod tests {
         assert!((value(&m, "ParamExtra") - 4.0).abs() < 1e-4, "{}", value(&m, "ParamExtra"));
         m.pose_at("S", 0.25).expect("known");
         assert!((value(&m, "ParamExtra") - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pose_at_shows_a_curve_that_ends_early_as_a_loop_plays_it() {
+        // Its last key is 8 at 2 s of a pass of 3 + 1 s, so it is a quarter of
+        // the way back to 0 at 2.5 s.
+        let mut m = with_three(vec![Motion { duration: 3.0, loop_gap: 1.0, ..sweep("S", "ParamExtra", 8.0) }]);
+        m.pose_at("S", 2.5).expect("known");
+        assert!((value(&m, "ParamExtra") - 6.0).abs() < 1e-4, "{}", value(&m, "ParamExtra"));
     }
 
     #[test]

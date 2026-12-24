@@ -576,6 +576,7 @@ pub(super) fn to_motion(
     Some(Motion {
         name: clip.name.clone(),
         duration,
+        loop_gap: 0.0,
         fade_in: DEFAULT_FADE,
         fade_out: DEFAULT_FADE,
         curves,

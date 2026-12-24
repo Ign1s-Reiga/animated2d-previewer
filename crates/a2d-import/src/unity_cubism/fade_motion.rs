@@ -224,7 +224,7 @@ pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport
     };
     let (fade_in, fade_out) = (motion_fade(fade.fade_in, "fade-in"), motion_fade(fade.fade_out, "fade-out"));
 
-    Motion { name, duration, fade_in, fade_out, curves, part_curves: Vec::new() }
+    Motion { name, duration, loop_gap: 0.0, fade_in, fade_out, curves, part_curves: Vec::new() }
 }
 
 /// Moves a fade motion's part curves to their own list.

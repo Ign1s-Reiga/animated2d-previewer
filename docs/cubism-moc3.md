@@ -959,6 +959,20 @@ names.
   shape and the 150/300 ms lengths are the Cubism-family convention and the
   host's choice, not read from the assets (their Unity controllers specify 0.25 s
   linear transitions back to a default state); no reference runtime was compared.
+- **Loops of `motion3.json` motions.** A looping pass lasts
+  `Duration + 1 / Meta.Fps`, and past its last key each parameter and part curve
+  runs linearly to its first key's value at the end of the pass, or holds if its
+  final segment is stepped. A motion played once ends at `Duration`. A
+  repeating parameter closes the short way round its range, deliberately unlike
+  the source, as crossfades do. Established by reading the native framework's
+  motion code for understanding (nothing copied). Two limits, noted at import
+  and lasting that one frame: an inverse-stepped final segment is stored like a
+  stepped one and holds its last value where the source takes the first at once
+  (65 of about 2.8 million real curves end that way with a different value), and
+  a curve that opens with an inverse-stepped segment closes toward the value it
+  holds, where the source aims at its first point's own. None of this is
+  compared with the official runtime. Clips from Unity bundles wrap at their
+  own length, as Unity plays them.
 - **Pose files and expressions.** Both live outside the MOC3 and are not
   read. (Physics is read: the rig is recovered from the bundle's physics
   controller and simulated during playback.)

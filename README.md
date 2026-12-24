@@ -206,7 +206,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 14,
+  "formatVersion": 15,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",
