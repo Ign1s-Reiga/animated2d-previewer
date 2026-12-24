@@ -1630,7 +1630,7 @@ mod tests {
             let pose = moc.pose(&[]);
             assert!(pose.opacities.iter().all(|o| o.is_finite() && (0.0..=1.0).contains(o)), "{:?}", pose.opacities);
             let mut list = a2d_core::RenderList::new();
-            moc.emit(&pose, a2d_core::TextureId(0), &mut list);
+            moc.emit(&pose, &mut list);
             assert!(list.meshes().iter().all(|m| !m.color.a.is_nan()));
         }
     }

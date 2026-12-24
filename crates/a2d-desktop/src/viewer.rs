@@ -546,6 +546,9 @@ impl Viewer {
                 }
             }
         }
+        // After the pages, so their slots stay put: a mesh naming a page past
+        // the list is drawn like a missing one instead of vanishing.
+        self.renderer.textures_mut().install_fallback(&self.gpu)?;
         self.uploaded = Some(self.active);
         Ok(())
     }

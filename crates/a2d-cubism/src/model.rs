@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use a2d_core::{
     preferred_animation, Aabb, AnimatedModel, AnimationInfo, ExpressionInfo, HitAreaId, PlayOptions, RenderList,
-    RuntimeError, TextureId,
+    RuntimeError,
 };
 
 use crate::emit::CubismEmit;
@@ -194,7 +194,6 @@ pub struct GenericCubismModel {
     /// Per parameter: whether motions wrap it instead of clamping it.
     repeating: Vec<bool>,
     expressions: Vec<ExpressionInfo>,
-    texture: TextureId,
     /// The physics simulation, if the model has a rig with anything to simulate.
     physics: Option<PhysicsState>,
     /// The look-at rig and its smoothing, when the model has a usable one.
@@ -256,7 +255,6 @@ impl GenericCubismModel {
             fading: None,
             repeating,
             expressions: Vec::new(),
-            texture: TextureId(0),
             physics,
             look,
             scale: a2d_core::Vec2::ONE,
@@ -401,11 +399,6 @@ impl GenericCubismModel {
     pub fn parameter_value(&self, id: &str) -> Option<f32> {
         let index = self.moc.parameters.iter().position(|p| p.id == id)?;
         self.values.get(index).copied()
-    }
-
-    /// Which texture page the drawables sample.
-    pub fn set_texture(&mut self, texture: TextureId) {
-        self.texture = texture;
     }
 
     /// Drawables whose deformer chain produced nothing usable.
@@ -559,7 +552,7 @@ impl AnimatedModel for GenericCubismModel {
     }
 
     fn emit(&self, out: &mut RenderList) {
-        self.moc.emit_scaled(&self.pose, self.texture, self.scale, out);
+        self.moc.emit_scaled(&self.pose, self.scale, out);
     }
 
     /// Scales the emitted geometry about the model-space origin, the way the

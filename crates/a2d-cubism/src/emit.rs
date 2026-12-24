@@ -66,15 +66,15 @@ pub fn paint_sequence_of(count: usize, draw_orders: &[f32], tie_order: &[u32]) -
 /// is defined in `a2d-core` so that a package can store it.
 pub trait CubismEmit {
     /// Appends one mesh per visible drawable, in paint order.
-    fn emit(&self, pose: &Pose, texture: TextureId, out: &mut RenderList) {
-        self.emit_scaled(pose, texture, Vec2::ONE, out);
+    fn emit(&self, pose: &Pose, out: &mut RenderList) {
+        self.emit_scaled(pose, Vec2::ONE, out);
     }
 
     /// As [`CubismEmit::emit`], with every emitted position (meshes and the
     /// clip shapes alike) multiplied by `scale` about the model-space origin. A
     /// negative component mirrors. The renderer does not cull, so the flipped
     /// winding that a mirror causes needs no handling.
-    fn emit_scaled(&self, pose: &Pose, texture: TextureId, scale: Vec2, out: &mut RenderList);
+    fn emit_scaled(&self, pose: &Pose, scale: Vec2, out: &mut RenderList);
 
     /// The posed geometry's bounds, or `None` when nothing was posed.
     fn bounds(&self, pose: &Pose) -> Option<(Vec2, Vec2)>;
@@ -83,14 +83,13 @@ pub trait CubismEmit {
 impl CubismEmit for CubismIr {
     /// Appends a posed model to `out`.
     ///
-    /// `texture` is the page every drawable samples. Cubism models in these
-    /// bundles ship a single atlas; a model with more would need the per
-    /// drawable texture index, which is not decoded yet, so passing one page is
-    /// honest rather than limiting.
+    /// Each mesh samples the page its drawable names: `TextureId(n)` is the
+    /// model's page `n`, so the host uploads the pages in manifest order. An
+    /// index past the last page is passed through for the host to report.
     ///
     /// Coordinates come out in canvas units — the space the canvas size is
     /// expressed in once divided by its pixels per unit — with `y` upwards.
-    fn emit_scaled(&self, pose: &Pose, texture: TextureId, scale: Vec2, out: &mut RenderList) {
+    fn emit_scaled(&self, pose: &Pose, scale: Vec2, out: &mut RenderList) {
         // Paint order is decided per frame: each drawable's blended draw order
         // (which motions animate) picks its layer, and the model's draw-order
         // object list breaks ties. Neither is a sequence on its own; the
@@ -155,7 +154,7 @@ impl CubismEmit for CubismIr {
             mesh.vertices.extend(points.iter().map(|(x, y)| Vec2::new(*x * scale.x, *y * scale.y)));
             mesh.uvs.extend(drawable.uvs.iter().map(|(u, v)| Vec2::new(*u, *v)));
             mesh.indices.extend_from_slice(&drawable.indices);
-            mesh.texture = texture;
+            mesh.texture = TextureId(drawable.texture);
             mesh.color = Rgba::new(1.0, 1.0, 1.0, opacity);
             mesh.blend_mode = drawable.blend_mode();
             mesh.clipping_mask = clip;
@@ -208,12 +207,26 @@ mod tests {
 
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert_eq!(list.meshes().len(), 3);
 
         // Each drawable carries its own `u`, so the first uv names its source.
         let painted: Vec<usize> = list.meshes().iter().map(|m| (m.uvs[0].x / 0.125).round() as usize).collect();
         assert_eq!(painted, [1, 2, 0], "emitted in the model's own order; the inverse would be [2, 0, 1]");
+    }
+
+    #[test]
+    fn each_mesh_samples_the_page_its_drawable_names() {
+        let mut moc = Moc3::parse(&crate::moc3::tests::Builder::new().drawables(3).build()).expect("should parse");
+        moc.drawables[1].texture = 1;
+        moc.drawables[2].texture = u32::MAX;
+        let pose = moc.pose(&[]);
+        let mut list = RenderList::new();
+        moc.emit(&pose, &mut list);
+        let mut pages: Vec<(usize, u32)> =
+            painted(&list).into_iter().zip(list.meshes()).map(|(d, m)| (d, m.texture.0)).collect();
+        pages.sort_unstable();
+        assert_eq!(pages, [(0, 0), (1, 1), (2, u32::MAX)]);
     }
 
     #[test]
@@ -226,7 +239,7 @@ mod tests {
         moc.draw_order = vec![1, 1, 1];
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert_eq!(list.meshes().len(), 3, "every drawable is painted exactly once");
         let painted: Vec<usize> = list.meshes().iter().map(|m| (m.uvs[0].x / 0.125).round() as usize).collect();
         assert_eq!(painted, [1, 0, 2], "the named one first, the rest in model order");
@@ -296,7 +309,7 @@ mod tests {
         for orders in [vec![], vec![400.0], vec![500.0; 7]] {
             let pose = Pose { draw_orders: orders.clone(), ..full.clone() };
             let mut list = RenderList::new();
-            ir.emit(&pose, TextureId(0), &mut list);
+            ir.emit(&pose, &mut list);
             assert_eq!(list.meshes().len(), 3, "{} draw orders", orders.len());
         }
         // Missing entries rest at 500, extra ones are ignored.
@@ -321,7 +334,7 @@ mod tests {
         let order_at = |p: f32| {
             let pose = moc.pose(&[30.0 * p, 1.0]);
             let mut list = RenderList::new();
-            moc.emit(&pose, TextureId(0), &mut list);
+            moc.emit(&pose, &mut list);
             (painted(&list), list.meshes().iter().map(|m| m.z_order).collect::<Vec<_>>())
         };
         // 400 and 450 are below the others' 500: drawable 0 is furthest back.
@@ -339,7 +352,7 @@ mod tests {
         let moc = Moc3::parse(&crate::moc3::tests::Builder::new().masked().build()).expect("should parse");
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
 
         assert_eq!(list.masks().len(), 1, "one mask, shared rather than one per drawable");
         let clipped: Vec<_> = list.meshes().iter().filter(|m| m.clipping_mask.is_some()).collect();
@@ -364,7 +377,7 @@ mod tests {
         let pose = moc.pose(&[]);
         assert_eq!(pose.opacities, [0.0, 1.0]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert_eq!(list.meshes().len(), 1, "only the drawable whose deformer is opaque is drawn");
         let id = list.meshes()[0].clipping_mask.expect("the survivor is still clipped");
         let mask = list.mask(id).expect("registered");
@@ -386,7 +399,7 @@ mod tests {
         assert!(pose.drawables[0].iter().chain(&pose.drawables[2]).all(|(x, y)| x.is_finite() && y.is_finite()));
 
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert_eq!(list.meshes().len(), 2, "the empty drawable is skipped, its neighbours are drawn");
         assert!(moc.bounds(&pose).is_some());
     }
@@ -396,7 +409,7 @@ mod tests {
         let moc = Moc3::parse(&crate::moc3::tests::Builder::new().build()).expect("should parse");
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert!(list.masks().is_empty());
         assert!(list.meshes().iter().all(|m| m.clipping_mask.is_none()));
     }
@@ -409,7 +422,7 @@ mod tests {
         let moc = Moc3::parse(&bytes).expect("should parse");
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert_eq!(list.meshes().len(), 1);
         assert!((list.meshes()[0].color.a - 0.5).abs() < 1e-5, "{:?}", list.meshes()[0].color);
 
@@ -417,7 +430,7 @@ mod tests {
         let moc = Moc3::parse(&bytes).expect("should parse");
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         assert!(list.meshes().is_empty(), "a fully transparent drawable should not be emitted");
     }
 
@@ -426,7 +439,7 @@ mod tests {
         let moc = Moc3::parse(&crate::moc3::tests::Builder::new().build()).expect("should parse");
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
 
         assert_eq!(list.meshes().len(), moc.drawables.len());
         let mesh = &list.meshes()[0];
@@ -443,7 +456,7 @@ mod tests {
         let moc = Moc3::parse(&crate::moc3::tests::Builder::new().build()).expect("should parse");
         let pose = moc.pose(&[]);
         let mut list = RenderList::new();
-        moc.emit(&pose, TextureId(0), &mut list);
+        moc.emit(&pose, &mut list);
         let z: Vec<u32> = list.meshes().iter().map(|m| m.z_order).collect();
         let mut sorted = z.clone();
         sorted.sort_unstable();

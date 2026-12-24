@@ -117,7 +117,7 @@ section is required to hold exactly the declared number of well-formed entries.
 | # | Width | Contents | How it was established |
 |---|---|---|---|
 | 39 | u32 | part index per drawable | `u32::MAX` for none; the values group exactly as the part names do — every eye mesh shares the part named `eye`, every front-hair mesh the one named `hair_front` |
-| 41 | u32 | texture index per drawable | all zero on every model seen, which is what a single-page model looks like and confirms the one-page assumption the emitter makes |
+| 41 | u32 | texture index per drawable | all zero on the single-page models seen; a later two-page model holds 0 and 1, and each drawable is drawn from the page it names |
 | 42 | **byte** | drawable constant flags | one byte per drawable; only two values occur, 4 on 529 meshes and 6 on 39. Bit 2 is double-sided and bit 1 multiply-blend — the meshes carrying 6 include one the model itself names as a shadow |
 | 47 | u32 | first clipping mask per drawable | a running offset |
 | 48 | u32 | clipping mask count per drawable | begin plus count equals the next drawable's begin for **all 567 adjacent pairs**, and the last lands exactly on count slot 17 — the same closure argument that fixed the drawable tables |
@@ -850,7 +850,8 @@ written to disk, matches vertex for vertex.
 motions the package carries (a bundle goes through the importer first, so the
 motions recovered from its fade motion data come along). With `-o` it writes a
 frame per regression timestamp of the default motion; a model with no motions
-keeps a single rest-pose frame. Only texture page zero is sampled.
+keeps a single rest-pose frame. Each drawable samples the page section 41
+names.
 
 ## 8. What is still unverified
 
@@ -945,9 +946,12 @@ keeps a single rest-pose frame. Only texture page zero is sampled.
     those models unless `A2D_ALLOW_STALE_RENDER_ORDER=1`.
   - *Not done (cross-impl):* the official Core's render orders at default
     parameters for those two models would settle it.
-- **Multiple texture pages.** Section 41 gives each drawable a texture index and
-  is read, but the emitter still puts every mesh on one page, because nothing
-  loads a second one yet. It is all zero on every model seen.
+- **Multiple texture pages.** Section 41 gives each drawable a texture index,
+  and the emitter passes it on as the page to sample. *Seen* on one two-page
+  model (191 drawables on page 0, 38 on page 1), whose rendered pieces show
+  their own art this way. Unverified: that a bundle's `texture_NN` names give the
+  numbering section 41 uses (the importer sorts by them, and reports the order
+  as unconfirmed when the names do not number the pages).
 - **Glue.** Decoded and applied (§2). Weights may sum below 1 (partial release,
   seen on two of three models). Unverified: intensities other than 1, which
   weight belongs to which mesh, the order of application when one vertex is in

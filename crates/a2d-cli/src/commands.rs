@@ -538,6 +538,16 @@ fn cubism_pages(package: &Package, report: &mut LoadReport) -> Vec<CubismPage> {
         };
         pages.push((entry.file.clone(), image, entry.premultiplied_alpha));
     }
+    // An empty list is reported by the caller as a whole.
+    let listed = pages.len();
+    if let Some(ir) = package.model.as_cubism().filter(|_| listed > 0) {
+        let beyond = ir.drawables.iter().filter(|d| d.texture as usize >= listed).count();
+        if beyond > 0 {
+            report.note(format!(
+                "{beyond} drawable(s) name a texture page beyond the {listed} listed; a placeholder is drawn instead"
+            ));
+        }
+    }
     pages
 }
 
@@ -576,7 +586,7 @@ fn open_package(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, Vie
     }
 }
 
-/// Turns a Cubism package into a viewer-ready model with its texture page, and
+/// Turns a Cubism package into a viewer-ready model with its texture pages, and
 /// the lines describing it for whoever has somewhere to print them.
 ///
 /// Every Cubism path -- a package, or a bundle imported into one -- goes through
@@ -595,26 +605,17 @@ fn cubism_loaded(
         .ok_or_else(|| DecodeError::UnsupportedFormat("the package does not hold a Cubism model".into()))?;
     let mut summary = format!("Model:     {} drawables, {} parameters\n", ir.drawables.len(), ir.parameters.len());
 
-    // Every drawable samples page zero; a model needing more would need the per
-    // drawable texture index, which is not wired through yet.
-    let decoded = cubism_pages(package, report);
-    let page = match decoded.first() {
-        Some((name, Some(image), premultiplied)) => {
-            summary += &format!("Texture:   {name} {}x{}\n", image.width, image.height);
-            (name.clone(), Some(image.clone()), *premultiplied, Default::default())
+    let mut pages = Vec::new();
+    for (name, image, premultiplied) in cubism_pages(package, report) {
+        match &image {
+            Some(image) => summary += &format!("Texture:   {name} {}x{}\n", image.width, image.height),
+            None => report.note(format!("texture page {name:?} is unavailable; a placeholder is drawn instead")),
         }
-        Some((name, None, premultiplied)) => {
-            report.note(format!("texture page {name:?} is unavailable; a placeholder is drawn instead"));
-            (name.clone(), None, *premultiplied, Default::default())
-        }
-        None => {
-            report.note("the package lists no texture; a placeholder is drawn instead");
-            ("missing".to_string(), None, false, Default::default())
-        }
-    };
-    let extra = decoded.len().saturating_sub(1);
-    if extra > 0 {
-        report.note(format!("{extra} further texture page(s) are not drawn; only page zero is sampled"));
+        pages.push((name, image, premultiplied, Default::default()));
+    }
+    if pages.is_empty() {
+        report.note("the package lists no texture; a placeholder is drawn instead");
+        pages.push(("missing".to_string(), None, false, Default::default()));
     }
 
     let model = a2d_cubism::GenericCubismModel::load(ir.clone(), package.manifest.display_name.clone());
@@ -625,7 +626,7 @@ fn cubism_loaded(
         Some(name) => summary += &format!("Animation: {name} ({} motion(s))\n", model.animations().len()),
         None => summary += "Animation: none; the model has no motions\n",
     }
-    Ok((LoadedModel::from_parts(path, Box::new(model), vec![page], report), summary))
+    Ok((LoadedModel::from_parts(path, Box::new(model), pages, report), summary))
 }
 
 /// Opens a Cubism package in the desktop window, or renders its frames.
@@ -725,23 +726,31 @@ fn render_cubism_pose(
     }
 
     let mut list = RenderList::new();
-    model.emit(&pose, a2d_core::TextureId(0), &mut list);
+    model.emit(&pose, &mut list);
     writeln!(out, "Meshes:    {}", list.meshes().len())?;
 
     let gpu = GpuContext::headless()?;
     writeln!(out, "GPU:       {} ({})", gpu.adapter_name, gpu.backend)?;
     let mut renderer = Renderer::new(gpu.clone());
-    match pages.first() {
-        Some((name, Some(image), premultiplied)) => {
-            writeln!(out, "Texture:   {name} {}x{}", image.width, image.height)?;
-            let id = renderer.textures_mut().upload(&gpu, name, image, *premultiplied, Default::default())?;
-            debug_assert_eq!(id, a2d_core::TextureId(0), "the first upload takes slot zero");
-        }
-        _ => {
-            writeln!(out, "Texture:   none; drawing untextured")?;
-            renderer.textures_mut().install_fallback(&gpu)?;
+    // In list order, so that each page takes the slot its drawables name. A
+    // missing one still takes its slot.
+    for (name, image, premultiplied) in pages {
+        match image {
+            Some(image) => {
+                writeln!(out, "Texture:   {name} {}x{}", image.width, image.height)?;
+                renderer.textures_mut().upload(&gpu, name, image, *premultiplied, Default::default())?;
+            }
+            None => {
+                writeln!(out, "Texture:   none; drawing untextured")?;
+                renderer.textures_mut().install_fallback(&gpu)?;
+            }
         }
     }
+    if pages.is_empty() {
+        writeln!(out, "Texture:   none; drawing untextured")?;
+    }
+    // Last, so that it takes no page's slot and catches any index past them.
+    renderer.textures_mut().install_fallback(&gpu)?;
 
     let target = OffscreenTarget::new(&gpu, EXPORT_SIZE, EXPORT_SIZE)?;
     let viewport = Viewport::new(EXPORT_SIZE, EXPORT_SIZE);
