@@ -124,7 +124,16 @@ fn no_source_identity_appears_downstream_of_the_importers() {
     // print it because it is the user-facing surface. Importers are named for
     // the asset shape they reconstruct, so these are the strings that stand in
     // for "which source is this" and must not reach a decoder or the renderer.
-    let games = ["spine_bytes", "spinebytes", "unity_cubism", "unitycubism", "unity_spine", "unityspine"];
+    let games = [
+        "spine_bytes",
+        "spinebytes",
+        "unity_cubism",
+        "unitycubism",
+        "unity_spine",
+        "unityspine",
+        "cubism_files",
+        "cubismfiles",
+    ];
     let downstream = ["a2d-core", "a2d-spine", "a2d-cubism", "a2d-runtime", "a2d-render", "a2d-pack", "a2d-desktop"];
 
     for crate_name in downstream {

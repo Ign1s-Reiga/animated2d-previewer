@@ -17,6 +17,7 @@
 | `unity_cubism` | Unity AssetBundle に同梱された Cubism モデル |
 | `spine_bytes` | `.skel.bytes` / `.atlas.txt` / `.png` で配布される Spine スケルトン |
 | `unity_spine` | Unity AssetBundle に同梱された Spine リグ（立ち絵・idle のみ） |
+| `cubism_files` | `.model3.json` と `.moc3` / テクスチャ / モーション / 物理のファイル群（フォルダ） |
 | `generic` | 素の Spine JSON / バイナリ / atlas |
 
 ---
@@ -98,7 +99,7 @@ Rust の cargo workspace です。レンダリングは `wgpu`、デスクトッ
 | `a2d-spine` | atlas パーサ、内容ベースのバージョン検出、JSON（2.x / 3.x / 4.x）とバイナリ（3.x / 4.0・4.1）のデコーダ |
 | `a2d-cubism` | MOC3 の解析、キーフォーム補間、ワープ／回転デフォーマ、グルー、モーション、物理演算、視線追従 |
 | `a2d-unity` | UnityFS コンテナ、serialized file、オブジェクト目録、MonoBehaviour 本体、AnimationClip、AnimatorController、Transform 階層の読み取り |
-| `a2d-import` | `generic` / `spine_bytes` / `unity_cubism` / `unity_spine` の各インポータ |
+| `a2d-import` | `generic` / `spine_bytes` / `unity_cubism` / `unity_spine` / `cubism_files` の各インポータ |
 | `a2d-pack` | `.a2dpack` の読み書き、マニフェスト、決定論的シリアライズ、`validate` |
 | `a2d-runtime` | Spine のボーン変換、タイムライン、スキニング、コンストレイント、ミキシング、idle |
 | `a2d-render` | wgpu 描画、テクスチャキャッシュ、バッチング、ブレンドモード、ステンシルクリッピング、オフスクリーン描画 |
@@ -124,7 +125,7 @@ animated2d preview  <package.a2dpack> -o <dir>  # 0.0 / 0.25 / 0.5 / 1.0 秒を 
 - `<input>` は単一のアセットでもディレクトリでも構いません。判定はファイルの内容で行い、
   拡張子には頼りません。判定が曖昧なときは推測せずエラーにします。
 - `--game <name>` で使うインポータを指定できます（`generic` / `spine_bytes` /
-  `unity_cubism` / `unity_spine`）。`inspect` と `import` で使え、`preview` では
+  `unity_cubism` / `unity_spine` / `cubism_files`）。`inspect` と `import` で使え、`preview` では
   Unity バンドルを直接開くときだけ効きます。
 - `preview` に Unity バンドルを直接渡すと、パッケージを作らずにその場で開きます。
 - `preview -o` は GPU が必要です。各フレームのドローコール数・三角形数・フレーム

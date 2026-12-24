@@ -92,7 +92,7 @@ fn resolve_importer(input: &Path, requested: Option<&str>) -> Result<Importer, D
             if let Some(bytes) = unity_bundle_bytes(input) {
                 return games::identify_bundle(&bytes).map_err(game_hint);
             }
-            Ok(games::guess_importer(input))
+            games::guess_importer(input).map_err(game_hint)
         }
         Some(name) => named_importer(name),
     }
@@ -159,6 +159,9 @@ pub fn inspect(out: &mut dyn std::io::Write, input: &Path, game: Option<&str>) -
 
     let importer = resolve_importer(input, game)?;
     writeln!(out, "Importer: {}", importer.as_str())?;
+    if importer == Importer::CubismFiles {
+        return inspect_cubism_files(out, input);
+    }
 
     // Identify every file first, so a directory that holds nothing loadable
     // still tells the user what it does hold.
@@ -234,6 +237,61 @@ pub fn inspect(out: &mut dyn std::io::Write, input: &Path, game: Option<&str>) -
     Ok(())
 }
 
+/// `inspect` of a loose Cubism folder: imports it in memory and lists the result.
+fn inspect_cubism_files(out: &mut dyn std::io::Write, input: &Path) -> Result<(), CliError> {
+    let mut report = LoadReport::new();
+    let found = a2d_import::import_cubism_files(input, &mut report)?;
+    let Some(ir) = found.package.model.as_cubism() else {
+        return Err(DecodeError::UnsupportedFormat("the importer did not produce a Cubism model".into()).into());
+    };
+    writeln!(out, "\nCubism model: {}", found.package.manifest.display_name)?;
+    writeln!(out, "  model3:      {}", found.model3.display())?;
+    writeln!(out, "  source:      {}", found.package.manifest.source_format)?;
+    let c = ir.canvas;
+    writeln!(out, "  canvas:      {} x {} px at {} px/unit", c.size.0, c.size.1, c.pixels_per_unit)?;
+    writeln!(out, "  parameters:  {}", ir.parameters.len())?;
+    writeln!(out, "  parts:       {}", ir.part_ids.len())?;
+    writeln!(out, "  drawables:   {}", ir.drawables.len())?;
+    let vertices: usize = ir.drawables.iter().map(|d| d.uvs.len()).sum();
+    let triangles: usize = ir.drawables.iter().map(|d| d.indices.len() / 3).sum();
+    writeln!(out, "  mesh:        {vertices} vertices, {triangles} triangles")?;
+    writeln!(
+        out,
+        "  deformers:   {} ({} warp, {} rotation)",
+        ir.deformers.len(),
+        ir.warp_deformers.len(),
+        ir.rotation_deformers.len()
+    )?;
+    if !ir.glues.is_empty() {
+        writeln!(out, "  glues:       {}", ir.glues.len())?;
+    }
+
+    writeln!(out, "\n  textures:")?;
+    if found.pages.is_empty() {
+        writeln!(out, "    (none)")?;
+    }
+    for page in &found.pages {
+        let source = page.source.as_deref().unwrap_or("(not a path)");
+        match page.size {
+            Some((w, h)) => writeln!(out, "    {source}  ({w}x{h})")?,
+            None => writeln!(out, "    {source}  (not read)")?,
+        }
+    }
+
+    writeln!(out, "\n  motions:")?;
+    if ir.motions.is_empty() {
+        writeln!(out, "    (none)")?;
+    }
+    for motion in &ir.motions {
+        writeln!(out, "    {:<28} {:>7.3}s  {} curves", motion.name, motion.duration, motion.curves.len())?;
+    }
+
+    writeln!(out, "\n  physics:     {}", physics_summary(ir.physics.as_ref()))?;
+    print_hit_areas(out, &ir.hit_areas, &ir.drawable_ids)?;
+    print_report(out, &report)?;
+    Ok(())
+}
+
 /// `animated2d import <input> -o <output>`
 pub fn import(out: &mut dyn std::io::Write, input: &Path, output: &Path, game: Option<&str>) -> Result<(), CliError> {
     let importer = resolve_importer(input, game)?;
@@ -247,6 +305,13 @@ pub fn import(out: &mut dyn std::io::Write, input: &Path, output: &Path, game: O
         let (package, report) = games::import_bundle_file(importer, input)?;
         package.write_to(output)?;
         return describe_import(out, &package.manifest.display_name.clone(), output, &package, &report);
+    }
+
+    if importer == Importer::CubismFiles {
+        let mut report = LoadReport::new();
+        let package = a2d_import::import_cubism_files(input, &mut report)?.package;
+        package.write_to(output)?;
+        return describe_import(out, &package.manifest.display_name, output, &package, &report);
     }
 
     let sets = games::discover(importer, input)?;
@@ -1305,6 +1370,33 @@ mod tests {
     use a2d_core::Degradation;
 
     #[test]
+    fn a_loose_cubism_folder_is_inspected_imported_and_validated() {
+        let dir = std::env::temp_dir().join(format!("a2d-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let image = Rgba8Image { width: 1, height: 1, pixels: vec![255; 4] };
+        std::fs::write(dir.join("t.png"), a2d_render::encode_png(&image).expect("png")).expect("texture");
+        std::fs::write(dir.join("m.moc3"), a2d_cubism::moc3::testing::Builder::new().opacities(&[1.0; 3]).build())
+            .expect("moc");
+        let model3 = r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Textures":["t.png"]}}"#;
+        std::fs::write(dir.join("hero.model3.json"), model3).expect("model3");
+
+        let text = |out: Vec<u8>| String::from_utf8(out).expect("utf8");
+        let mut out = Vec::new();
+        inspect(&mut out, &dir, None).expect("inspects");
+        let listed = text(out);
+        assert!(listed.contains("Importer: cubism_files") && listed.contains("t.png  (1x1)"), "{listed}");
+
+        let package = dir.join("out.a2dpack");
+        let mut out = Vec::new();
+        import(&mut out, &dir.join("hero.model3.json"), &package, None).expect("imports");
+        assert!(text(out).contains("source game:   cubism_files"));
+        let mut out = Vec::new();
+        assert!(validate(&mut out, &package).expect("validates"), "{}", text(out));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_bundle_of_either_family_names_the_flags_that_choose() {
         let both = DecodeError::Ambiguous { candidates: vec!["unity_spine".into(), "unity_cubism".into()] };
         assert_eq!(
@@ -1446,7 +1538,7 @@ mod tests {
         let err = resolve_importer(Path::new("."), Some("not_a_known_shape")).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("not_a_known_shape"), "{text}");
-        for name in ["generic", "spine_bytes", "unity_cubism", "unity_spine"] {
+        for name in ["generic", "spine_bytes", "unity_cubism", "unity_spine", "cubism_files"] {
             assert!(text.contains(name), "{text}");
         }
     }

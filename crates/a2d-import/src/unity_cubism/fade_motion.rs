@@ -109,48 +109,6 @@ fn choose_layout(
     }
 }
 
-/// The motion's name from its source path: the file stem without
-/// `.motion3.json`, falling back to the behaviour's own name.
-pub(super) fn motion_stem(motion_name: &str, behaviour_name: &str) -> String {
-    let file = motion_name.rsplit(['/', '\\']).next().unwrap_or(motion_name);
-    let lower = file.to_ascii_lowercase();
-    let stem = match lower.strip_suffix(".motion3.json") {
-        Some(_) => &file[..file.len() - ".motion3.json".len()],
-        None => file,
-    };
-    if !stem.is_empty() {
-        stem.to_string()
-    } else if !behaviour_name.is_empty() {
-        behaviour_name.to_string()
-    } else {
-        "motion".to_string()
-    }
-}
-
-/// Gives every name a unique form, deterministically, reporting each rename.
-///
-/// Input order decides who keeps the bare name, so callers sort first.
-pub(super) fn dedupe_names(names: &mut [String], report: &mut LoadReport) {
-    for i in 0..names.len() {
-        let taken = |candidate: &str, upto: usize, names: &[String]| names[..upto].iter().any(|n| n == candidate);
-        if !taken(&names[i], i, names) {
-            continue;
-        }
-        let original = names[i].clone();
-        let mut n = 2usize;
-        // A suffixed name must not collide with a later, genuine one either.
-        let unique = loop {
-            let candidate = format!("{original}_{n}");
-            if !taken(&candidate, i, names) && !names[i + 1..].contains(&candidate) {
-                break candidate;
-            }
-            n += 1;
-        };
-        report.note(format!("two motions are named {original:?}; the later one is renamed {unique:?}"));
-        names[i] = unique;
-    }
-}
-
 /// Converts decoded fade data to IR. Never produces anything the package
 /// writer would refuse; whatever has to be dropped or altered is reported.
 pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport) -> Motion {
@@ -254,6 +212,7 @@ pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::cubism::{dedupe_names, motion_stem};
     use a2d_unity::{Endian, Keyframe};
 
     fn put_string(out: &mut Vec<u8>, s: &str) {

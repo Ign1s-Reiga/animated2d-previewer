@@ -17,7 +17,7 @@ pub enum AssetKind {
     Texture(&'static str),
     /// A Live2D Cubism MOC3 payload.
     CubismMoc3 { version: u8 },
-    /// A Cubism JSON sidecar: `model3`, `motion3`, `physics3`, `pose3`, `exp3`.
+    /// A Cubism JSON file: `model3`, `motion3`, `physics3`, `cdi3`, `pose3`, `exp3`.
     CubismJson(&'static str),
     /// A Unity `AssetBundle` container.
     UnityBundle { signature: String },
@@ -120,24 +120,33 @@ fn unity_signature(bytes: &[u8]) -> Option<String> {
 
 /// Cubism sidecars are JSON objects with a characteristic key.
 fn classify_cubism_json(bytes: &[u8]) -> Option<AssetKind> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let head = &bytes[..bytes.len().min(4096)];
-    let text = std::str::from_utf8(head).ok()?;
+    let text = match std::str::from_utf8(head) {
+        Ok(text) => text,
+        // The cut fell inside a character; what precedes it is still text.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&head[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
     if !text.trim_start().starts_with('{') {
         return None;
     }
-    // Ordered most-specific first: a `model3` also mentions `FileReferences`.
-    for (needle, label) in [
-        ("\"Meta\"", ""),
-        ("\"FileReferences\"", "model3.json"),
-        ("\"Curves\"", "motion3.json"),
-        ("\"PhysicsSettings\"", "physics3.json"),
-        ("\"Groups\"", "pose3.json"),
-        ("\"Parameters\"", "exp3.json"),
-    ] {
-        if label.is_empty() {
-            continue;
-        }
-        if text.contains(needle) {
+    // Ordered most-specific first: a `model3` also mentions `Groups`.
+    let needles: [(&[&str], &str); 8] = [
+        (&["\"FileReferences\""], "model3.json"),
+        (&["\"Curves\""], "motion3.json"),
+        (&["\"PhysicsSettings\""], "physics3.json"),
+        // A long physics dictionary pushes the settings out of the head; the
+        // forces come before it.
+        (&["\"EffectiveForces\""], "physics3.json"),
+        // Display info also lists `Parameters`, so it is asked before `exp3`.
+        (&["\"Parameters\"", "\"GroupId\""], "cdi3.json"),
+        (&["\"ParameterGroups\""], "cdi3.json"),
+        (&["\"Groups\""], "pose3.json"),
+        (&["\"Parameters\""], "exp3.json"),
+    ];
+    for (all, label) in needles {
+        if all.iter().all(|needle| text.contains(needle)) {
             return Some(AssetKind::CubismJson(label));
         }
     }
@@ -299,6 +308,28 @@ mod tests {
         ] {
             assert_eq!(classify(json.as_bytes()), AssetKind::CubismJson(expected), "for {json}");
         }
+    }
+
+    #[test]
+    fn cubism_sidecars_are_recognised_when_long_marked_or_cut_inside_a_character() {
+        let long = "x".repeat(5000);
+        let physics = format!(r#"{{"Version":3,"Meta":{{"EffectiveForces":{{}},"D":"{long}"}},"PhysicsSettings":[]}}"#);
+        assert_eq!(classify(physics.as_bytes()), AssetKind::CubismJson("physics3.json"));
+
+        let marked = "\u{feff}{\"Version\":3,\"FileReferences\":{}}";
+        assert_eq!(classify(marked.as_bytes()), AssetKind::CubismJson("model3.json"));
+
+        // A three-byte character straddling the 4 KB cut, at each split.
+        let start = r#"{"Version":3,"Parameters":[{"Id":"a","GroupId":"","Name":""#;
+        for pad in 0..3 {
+            let name = format!("{}{}", "x".repeat(pad), "\u{53e3}".repeat(2000));
+            let cdi = format!("{start}{name}\"}}]}}");
+            assert_eq!(classify(cdi.as_bytes()), AssetKind::CubismJson("cdi3.json"), "pad {pad}");
+        }
+        // `GroupId` alone is anyone's key.
+        assert_eq!(classify(br#"{"GroupId":"a","Items":[]}"#), AssetKind::Unknown);
+        let empty = r#"{"Version":3,"Parameters":[],"ParameterGroups":[],"Parts":[]}"#;
+        assert_eq!(classify(empty.as_bytes()), AssetKind::CubismJson("cdi3.json"));
     }
 
     #[test]

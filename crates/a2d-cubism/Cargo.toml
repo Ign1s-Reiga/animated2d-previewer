@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 description = "Live2D Cubism decoding and normalization into the Generic Cubism model."
 
+[features]
+# The synthetic MOC3 builder, for other crates' tests.
+testing = []
+
 [dependencies]
 a2d-core.workspace = true
 serde.workspace = true
