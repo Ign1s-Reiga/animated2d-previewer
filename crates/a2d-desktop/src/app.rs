@@ -7,7 +7,8 @@
 //! with no display.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use a2d_core::{LoadReport, Vec2};
@@ -23,7 +24,7 @@ use crate::config::{absolute_path, has_manifest, is_dead_entry, Config, CONFIG_V
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
 use crate::state::{Action, ViewerState};
-use crate::tray::{Tray, TrayCommand};
+use crate::tray::{self, Tray, TrayCommand};
 use crate::viewer::{LoadedModel, Viewer, ViewerError};
 
 /// Crossfade applied when the user switches animation by hand.
@@ -185,10 +186,26 @@ pub fn run_with(
         report.note(format!("the last character could not be opened; showing {} instead", shown.display_name));
     }
 
-    let event_loop = EventLoop::new().map_err(|e| unsupported(format!("could not create an event loop: {e}")))?;
+    let event_loop = EventLoop::with_user_event()
+        .build()
+        .map_err(|e| unsupported(format!("could not create an event loop: {e}")))?;
     // Poll rather than Wait: the character animates continuously, so there is
     // always a next frame to draw.
     event_loop.set_control_flow(ControlFlow::Poll);
+
+    let menu_open = Arc::new(AtomicBool::new(false));
+    let (click, clicks) = mpsc::channel();
+    let (proxy, open) = (event_loop.create_proxy(), menu_open.clone());
+    // One thread for the whole run: two would fill each other's gaps, and the
+    // main loop would never get a turn. Without it the character stands still
+    // behind the menu.
+    let _ = std::thread::Builder::new()
+        .spawn(move || request_menu_frames(&clicks, &open, |frame| proxy.send_event(frame).is_ok()));
+    let open = menu_open.clone();
+    tray::on_click(move || {
+        open.store(true, Ordering::Relaxed);
+        let _ = click.send(());
+    });
 
     let started = Instant::now();
     let mut app = App {
@@ -197,6 +214,7 @@ pub fn run_with(
         config,
         active: None,
         tray: None,
+        menu_open,
         last_frame: Instant::now(),
         clock: FrameClock::default(),
         stats: PacingStats::default(),
@@ -241,6 +259,34 @@ pub fn run_with(
         late_frames: app.stats.late_frames,
         worst_interval: app.stats.worst_interval,
     })
+}
+
+/// Asks for one frame while the tray menu is open. Dropping it says the frame is
+/// done.
+struct MenuFrame(#[allow(dead_code)] mpsc::Sender<()>);
+
+/// Left free between two menu frames. Windows handles sent events before mouse
+/// and keyboard input, and the main loop goes on only once no event is waiting,
+/// so without a gap the menu would not respond and could not end.
+const MENU_FRAME_GAP: Duration = Duration::from_millis(8);
+
+/// After each click, sends one [`MenuFrame`] after another until `open` is
+/// cleared. Returns when `send` fails.
+///
+/// On Windows an open tray menu runs its own message loop. That one never gets
+/// to `about_to_wait` and delivers no redraw requests, but it does deliver
+/// events sent through the event loop's proxy.
+fn request_menu_frames(clicks: &mpsc::Receiver<()>, open: &AtomicBool, send: impl Fn(MenuFrame) -> bool) {
+    while clicks.recv().is_ok() {
+        while open.load(Ordering::Relaxed) {
+            let (frame, done) = mpsc::channel();
+            if !send(MenuFrame(frame)) {
+                return;
+            }
+            let _ = done.recv();
+            std::thread::sleep(MENU_FRAME_GAP);
+        }
+    }
 }
 
 fn unsupported(message: String) -> ViewerError {
@@ -404,6 +450,9 @@ struct App {
     config: Config,
     active: Option<Active>,
     tray: Option<Tray>,
+    /// Set by a click on the tray icon and cleared by the main loop, which does
+    /// not run while the menu is open.
+    menu_open: Arc<AtomicBool>,
     last_frame: Instant,
     /// Smooths the measured frame delta against the display refresh period.
     clock: FrameClock,
@@ -976,7 +1025,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<MenuFrame> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.active.is_some() {
             return;
@@ -1006,6 +1055,13 @@ impl ApplicationHandler for App {
         self.clock.reset();
         self.active_since = Some(now);
         self.deadline = self.exit_after.map(|d| now + d);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _frame: MenuFrame) {
+        // Once the menu is closed the main loop asks for its own frames.
+        if self.menu_open.load(Ordering::Relaxed) {
+            self.redraw();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1123,6 +1179,8 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Getting here means that no menu is blocking the loop.
+        self.menu_open.store(false, Ordering::Relaxed);
         // Tray activations arrive on their own channel, not through winit.
         while let Some(command) = self.tray.as_ref().and_then(Tray::poll) {
             self.handle_command(command, event_loop);
@@ -1167,6 +1225,45 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_frames_are_asked_for_one_at_a_time_while_the_menu_is_open() {
+        const NEVER: Duration = Duration::from_millis(50);
+        const SOON: Duration = Duration::from_secs(20);
+        let open = Arc::new(AtomicBool::new(false));
+        let ((click, clicks), (tx, frames)) = (mpsc::channel(), mpsc::channel());
+        let (asking, (ended, end)) = (open.clone(), mpsc::channel());
+        std::thread::spawn(move || {
+            request_menu_frames(&clicks, &asking, |frame| tx.send(frame).is_ok());
+            ended.send(()).unwrap();
+        });
+        let click = || {
+            open.store(true, Ordering::Relaxed);
+            click.send(()).unwrap();
+        };
+
+        for _ in 0..2 {
+            click();
+            let mut frame = frames.recv_timeout(SOON).unwrap();
+            for _ in 0..3 {
+                // The menu closes and is opened again before the thread sees it.
+                open.store(false, Ordering::Relaxed);
+                click();
+                assert!(frames.recv_timeout(NEVER).is_err(), "asked again before the frame was drawn");
+                let drawn = Instant::now();
+                drop(frame);
+                frame = frames.recv_timeout(SOON).unwrap();
+                assert!(drawn.elapsed() >= MENU_FRAME_GAP, "left no gap for input");
+            }
+            open.store(false, Ordering::Relaxed);
+            drop(frame);
+            assert!(frames.recv_timeout(NEVER).is_err(), "asked again after the menu closed");
+        }
+
+        drop(frames);
+        click();
+        end.recv_timeout(SOON).expect("a closed event loop should end the thread");
+    }
 
     #[test]
     fn a_minimized_window_sleeps_and_anything_else_draws() {
