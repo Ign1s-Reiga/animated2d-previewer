@@ -205,7 +205,9 @@ impl Config {
     /// would be dropped. An entry is migrated when `is_package` says the path
     /// it resolves to from the current directory is a package; any other
     /// relative entry is left as it is, since it may belong to another start
-    /// directory. Entries that become equal are merged, keeping the active
+    /// directory. An absolute entry the platform spells differently (with a `..`
+    /// in it, on Windows) is rewritten for the same reason. Entries that become
+    /// equal are merged, keeping the active
     /// one's settings, else the first's. The active pointer follows its
     /// model. Returns whether anything changed, i.e. whether to save.
     pub fn migrate_relative_entries(&mut self, is_package: impl Fn(&Path) -> bool) -> bool {
@@ -215,12 +217,10 @@ impl Config {
         let mut new_active = None;
         for (index, model) in std::mem::take(&mut self.models).into_iter().enumerate() {
             let mut model = model;
-            if !model.package.is_absolute() {
-                let absolute = absolute_path(&model.package);
-                if absolute != model.package && is_package(&absolute) {
-                    model.package = absolute;
-                    changed = true;
-                }
+            let absolute = absolute_path(&model.package);
+            if absolute != model.package && is_package(&absolute) {
+                model.package = absolute;
+                changed = true;
             }
             let is_active = index == active_before;
             match merged.iter().position(|m| m.package == model.package) {
@@ -555,6 +555,17 @@ mod tests {
         assert_eq!(config.models[1].package, PathBuf::from("elsewhere.a2dpack"), "others are left alone");
         assert_eq!(config.active, 0);
         assert!(!config.migrate_relative_entries(|p| p == here), "a second pass changes nothing");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_absolute_entry_with_a_detour_in_it_is_the_same_package() {
+        let here = absolute_path(Path::new("hero.a2dpack"));
+        let detour = here.with_file_name("sub").join("..").join("hero.a2dpack");
+        let mut config =
+            Config { models: vec![ModelConfig::new(&detour), ModelConfig::new(&here)], ..Config::default() };
+        assert!(config.migrate_relative_entries(|p| p == here));
+        assert_eq!(config.models, [ModelConfig::new(&here)]);
     }
 
     #[test]
