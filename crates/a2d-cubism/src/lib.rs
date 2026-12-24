@@ -25,6 +25,9 @@
 //! What stays here is the MOC3 container and the evaluation, reached through
 //! [`CubismEval`] and [`CubismEmit`].
 //!
+//! The loose `motion3.json` and `physics3.json` files an editor exports are
+//! decoded by [`motion3`] and [`physics3`] into the same IR types.
+//!
 //! Detection is separate and already complete: [`a2d_import::classify`]
 //! recognises the `MOC3` magic and its version byte, and the `model3` /
 //! `motion3` / `physics3` / `pose3` / `exp3` JSON sidecars.
@@ -33,11 +36,14 @@
 
 pub mod emit;
 pub mod eval;
+mod json_keys;
 pub(crate) mod look;
 pub mod moc3;
 pub mod model;
 pub(crate) mod motion;
+pub mod motion3;
 pub mod physics;
+pub mod physics3;
 
 pub use emit::CubismEmit;
 pub use eval::{CubismEval, Pose};

@@ -1,0 +1,658 @@
+//! Decoding a `motion3.json` file into a [`Motion`].
+//!
+//! # Segments
+//!
+//! A curve's `Segments` is a flat array: the first point `(time, value)`, then
+//! segments each tagged 0 linear, 1 cubic Bezier (two control points and the
+//! end), 2 stepped, 3 inverse stepped. What each means was read from the
+//! official SDKs' motion evaluator and JSON importer (nothing copied):
+//!
+//! * With `AreBeziersRestricted`, the SDK evaluates a Bezier at
+//!   `t = (time - t0) / (t1 - t0)` and **ignores the control points' times**.
+//!   That is exactly a Hermite segment whose end slopes are
+//!   `3 * (control value - end value) / (t1 - t0)`.
+//! * Without it, the SDK solves the time cubic. The same slopes are right only
+//!   when the control times sit at one and two thirds of the segment. Anything
+//!   else is converted with those slopes all the same, as the Unity SDK's
+//!   importer does with a warning, and reported: the easing is approximate.
+//!   Every real file examined is restricted, so this path is untried on real
+//!   data.
+//! * Stepped holds the start value up to the end time. Inverse stepped holds the
+//!   **end** value from the start time on, which takes a second key at the start
+//!   time: the first closes the segment before, the second opens the held one.
+//!
+//! # Fades
+//!
+//! As the SDK reads them: a motion's missing or negative fade is 1 second, a
+//! curve's missing or negative fade means "use the motion's".
+//!
+//! # Gaps
+//!
+//! `Meta.Fps` is not used, and not reported per motion. When looping, the
+//! current native SDK runs a pass of `Duration + 1 / Fps` and interpolates from
+//! the last point back to the first in that extra frame; playback here wraps at
+//! `Duration`.
+//!
+//! `Meta.Loop: false` is a note. The native SDK leaves looping to the host, but
+//! the Unity SDK's importer copies the flag onto the clip, and the model stores
+//! no such flag.
+
+use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
+use a2d_core::{DecodeError, LoadReport, ModelKind};
+use serde::de::IgnoredAny;
+use serde::Deserialize;
+use std::collections::HashMap;
+
+use crate::json_keys::{Unknown, UnknownKeys};
+
+/// The SDK's fade time when the file gives none.
+const DEFAULT_FADE: f32 = 1.0;
+/// How far a control point's time may sit from a third of its segment and still
+/// count as on it, in seconds: exports round times to three decimals.
+const THIRD_TOLERANCE: f32 = 0.0015;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct File {
+    version: u32,
+    meta: Meta,
+    curves: Vec<Curve>,
+    #[serde(default)]
+    user_data: Vec<UserData>,
+    #[serde(flatten)]
+    other: Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserData {
+    /// Text in every file seen, but never used, so any other value is accepted.
+    #[serde(default)]
+    value: serde_json::Value,
+    #[serde(rename = "Time")]
+    _time: Option<IgnoredAny>,
+    #[serde(flatten)]
+    other: Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Meta {
+    duration: f32,
+    #[serde(rename = "Loop")]
+    looping: Option<bool>,
+    #[serde(default)]
+    are_beziers_restricted: bool,
+    fade_in_time: Option<f32>,
+    fade_out_time: Option<f32>,
+    curve_count: Option<u64>,
+    total_segment_count: Option<u64>,
+    total_point_count: Option<u64>,
+    user_data_count: Option<u64>,
+    #[serde(rename = "Fps")]
+    _fps: Option<IgnoredAny>,
+    #[serde(rename = "TotalUserDataSize")]
+    _total_user_data_size: Option<IgnoredAny>,
+    #[serde(flatten)]
+    other: Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Curve {
+    target: String,
+    id: String,
+    fade_in_time: Option<f32>,
+    fade_out_time: Option<f32>,
+    segments: Vec<f32>,
+    #[serde(flatten)]
+    other: Unknown,
+}
+
+/// The keys of one curve, with how many segments and points the file spent on it.
+struct Keys {
+    keys: Vec<CurveKey>,
+    segments: u64,
+    points: u64,
+    /// Unrestricted Beziers whose control times are off the thirds.
+    approximate: u64,
+}
+
+fn key(time: f32, value: f32) -> CurveKey {
+    CurveKey { time, value, in_slope: 0.0, out_slope: 0.0, stepped: false }
+}
+
+fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
+    if raw.iter().any(|v| !v.is_finite()) {
+        return Err("a segment number is not finite".into());
+    }
+    let [t, v, rest @ ..] = raw else { return Err("the segment array lacks a first point".into()) };
+    let mut out = Keys { keys: vec![key(*t, *v)], segments: 0, points: 1, approximate: 0 };
+    let (mut t0, mut v0) = (*t, *v);
+    let mut rest = rest;
+    while let [tag, tail @ ..] = rest {
+        let size = match *tag {
+            1.0 => 6,
+            0.0 | 2.0 | 3.0 => 2,
+            other => return Err(format!("unknown segment type {other}")),
+        };
+        if tail.len() < size {
+            return Err("the segment array ends inside a segment".into());
+        }
+        let (body, after) = tail.split_at(size);
+        rest = after;
+        let (t1, v1) = (body[size - 2], body[size - 1]);
+        if t1 < t0 {
+            return Err(format!("time goes backwards, from {t0} to {t1}"));
+        }
+        let dt = t1 - t0;
+        let last = out.keys.len() - 1;
+        let mut end = key(t1, v1);
+        if *tag == 0.0 {
+            let slope = if dt > 0.0 { (v1 - v0) / dt } else { 0.0 };
+            out.keys[last].out_slope = slope;
+            end.in_slope = slope;
+        } else if *tag == 1.0 {
+            let (x1, y1, x2, y2) = (body[0], body[1], body[2], body[3]);
+            let off = (x1 - (t0 + dt / 3.0)).abs().max((x2 - (t1 - dt / 3.0)).abs());
+            out.approximate += u64::from(!restricted && off > THIRD_TOLERANCE);
+            if dt > 0.0 {
+                out.keys[last].out_slope = 3.0 * (y1 - v0) / dt;
+                end.in_slope = 3.0 * (v1 - y2) / dt;
+            }
+        } else if *tag == 2.0 {
+            out.keys[last].stepped = true;
+        } else if out.segments == 0 {
+            // Nothing before it to close, and the first key is what shows
+            // before the curve starts: the end value, as the SDK gives.
+            out.keys[last] = CurveKey { stepped: true, ..key(t0, v1) };
+        } else {
+            out.keys.push(CurveKey { stepped: true, ..key(t0, v1) });
+        }
+        if !(out.keys.iter().skip(last).all(|k| k.out_slope.is_finite()) && end.in_slope.is_finite()) {
+            return Err(format!("the slope of the segment at {t0} overflows"));
+        }
+        out.keys.push(end);
+        out.segments += 1;
+        out.points += if size == 6 { 3 } else { 1 };
+        (t0, v0) = (t1, v1);
+    }
+    Ok(out)
+}
+
+/// What could not be stored, counted so each kind is one line per motion.
+#[derive(Default)]
+struct Ignored {
+    opacity_at_default: usize,
+    opacity: usize,
+    eye_blink: usize,
+    lip_sync: usize,
+    parts: Vec<String>,
+    other: usize,
+    duplicates: usize,
+    unnamed: usize,
+}
+
+/// Decodes `text` as the motion called `name`.
+///
+/// Only `Parameter` curves have a place in the IR; every other curve, and the
+/// user data events, are reported. A structurally wrong curve fails the whole
+/// motion, whatever it targets.
+pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, DecodeError> {
+    let corrupt = |what: String| DecodeError::corrupt(format!("motion {name:?}: {what}"));
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let file: File = serde_json::from_str(text).map_err(|e| corrupt(e.to_string()))?;
+    if file.version != 3 {
+        return Err(DecodeError::unsupported_version(
+            ModelKind::Cubism,
+            file.version.to_string(),
+            "only motion3.json version 3 is read",
+        ));
+    }
+    let meta = file.meta;
+    if !(meta.duration.is_finite() && meta.duration >= 0.0) {
+        return Err(corrupt(format!("duration {} is not a finite non-negative length", meta.duration)));
+    }
+
+    let mut curves: Vec<MotionCurve> = Vec::new();
+    // Where each stored parameter sits, and its approximate segments.
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut approximate: Vec<u64> = Vec::new();
+    let mut ignored = Ignored::default();
+    let (mut segments, mut points) = (0u64, 0u64);
+    for curve in &file.curves {
+        let read = keys(&curve.segments, meta.are_beziers_restricted)
+            .map_err(|e| corrupt(format!("curve {:?}: {e}", curve.id)))?;
+        segments += read.segments;
+        points += read.points;
+        match (curve.target.as_str(), curve.id.as_str()) {
+            ("Parameter", "") => ignored.unnamed += 1,
+            ("Parameter", id) => {
+                let mut fade = |v: Option<f32>, what: &str| {
+                    if let Some(bad) = v.filter(|v| !v.is_finite()) {
+                        report.note(format!(
+                            "motion {name:?}: curve {id:?} has a non-finite {what} time ({bad}); it is unset"
+                        ));
+                    }
+                    v.filter(|v| v.is_finite() && *v >= 0.0)
+                };
+                let (fade_in, fade_out) = (fade(curve.fade_in_time, "fade-in"), fade(curve.fade_out_time, "fade-out"));
+                let stored = MotionCurve { target: id.to_string(), fade_in, fade_out, keys: read.keys };
+                // The SDK writes each curve in turn, so the last one wins.
+                if let Some(&at) = index.get(id) {
+                    ignored.duplicates += 1;
+                    curves[at] = stored;
+                    approximate[at] = read.approximate;
+                } else {
+                    index.insert(id, curves.len());
+                    curves.push(stored);
+                    approximate.push(read.approximate);
+                }
+            }
+            ("PartOpacity", id) => ignored.parts.push(id.to_string()),
+            ("Model", "Opacity") => {
+                let one = |k: &CurveKey| k.value == 1.0 && k.in_slope == 0.0 && k.out_slope == 0.0;
+                if read.keys.iter().all(one) {
+                    ignored.opacity_at_default += 1;
+                } else {
+                    ignored.opacity += 1;
+                }
+            }
+            ("Model", "EyeBlink") => ignored.eye_blink += 1,
+            ("Model", "LipSync") => ignored.lip_sync += 1,
+            _ => ignored.other += 1,
+        }
+    }
+
+    for (what, declared, read) in [
+        ("CurveCount", meta.curve_count, file.curves.len() as u64),
+        ("TotalSegmentCount", meta.total_segment_count, segments),
+        ("TotalPointCount", meta.total_point_count, points),
+        ("UserDataCount", meta.user_data_count, file.user_data.len() as u64),
+    ] {
+        if let Some(declared) = declared.filter(|d| *d != read) {
+            report.note(format!("motion {name:?}: Meta.{what} says {declared} but the file holds {read}"));
+        }
+    }
+
+    let mut unknown = UnknownKeys::default();
+    unknown.add("", &file.other);
+    unknown.add("Meta", &meta.other);
+    for c in &file.curves {
+        unknown.add("Curves", &c.other);
+    }
+    for u in &file.user_data {
+        unknown.add("UserData", &u.other);
+    }
+    unknown.report(&format!("motion {name:?}"), report);
+
+    let approximate: u64 = approximate.iter().sum();
+    if approximate > 0 {
+        report.note(format!(
+            "motion {name:?}: {approximate} unrestricted Bezier segment(s) have control times off their thirds; \
+             their easing is approximate"
+        ));
+    }
+
+    let mut lost = |n: usize, text: &str| {
+        if n > 0 {
+            report.note(format!("motion {name:?}: {n} {text}"));
+        }
+    };
+    lost(ignored.eye_blink, "eye-blink curve(s) ignored (model-level eye opening is not applied)");
+    lost(ignored.lip_sync, "lip-sync curve(s) ignored (model-level mouth opening is not applied)");
+    lost(ignored.opacity, "model-opacity curve(s) ignored (no counterpart in the model)");
+    lost(
+        ignored.parts.len(),
+        &format!("part-opacity curve(s) ignored (part opacity is not applied) on {}", ignored.parts.join(", ")),
+    );
+    lost(ignored.other, "curve(s) with an unknown target ignored");
+    lost(ignored.duplicates, "curve(s) on an already-driven parameter were replaced by a later one");
+    lost(ignored.unnamed, "parameter curve(s) with no id were dropped");
+    let events = file.user_data.iter().filter(|u| !u.value.is_null() && u.value != "").count();
+    lost(events, "user data event(s) ignored (motion events are not supported)");
+    if file.user_data.len() > events {
+        report.info(format!("motion {name:?}: {} user data event(s) with no value", file.user_data.len() - events));
+    }
+    if ignored.opacity_at_default > 0 {
+        report.info(format!(
+            "motion {name:?}: {} model-opacity curve(s) constant at 1, no effect",
+            ignored.opacity_at_default
+        ));
+    }
+    if meta.looping == Some(false) {
+        report.note(format!("motion {name:?}: marked as not looping; the model stores no loop flag"));
+    }
+    if curves.is_empty() {
+        report.note(format!("motion {name:?}: no curve drives a parameter"));
+    }
+
+    let mut motion_fade = |v: Option<f32>, what: &str| {
+        if let Some(bad) = v.filter(|v| !v.is_finite()) {
+            report.note(format!("motion {name:?}: non-finite {what} time ({bad}); the default {DEFAULT_FADE} is used"));
+        }
+        v.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(DEFAULT_FADE)
+    };
+    let (fade_in, fade_out) = (motion_fade(meta.fade_in_time, "fade-in"), motion_fade(meta.fade_out_time, "fade-out"));
+
+    Ok(Motion { name: name.to_string(), duration: meta.duration, fade_in, fade_out, curves })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::sample;
+    use a2d_core::sweep::sweep_text;
+    use a2d_core::Degradation;
+
+    fn curve(target: &str, id: &str, segments: &str) -> String {
+        format!(r#"{{"Target":"{target}","Id":"{id}","Segments":[{segments}]}}"#)
+    }
+
+    /// A file with no `Meta` counts, so only the tests about counts carry them.
+    fn file(meta: &str, curves: &[String]) -> String {
+        format!(r#"{{"Version":3,"Meta":{{"Duration":8,{meta}}},"Curves":[{}]}}"#, curves.join(","))
+    }
+
+    const RESTRICTED: &str = r#""AreBeziersRestricted":true"#;
+
+    fn motion(segments: &str) -> Vec<CurveKey> {
+        let text = file(RESTRICTED, &[curve("Parameter", "P", segments)]);
+        parse(&text, "m", &mut LoadReport::new()).unwrap().curves.remove(0).keys
+    }
+
+    fn check(keys: &[CurveKey], expected: &[(f32, f32)]) {
+        for &(t, v) in expected {
+            let got = sample(keys, t).unwrap();
+            assert!((got - v).abs() < 1e-5, "at {t}: {got}, expected {v}");
+        }
+    }
+
+    #[test]
+    fn a_linear_segment_runs_along_its_chord() {
+        check(&motion("0,1, 0,2,5"), &[(0.0, 1.0), (0.5, 2.0), (1.0, 3.0), (1.5, 4.0), (2.0, 5.0)]);
+    }
+
+    #[test]
+    fn a_bezier_segment_matches_the_bernstein_form() {
+        // Values 1, 4, -2, 3 over [1, 4]: at t = 0.25, 0.5, 0.75 the Bernstein
+        // sum is 1.875, 1.25, 1.0.
+        let keys = motion("1,1, 1,2,4,3,-2,4,3");
+        check(&keys, &[(1.0, 1.0), (1.75, 1.875), (2.5, 1.25), (3.25, 1.0), (4.0, 3.0)]);
+        assert_eq!((keys[0].out_slope, keys[1].in_slope), (3.0, 5.0));
+    }
+
+    #[test]
+    fn a_stepped_segment_holds_the_start_value() {
+        check(&motion("0,1, 2,2,5"), &[(0.0, 1.0), (1.0, 1.0), (1.999, 1.0), (2.0, 5.0)]);
+    }
+
+    #[test]
+    fn an_inverse_stepped_segment_holds_the_end_value_from_its_start() {
+        // Linear 0 -> 2 over [0, 1], inverse stepped to 7 at 3, linear to 9 at 4.
+        let keys = motion("0,0, 0,1,2, 3,3,7, 0,4,9");
+        check(&keys, &[(0.5, 1.0), (0.999_999, 1.999_998), (1.0, 7.0), (2.0, 7.0), (3.0, 7.0), (3.5, 8.0)]);
+        // As the first segment, both ends.
+        check(&motion("0,1, 3,2,5"), &[(0.0, 5.0), (1.0, 5.0), (2.0, 5.0)]);
+    }
+
+    #[test]
+    fn unrestricted_beziers_off_their_thirds_are_converted_and_reported_once() {
+        // Thirds of [0, 3] are 1 and 2; the tolerance is 0.0015.
+        let notes = |meta: &str, segments: &str| {
+            let mut report = LoadReport::new();
+            let text = file(meta, &[curve("Parameter", "P", segments)]);
+            let keys = parse(&text, "m", &mut report).unwrap().curves.remove(0).keys;
+            assert_eq!((keys[0].out_slope, keys[1].in_slope), (1.0, 2.0));
+            report.to_string()
+        };
+        let unrestricted = r#""AreBeziersRestricted":false"#;
+        for meta in [unrestricted, r#""Loop":true"#] {
+            for near in ["0,0, 1,1.0014,1,2,1,3,3", "0,0, 1,1,1,1.9986,1,3,3"] {
+                assert_eq!(notes(meta, near), "Loaded cleanly.", "{near}");
+            }
+            for off in ["0,0, 1,1.0016,1,2,1,3,3", "0,0, 1,1,1,1.9984,1,3,3"] {
+                let report = notes(meta, off);
+                assert!(report.contains("1 unrestricted Bezier"), "{off}: {report}");
+            }
+        }
+        // Restricted, the SDK ignores the control times.
+        assert_eq!(notes(RESTRICTED, "0,0, 1,0.5,1,2.5,1,3,3"), "Loaded cleanly.");
+
+        // One line per motion, counting stored curves only.
+        let off = "0,0, 1,0.5,1,2,1,3,3, 1,3.5,1,5,1,6,3";
+        let curves = [
+            curve("Parameter", "A", off),
+            curve("Parameter", "B", off),
+            curve("Parameter", "B", "0,1"),
+            curve("PartOpacity", "C", off),
+        ];
+        let mut report = LoadReport::new();
+        parse(&file(unrestricted, &curves), "m", &mut report).unwrap();
+        let all = report.to_string();
+        assert!(all.contains("2 unrestricted Bezier"), "{all}");
+    }
+
+    #[test]
+    fn an_inverse_stepped_first_segment_holds_its_end_value_before_it_starts() {
+        let keys = motion("1,0, 3,2,5");
+        check(&keys, &[(0.0, 5.0), (0.5, 5.0), (1.0, 5.0), (1.5, 5.0), (2.0, 5.0)]);
+        // The other kinds show the start value there.
+        for segments in ["1,0, 0,2,5", "1,0, 2,2,5", "1,0, 1,1.3,1,1.6,2,2,5"] {
+            check(&motion(segments), &[(0.5, 0.0)]);
+        }
+    }
+
+    #[test]
+    fn zero_length_segments_of_every_type_jump() {
+        for jump in ["0,1,2", "1,1,1,1,2,1,2", "2,1,2", "3,1,2"] {
+            let keys = motion(&format!("0,1, 0,1,1, {jump}, 0,2,3"));
+            check(&keys, &[(0.999, 1.0), (1.0, 2.0), (1.5, 2.5), (2.0, 3.0)]);
+        }
+    }
+
+    #[test]
+    fn a_later_curve_on_a_parameter_replaces_the_earlier_one() {
+        let curves = [curve("Parameter", "A", "0,1"), curve("Parameter", "B", "0,9"), curve("Parameter", "A", "0,2")];
+        let mut report = LoadReport::new();
+        let m = parse(&file(RESTRICTED, &curves), "m", &mut report).unwrap();
+        let got: Vec<(&str, f32)> = m.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
+        assert_eq!(got, [("A", 2.0), ("B", 9.0)]);
+        assert!(report.to_string().contains("1 curve(s) on an already-driven parameter"), "{report}");
+    }
+
+    #[test]
+    fn user_data_without_a_value_is_only_information() {
+        let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
+            "UserData":[{"Time":0,"Value":""},{"Time":1},{"Time":2,"Value":null}]}"#;
+        let mut report = LoadReport::new();
+        parse(text, "m", &mut report).unwrap();
+        assert_eq!(report.warnings(), [Degradation::Info("motion \"m\": 3 user data event(s) with no value".into())]);
+    }
+
+    #[test]
+    fn an_event_value_that_is_not_text_does_not_cost_the_motion() {
+        let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
+            "UserData":[{"Time":0,"Value":5}]}"#;
+        let mut report = LoadReport::new();
+        assert_eq!(parse(text, "m", &mut report).unwrap().curves.len(), 1);
+        let line = "motion \"m\": 1 user data event(s) ignored (motion events are not supported)";
+        assert_eq!(report.warnings(), [Degradation::Note(line.into())]);
+    }
+
+    #[test]
+    fn opacity_that_dips_between_keys_at_one_is_not_without_effect() {
+        let curves = [curve("Parameter", "A", "0,1"), curve("Model", "Opacity", "0,1, 1,1,0.2,2,0.2,3,1")];
+        let mut report = LoadReport::new();
+        parse(&file(RESTRICTED, &curves), "m", &mut report).unwrap();
+        let line = "motion \"m\": 1 model-opacity curve(s) ignored (no counterpart in the model)";
+        assert_eq!(report.warnings(), [Degradation::Note(line.into())]);
+    }
+
+    #[test]
+    fn a_motion_that_drives_nothing_is_noted() {
+        let mut report = LoadReport::new();
+        parse(&file(RESTRICTED, &[]), "m", &mut report).unwrap();
+        assert_eq!(report.warnings(), [Degradation::Note("motion \"m\": no curve drives a parameter".into())]);
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_once_per_place_and_known_ones_stay_quiet() {
+        let curve = |id: &str| format!(r#"{{"Target":"Parameter","Id":"{id}","Segments":[0,1],"Odd":1}}"#);
+        let text = format!(
+            r#"{{"Version":3,"Extra":{{}},"More":0,"Meta":{{"Duration":1,"Fps":30,"TotalUserDataSize":0,"Odd":[1]}},
+            "Curves":[{},{}],"UserData":[{{"Time":0,"Value":"","Odd":null}}]}}"#,
+            curve("A"),
+            curve("B")
+        );
+        let mut report = LoadReport::new();
+        parse(&text, "m", &mut report).unwrap();
+        let notes: Vec<String> =
+            report.warnings().iter().filter(|w| matches!(w, Degradation::Note(_))).map(|w| w.to_string()).collect();
+        assert_eq!(
+            notes,
+            [
+                "motion \"m\": ignored unknown keys `Extra`, `More`",
+                "motion \"m\" Curves: ignored unknown key `Odd`",
+                "motion \"m\" Meta: ignored unknown key `Odd`",
+                "motion \"m\" UserData: ignored unknown key `Odd`",
+            ]
+        );
+    }
+
+    #[test]
+    fn both_fade_levels_follow_the_sdk_rules() {
+        let text = r#"{"Version":3,"Meta":{"Duration":2.5,"FadeInTime":0.25,"FadeOutTime":-1},"Curves":[
+            {"Target":"Parameter","Id":"A","FadeInTime":0.5,"FadeOutTime":0,"Segments":[0,1]},
+            {"Target":"Parameter","Id":"B","FadeInTime":-1,"Segments":[0,1]}]}"#;
+        let m = parse(text, "idle", &mut LoadReport::new()).unwrap();
+        assert_eq!((m.name.as_str(), m.duration, m.fade_in, m.fade_out), ("idle", 2.5, 0.25, 1.0));
+        assert_eq!((m.curves[0].fade_in, m.curves[0].fade_out), (Some(0.5), Some(0.0)));
+        assert_eq!((m.curves[1].fade_in, m.curves[1].fade_out), (None, None));
+        let m = parse(&file(r#""FadeOutTime":0"#, &[]), "m", &mut LoadReport::new()).unwrap();
+        assert_eq!((m.fade_in, m.fade_out), (1.0, 0.0));
+    }
+
+    #[test]
+    fn non_finite_fades_are_reported_and_unset() {
+        let text = file(
+            r#""FadeInTime":1e39"#,
+            &[r#"{"Target":"Parameter","Id":"A","FadeOutTime":1e39,"Segments":[0,1]}"#.into()],
+        );
+        let mut report = LoadReport::new();
+        let m = parse(&text, "m", &mut report).unwrap();
+        assert_eq!((m.fade_in, m.curves[0].fade_out), (1.0, None));
+        assert_eq!(report.to_string().matches("non-finite").count(), 2, "{report}");
+    }
+
+    #[test]
+    fn everything_without_a_place_is_reported_once_per_kind() {
+        let curves = [
+            curve("Parameter", "A", "0,1"),
+            curve("Parameter", "A", "0,2"),
+            curve("Parameter", "", "0,2"),
+            curve("PartOpacity", "PartL", "0,1"),
+            curve("PartOpacity", "PartR", "0,1"),
+            curve("Model", "Opacity", "0,0.5"),
+            curve("Model", "Opacity", "0,1, 0,1,1"),
+            curve("Model", "EyeBlink", "0,1"),
+            curve("Model", "LipSync", "0,1"),
+            curve("Model", "Other", "0,1"),
+        ];
+        let text = format!(
+            r#"{{"Version":3,"Meta":{{"Duration":1,"Loop":false}},"Curves":[{}],"UserData":[{{"Time":0,"Value":"y"}},{{"Time":1,"Value":"x"}}]}}"#,
+            curves.join(",")
+        );
+        let mut report = LoadReport::new();
+        let m = parse(&text, "m", &mut report).unwrap();
+        assert_eq!(m.curves.len(), 1);
+        assert_eq!(m.curves[0].keys[0].value, 2.0, "the last curve on a parameter wins");
+        let all = report.to_string();
+        for line in [
+            "1 eye-blink",
+            "1 lip-sync",
+            "1 model-opacity curve(s) ignored",
+            "1 model-opacity curve(s) constant at 1",
+            "2 part-opacity curve(s) ignored (part opacity is not applied) on PartL, PartR",
+            "1 curve(s) with an unknown target",
+            "1 curve(s) on an already-driven",
+            "1 parameter curve(s) with no id",
+            "2 user data event(s)",
+            "not looping",
+        ] {
+            assert!(all.contains(line), "missing {line:?} in {all}");
+        }
+        assert_eq!(report.len(), 10, "{all}");
+        let note = "motion \"m\": marked as not looping; the model stores no loop flag";
+        assert!(report.warnings().contains(&Degradation::Note(note.into())), "{all}");
+    }
+
+    #[test]
+    fn meta_counts_are_checked_against_what_was_read() {
+        let curves = [curve("Parameter", "A", "0,0, 1,1,0,2,0,3,0, 2,4,1")];
+        let good = r#""CurveCount":1,"TotalSegmentCount":2,"TotalPointCount":5,"UserDataCount":0"#;
+        let mut report = LoadReport::new();
+        parse(&file(&format!("{RESTRICTED},{good}"), &curves), "m", &mut report).unwrap();
+        assert!(report.is_empty(), "{report}");
+        let bad = r#""CurveCount":9,"TotalSegmentCount":9,"TotalPointCount":9,"UserDataCount":9"#;
+        parse(&file(&format!("{RESTRICTED},{bad}"), &curves), "m", &mut report).unwrap();
+        let all = report.to_string();
+        for what in ["CurveCount says 9", "TotalSegmentCount says 9", "TotalPointCount says 9", "UserDataCount says 9"]
+        {
+            assert!(all.contains(what), "missing {what:?} in {all}");
+        }
+        assert!(report.warnings().iter().all(|w| matches!(w, Degradation::Note(_))));
+    }
+
+    #[test]
+    fn bad_input_is_an_error() {
+        for (segments, why) in [
+            ("", "first point"),
+            ("0", "first point"),
+            ("0,1, 0,2", "inside a segment"),
+            ("0,1, 1,1,1,2,2,3", "inside a segment"),
+            ("0,1, 4,1,2", "unknown segment type"),
+            ("0,1, 0.5,1,2", "unknown segment type"),
+            ("1,1, 0,0.5,2", "backwards"),
+            ("0,1, 0,1,1e39", "not finite"),
+            ("0,-3e38, 0,1e-30,3e38", "overflows"),
+            ("0,-3e38, 1,0,3e38,0,0,1,0", "overflows"),
+        ] {
+            let text = file(RESTRICTED, &[curve("Parameter", "P", segments)]);
+            let error = parse(&text, "m", &mut LoadReport::new()).unwrap_err().to_string();
+            assert!(error.contains(why), "{segments:?}: {error}");
+            // Curves with nowhere to go are checked just the same.
+            let text = file(RESTRICTED, &[curve("PartOpacity", "P", segments)]);
+            assert!(parse(&text, "m", &mut LoadReport::new()).is_err(), "{segments:?}");
+        }
+        for text in [
+            r#"{"Version":3,"Meta":{"Duration":-1},"Curves":[]}"#,
+            r#"{"Version":3,"Meta":{"Duration":1e39},"Curves":[]}"#,
+            r#"{"Version":2,"Meta":{"Duration":1},"Curves":[]}"#,
+            r#"{"Version":3,"Meta":{"Duration":1,"Duration":2},"Curves":[]}"#,
+            r#"{"Version":3,"Meta":{"Duration":1}}"#,
+            "not json",
+        ] {
+            assert!(parse(text, "m", &mut LoadReport::new()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_unknown_fields_are_accepted() {
+        let text = "\u{feff}{\"Version\":3,\"New\":[1],\"Meta\":{\"Duration\":1,\"Extra\":{}},\"Curves\":[]}";
+        assert!(parse(text, "m", &mut LoadReport::new()).is_ok());
+    }
+
+    #[test]
+    fn corrupted_text_never_panics() {
+        let text = file(
+            &format!(r#"{RESTRICTED},"CurveCount":1,"TotalSegmentCount":4"#),
+            &[curve("Parameter", "P", "0,0, 0,1,2, 1,2,3,3,4,4,5, 2,5,1, 3,6,0")],
+        );
+        sweep_text("motion3", text.as_bytes(), |b| {
+            if let Ok(text) = std::str::from_utf8(b) {
+                let _ = parse(text, "m", &mut LoadReport::new());
+            }
+        });
+    }
+}
