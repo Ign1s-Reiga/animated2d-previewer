@@ -86,6 +86,8 @@ pub struct Tray {
     always_on_top: CheckMenuItem,
     click_through: CheckMenuItem,
     follow_cursor: CheckMenuItem,
+    /// One per model, or none when there is no choice to make.
+    models: Vec<CheckMenuItem>,
     /// One per animation of the model the tray was built for, so the check mark
     /// can follow what is showing rather than only what was picked.
     animations: Vec<CheckMenuItem>,
@@ -103,16 +105,14 @@ impl Tray {
         let menu = Menu::new();
 
         // Models, when there is a choice to make.
+        let mut model_items = Vec::new();
         if state.models().len() > 1 {
             let models = Submenu::new("Model", true);
             for (i, entry) in state.models().iter().enumerate() {
-                models.append(&CheckMenuItem::with_id(
-                    model_id(i),
-                    &entry.display_name,
-                    true,
-                    i == state.active_index(),
-                    None,
-                ))?;
+                let active = i == state.active_index();
+                let item = CheckMenuItem::with_id(model_id(i), &entry.display_name, true, active, None);
+                models.append(&item)?;
+                model_items.push(item);
             }
             menu.append(&models)?;
         }
@@ -149,7 +149,15 @@ impl Tray {
             .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32)?)
             .build()?;
 
-        Ok(Tray { _icon: icon, pause, always_on_top, click_through, follow_cursor, animations: animation_items })
+        Ok(Tray {
+            _icon: icon,
+            pause,
+            always_on_top,
+            click_through,
+            follow_cursor,
+            models: model_items,
+            animations: animation_items,
+        })
     }
 
     /// Takes the next pending menu activation, if any.
@@ -164,9 +172,16 @@ impl Tray {
         self.always_on_top.set_checked(state.always_on_top());
         self.click_through.set_checked(state.click_through());
         self.follow_cursor.set_checked(state.follow_cursor());
-        for (i, item) in self.animations.iter().enumerate() {
-            item.set_checked(i == state.shown_index());
-        }
+        check_only(&self.models, state.active_index());
+        check_only(&self.animations, state.shown_index());
+    }
+}
+
+/// Ticks one item of a list. The menu flips an item's tick on every click, so
+/// clicking the ticked one would otherwise leave the list without any.
+fn check_only(items: &[CheckMenuItem], chosen: usize) {
+    for (i, item) in items.iter().enumerate() {
+        item.set_checked(i == chosen);
     }
 }
 
@@ -209,6 +224,21 @@ mod tests {
         assert_eq!(command_for(ID_CLICK), Some(TrayCommand::ToggleClickThrough));
         assert_eq!(command_for(ID_FOLLOW), Some(TrayCommand::ToggleFollowCursor));
         assert_eq!(command_for(ID_RESET), Some(TrayCommand::ResetPlacement));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))] // menus need the main thread there
+    fn exactly_the_chosen_item_is_ticked_after_a_click() {
+        let items: Vec<_> = (0..3).map(|i| CheckMenuItem::with_id(model_id(i), "m", true, i == 1, None)).collect();
+        // On Windows an item reports its tick only once it is in a menu.
+        let menu = Submenu::new("Model", true);
+        items.iter().for_each(|item| menu.append(item).unwrap());
+        // What the menu does on a click: on the ticked item, then on another.
+        for (clicked, tick, expected) in [(1, false, [false, true, false]), (2, true, [false, false, true])] {
+            items[clicked].set_checked(tick);
+            check_only(&items, clicked);
+            assert_eq!(items.iter().map(CheckMenuItem::is_checked).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
