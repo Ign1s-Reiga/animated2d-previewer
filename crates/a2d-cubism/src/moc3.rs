@@ -85,6 +85,7 @@ pub use a2d_core::ir::cubism::{
     RotationDeformer, RotationKeyform, WarpDeformer,
 };
 pub use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
+pub use a2d_core::ir::cubism::{DrawOrderGroup, DrawOrderObject};
 pub use a2d_core::ir::cubism::{Glue, GluePair};
 
 /// One 64-byte fixed-width identifier slot.
@@ -205,6 +206,13 @@ mod section {
     pub const DRAW_GROUP_MAX_DRAW_ORDER: usize = 84;
     #[allow(dead_code)]
     pub const DRAW_GROUP_MIN_DRAW_ORDER: usize = 85;
+    /// Per part: its keyform binding, and where its keyforms begin and how
+    /// many, indexing [`PART_DRAW_ORDER`].
+    pub const PART_KEYFORM_BINDING: usize = 4;
+    pub const PART_KEYFORM_BEGIN: usize = 5;
+    pub const PART_KEYFORM_COUNT: usize = 6;
+    /// The draw order of each part keyform.
+    pub const PART_DRAW_ORDER: usize = 58;
     /// Draw-order group objects, sections 86 to 88, one entry per object (count
     /// slot 19): the kind (0 art mesh, 1 part), the drawable or part it names,
     /// and the group it opens when it is a part (-1 for none).
@@ -293,6 +301,8 @@ mod count {
     pub const GLUE_PAIR_ENTRIES: usize = 21;
     /// Total glue keyforms.
     pub const GLUE_KEYFORMS: usize = 22;
+    /// Total part keyforms.
+    pub const PART_KEYFORMS: usize = 6;
     pub const ROTATION_KEYFORMS: usize = 8;
     pub const PARAMETER_BINDING_REFS: usize = 11;
     pub const KEYFORM_BINDINGS: usize = 12;
@@ -439,7 +449,7 @@ impl Moc3 {
         let keyforms = read_keyforms(bytes, &sections, &warp_deformers, &drawables)?;
         let (glues, glue_intensities) =
             read_glues(bytes, &sections, &counts, &drawables, &keyform_bindings, &parameter_bindings)?;
-        let draw_order = read_draw_order(bytes, &sections, drawables.len(), &mut notes)?;
+        let (draw_order, draw_groups) = read_draw_order(bytes, &sections, &counts, drawables.len(), &mut notes)?;
 
         // A model that predates these sections, or one whose layout moved them,
         // is read without them rather than refused: a drawn model missing its
@@ -490,7 +500,7 @@ impl Moc3 {
             values
         };
 
-        Ok(Moc3 {
+        let mut moc = Moc3 {
             version,
             counts,
             sections,
@@ -514,6 +524,7 @@ impl Moc3 {
                 keyform_bindings,
                 keyforms,
                 draw_order,
+                draw_groups: Vec::new(),
                 drawable_keyform_opacities,
                 warp_keyform_opacities,
                 drawable_keyform_draw_orders,
@@ -526,7 +537,24 @@ impl Moc3 {
                 look: None,
                 hit_areas: Vec::new(),
             },
-        })
+        };
+        // Checked against the assembled model, so the package reader and this
+        // share one rule.
+        let problem = match draw_groups {
+            Ok(groups) => {
+                moc.model.draw_groups = groups;
+                moc.model.draw_group_problem()
+            }
+            Err(problem) => Some(problem),
+        };
+        if let Some(problem) = problem {
+            moc.model.draw_groups.clear();
+            moc.notes.push(format!(
+                "draw-order groups of an unsupported shape ({problem}); parts are ignored and drawables are painted \
+                 by their own draw order, ties broken by their order in the object list"
+            ));
+        }
+        Ok(moc)
     }
 
     /// Whether this file's layout has actually been checked against a model.
@@ -1548,25 +1576,24 @@ fn counts_at(bytes: &[u8], sections: &[u32], index: usize) -> Result<u32, Decode
     u32_at(bytes, at + index * 4)
 }
 
-/// Reads the draw-order groups and returns the tie-break order: the drawables
-/// in the order their group lists them, every drawable exactly once.
+/// Reads the draw-order groups.
 ///
-/// The simple shape every real model has -- one group, every object an art
-/// mesh, no nesting, each drawable listed once -- reads straight through. Any
-/// other shape (nested groups, part objects, a second group, a repeated or
-/// out-of-range entry) is not understood well enough to paint by, so it is
-/// reported in `notes` and reduced to the art-mesh objects in list order, with
-/// whatever they leave out appended. Nothing is dropped silently, and nothing
-/// the caller indexes with can be out of range.
+/// Returns the flat tie-break order (the art-mesh objects in list order, with
+/// whatever they leave out appended, every drawable exactly once) and the
+/// groups: empty for the common shape of one group holding each drawable once,
+/// otherwise the group tree, or why it could not be built. The tree still has
+/// to pass [`CubismIr::draw_group_problem`]; the caller reports and falls back
+/// to the flat order when either fails.
 fn read_draw_order(
     bytes: &[u8],
     sections: &[u32],
+    counts: &Counts,
     drawables: usize,
     notes: &mut Vec<String>,
-) -> Result<Vec<u32>, DecodeError> {
+) -> Result<(Vec<u32>, DrawGroups), DecodeError> {
     let list_at = section_offset(sections, section::DRAW_OBJECT_INDEX, "draw-order object list")?;
     if drawables == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Ok(Vec::new())));
     }
     let group_sections = [
         section::DRAW_GROUP_OBJECT_BEGIN,
@@ -1619,67 +1646,90 @@ fn read_draw_order(
     }
 
     let mut seen = vec![false; drawables];
-    let (mut out_of_range, mut duplicates, mut non_meshes, mut nested) = (0usize, 0usize, 0usize, 0usize);
     let mut order: Vec<u32> = Vec::with_capacity(drawables);
-    for (kind, index, self_index) in &objects {
-        if *self_index != u32::MAX {
-            nested += 1;
-        }
-        if *kind != 0 {
-            non_meshes += 1;
-            continue;
-        }
-        match seen.get_mut(*index as usize) {
-            None => out_of_range += 1,
-            Some(true) => duplicates += 1,
-            Some(slot) => {
-                *slot = true;
-                order.push(*index);
-            }
+    for (kind, index, _) in &objects {
+        if let Some(slot) = seen.get_mut(*index as usize).filter(|s| *kind == 0 && !**s) {
+            *slot = true;
+            order.push(*index);
         }
     }
-    let missing = seen.iter().filter(|s| !**s).count();
-    let flat_group = groups.len() == 1 && groups[0] == (0, objects.len() as u32);
-    let simple = flat_group
-        && nested == 0
-        && non_meshes == 0
-        && out_of_range == 0
-        && duplicates == 0
-        && objects.len() == drawables;
-    if !simple {
-        let mut issues = Vec::new();
-        if groups.len() != 1 {
-            issues.push(format!("{} groups", groups.len()));
-        } else if !flat_group {
-            issues.push("a group that does not span its whole object list".to_string());
-        }
-        if non_meshes > 0 {
-            issues.push(format!("{non_meshes} objects that are not art meshes"));
-        }
-        if nested > 0 {
-            issues.push(format!("{nested} objects with a self index"));
-        }
-        if out_of_range > 0 {
-            issues.push(format!("{out_of_range} entries naming no drawable"));
-        }
-        if duplicates > 0 {
-            issues.push(format!("{duplicates} repeated entries"));
-        }
-        if missing > 0 {
-            issues.push(format!("{missing} drawables left out"));
-        }
-        if objects.len() != drawables {
-            issues.push(format!("{} objects for {drawables} drawables", objects.len()));
-        }
-        notes.push(format!(
-            "draw-order groups of an unsupported shape ({}); parts are ignored and drawables are painted by their \
-             own draw order, ties broken by their order in the object list",
-            issues.join(", ")
-        ));
-    }
+    // A duplicate or a stray entry leaves this short of a plain permutation.
+    let flat = groups.len() == 1
+        && groups[0] == (0, objects.len() as u32)
+        && objects.len() == drawables
+        && order.len() == drawables
+        && objects.iter().all(|(kind, _, self_index)| *kind == 0 && *self_index == u32::MAX);
     // Drawables the list left out go last, in model order.
     order.extend((0..drawables as u32).filter(|i| !seen[*i as usize]));
-    Ok(order)
+    let tree = if flat { Ok(Vec::new()) } else { read_draw_groups(bytes, sections, counts, &groups, &objects) };
+    Ok((order, tree))
+}
+
+/// The draw-order groups of a model that is not flat, or why they cannot be read.
+type DrawGroups = Result<Vec<DrawOrderGroup>, String>;
+
+/// Builds the group tree from the raw (begin, count) ranges and (kind, index,
+/// self index) objects, reading each grouped part's keyed draw order.
+fn read_draw_groups(
+    bytes: &[u8],
+    sections: &[u32],
+    counts: &Counts,
+    groups: &[(u32, u32)],
+    objects: &[(u32, u32, u32)],
+) -> DrawGroups {
+    // Ranges that add up to the table bound what is built below; overlaps and
+    // gaps that cancel out show up as repeated or missing entries.
+    let held: u64 = groups.iter().map(|g| u64::from(g.1)).sum();
+    if held != objects.len() as u64 {
+        return Err(format!("{} groups hold {held} objects, the table has {}", groups.len(), objects.len()));
+    }
+    let word = |section: usize, at: usize| -> Result<u32, String> {
+        let base = section_offset(sections, section, "part draw order").map_err(|e| e.to_string())?;
+        u32_at(bytes, base + at * 4).map_err(|e| e.to_string())
+    };
+    // Parts may not share keyforms, so what is copied cannot exceed the total.
+    let mut copied = 0u64;
+    let mut part_orders = |part: u32| -> Result<(u32, Vec<f32>), String> {
+        if part >= counts.parts {
+            return Err(format!("an entry names part {part} of {}", counts.parts));
+        }
+        let total = counts_at(bytes, sections, count::PART_KEYFORMS).map_err(|e| e.to_string())?;
+        let part = part as usize;
+        let begin = word(section::PART_KEYFORM_BEGIN, part)?;
+        let size = word(section::PART_KEYFORM_COUNT, part)?;
+        copied += u64::from(size);
+        let end = u64::from(begin) + u64::from(size);
+        if end > u64::from(total) || copied > u64::from(total) || total as usize > bytes.len() / 4 {
+            return Err(format!("part {part} keyforms reach past the {total} the count table declares"));
+        }
+        let values = (begin..begin + size)
+            .map(|k| word(section::PART_DRAW_ORDER, k as usize).map(f32::from_bits))
+            .collect::<Result<_, _>>()?;
+        Ok((word(section::PART_KEYFORM_BINDING, part)?, values))
+    };
+
+    let mut tree = Vec::with_capacity(groups.len());
+    for (g, (begin, size)) in groups.iter().enumerate() {
+        let members = objects
+            .get(*begin as usize..)
+            .and_then(|rest| rest.get(..*size as usize))
+            .ok_or_else(|| format!("group {g} spans past the object list"))?;
+        let mut built = Vec::with_capacity(members.len());
+        for &(kind, index, self_index) in members {
+            built.push(match (kind, self_index) {
+                (0, u32::MAX) => DrawOrderObject::Drawable(index),
+                (0, _) => return Err(format!("art mesh {index} has a self index")),
+                (1, u32::MAX) => return Err(format!("part {index} opens no group")),
+                (1, group) => {
+                    let (binding, draw_orders) = part_orders(index)?;
+                    DrawOrderObject::Group { group, binding, draw_orders }
+                }
+                (other, _) => return Err(format!("an object of type {other}")),
+            });
+        }
+        tree.push(DrawOrderGroup { objects: built });
+    }
+    Ok(tree)
 }
 
 /// The per-parameter repeat flags, one `u32` each.
@@ -1783,6 +1833,8 @@ pub mod testing {
         /// The draw-order groups as (begin, count), or none for one group
         /// spanning every object.
         groups: Option<Vec<(u32, u32)>>,
+        /// Draw order of each part keyform, parts in order, or none for 500.
+        part_draw_orders: Option<Vec<f32>>,
         /// Leaves the group sections 81 to 86 and 88 out.
         omit_groups: bool,
         /// Leaves the drawable draw-order section out.
@@ -1825,6 +1877,7 @@ pub mod testing {
                 draw_orders: None,
                 objects: None,
                 groups: None,
+                part_draw_orders: None,
                 omit_groups: false,
                 omit_draw_order_track: false,
                 repeating: Vec::new(),
@@ -1870,6 +1923,13 @@ pub mod testing {
         pub fn group_shape(mut self, objects: &[(u32, u32, u32)], groups: &[(u32, u32)]) -> Self {
             self.objects = Some(objects.to_vec());
             self.groups = Some(groups.to_vec());
+            self
+        }
+
+        /// Sets the draw order of every part keyform: two parts, each with
+        /// the same keyform grid as a drawable.
+        pub fn part_draw_orders(mut self, values: &[f32]) -> Self {
+            self.part_draw_orders = Some(values.to_vec());
             self
         }
 
@@ -2150,6 +2210,18 @@ pub mod testing {
                 offsets[section::DRAW_OBJECT_TYPE] = place(&mut body, &u32_array(&kinds));
                 offsets[section::DRAW_OBJECT_SELF_INDEX] = place(&mut body, &u32_array(&selves));
             }
+            let parts = self.parts.len();
+            counts[count::PART_KEYFORMS] = (parts * per_element) as u32;
+            let part_begin: Vec<u32> = (0..parts).map(|i| (i * per_element) as u32).collect();
+            offsets[section::PART_KEYFORM_BINDING] = place(&mut body, &u32_array(&vec![0; parts]));
+            offsets[section::PART_KEYFORM_BEGIN] = place(&mut body, &u32_array(&part_begin));
+            offsets[section::PART_KEYFORM_COUNT] = place(&mut body, &u32_array(&vec![per_element as u32; parts]));
+            let mut part_orders = vec![500.0f32; parts * per_element];
+            for (slot, v) in part_orders.iter_mut().zip(self.part_draw_orders.iter().flatten()) {
+                *slot = *v;
+            }
+            let part_orders: Vec<u8> = part_orders.iter().flat_map(|v| v.to_le_bytes()).collect();
+            offsets[section::PART_DRAW_ORDER] = place(&mut body, &part_orders);
             offsets[section::DRAWABLE_KEYFORM_BINDING] = place(&mut body, &u32_array(&vec![0u32; d]));
             offsets[section::DRAWABLE_KEYFORM_BEGIN] = place(&mut body, &u32_array(&d_begin));
             offsets[section::DRAWABLE_KEYFORM_COUNT] = place(&mut body, &u32_array(&vec![per_element as u32; d]));
@@ -2542,24 +2614,30 @@ pub(crate) mod tests {
                 vec![(0, 2, NONE), (1, 0, NONE), (0, 0, NONE), (0, 1, NONE)],
                 vec![(0, 4)],
                 [2, 0, 1],
-                "not art meshes",
+                "opens no group",
             ),
             // A self index means the object opens a nested group.
             ("self", vec![(0, 1, NONE), (0, 0, 0), (0, 2, NONE)], vec![(0, 3)], [1, 0, 2], "self index"),
             // Two groups: the objects are still read in list order.
-            ("two groups", vec![(0, 2, NONE), (0, 1, NONE), (0, 0, NONE)], vec![(0, 2), (2, 1)], [2, 1, 0], "2 groups"),
+            (
+                "two groups",
+                vec![(0, 2, NONE), (0, 1, NONE), (0, 0, NONE)],
+                vec![(0, 2), (2, 1)],
+                [2, 1, 0],
+                "not reached from the root",
+            ),
             // A repeat keeps its first place; the one left out goes last.
-            ("duplicate", vec![(0, 1, NONE), (0, 1, NONE), (0, 0, NONE)], vec![(0, 3)], [1, 0, 2], "repeated"),
+            ("duplicate", vec![(0, 1, NONE), (0, 1, NONE), (0, 0, NONE)], vec![(0, 3)], [1, 0, 2], "more than once"),
             // An index past the drawables is ignored; the missing one is appended.
             (
                 "out of range",
                 vec![(0, 2, NONE), (0, 7, NONE), (0, 0, NONE)],
                 vec![(0, 3)],
                 [2, 0, 1],
-                "naming no drawable",
+                "names drawable 7",
             ),
             // Fewer objects than drawables.
-            ("short", vec![(0, 2, NONE)], vec![(0, 1)], [2, 0, 1], "1 objects for 3 drawables"),
+            ("short", vec![(0, 2, NONE)], vec![(0, 1)], [2, 0, 1], "in no group"),
         ];
         for (name, objects, groups, expected, text) in cases {
             let moc = with_shape(&objects, &groups);
@@ -2579,7 +2657,69 @@ pub(crate) mod tests {
         let moc = with_shape(&[(0, 0, NONE), (0, 1, NONE), (0, 2, NONE)], &[(1, 2)]);
         assert_eq!(moc.draw_order, [0, 1, 2]);
         assert_eq!(moc.notes.len(), 1, "{:?}", moc.notes);
-        assert!(moc.notes[0].contains("does not span"), "{:?}", moc.notes);
+        assert!(moc.notes[0].contains("hold 2 objects"), "{:?}", moc.notes);
+    }
+
+    #[test]
+    fn a_group_tree_that_fails_the_check_falls_back_and_says_why() {
+        // Part objects are (1, part, group opened); groups are (begin, count).
+        type Case = (&'static str, Vec<(u32, u32, u32)>, Vec<(u32, u32)>, &'static str);
+        let art = |i: u32| (0, i, NONE);
+        let cases: [Case; 9] = [
+            (
+                "cycle cut off from the root",
+                vec![art(0), art(1), art(2), (1, 0, 2), (1, 1, 1)],
+                vec![(0, 3), (3, 1), (4, 1)],
+                "not reached from the root",
+            ),
+            ("root nested", vec![art(0), art(1), art(2), (1, 0, 0)], vec![(0, 4)], "opens the root"),
+            ("group twice", vec![(1, 0, 1), (1, 1, 1), art(0), art(1), art(2)], vec![(0, 4), (4, 1)], "more than once"),
+            ("duplicate", vec![(1, 0, 1), art(0), art(1), art(1)], vec![(0, 3), (3, 1)], "listed more than once"),
+            ("missing", vec![(1, 0, 1), art(0), art(1)], vec![(0, 2), (2, 1)], "drawable 2 is in no group"),
+            ("drawable", vec![(1, 0, 1), art(0), art(1), art(7)], vec![(0, 3), (3, 1)], "names drawable 7"),
+            ("group", vec![(1, 0, 9), art(0), art(1), art(2)], vec![(0, 3), (3, 1)], "names group 9"),
+            ("part", vec![(1, 5, 1), art(0), art(1), art(2)], vec![(0, 3), (3, 1)], "names part 5"),
+            ("range", vec![(1, 0, 1), art(0), art(1), art(2)], vec![(0, 3), (9, 1)], "spans past"),
+        ];
+        for (name, objects, groups, text) in cases {
+            let moc = with_shape(&objects, &groups);
+            assert!(moc.draw_groups.is_empty(), "{name}");
+            assert_eq!(moc.notes.len(), 1, "{name}: {:?}", moc.notes);
+            assert!(moc.notes[0].contains("draw-order groups"), "{name}: {:?}", moc.notes);
+            assert!(moc.notes[0].contains(text), "{name}: {:?}", moc.notes);
+            let mut sorted = moc.draw_order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, [0, 1, 2], "{name}");
+        }
+    }
+
+    #[test]
+    fn broken_part_keyform_tables_fall_back_and_say_why() {
+        let grouped = || {
+            Builder::new().drawables(2).group_shape(&[(1, 0, 1), (0, 0, NONE), (0, 1, NONE)], &[(0, 2), (2, 1)]).build()
+        };
+        let good = Moc3::parse(&grouped()).expect("fixture");
+        assert!(good.notes.is_empty(), "{:?}", good.notes);
+        assert_eq!(good.draw_groups.len(), 2);
+        assert_eq!(
+            good.draw_groups[0].objects[0],
+            DrawOrderObject::Group { group: 1, binding: 0, draw_orders: vec![500.0; 3] }
+        );
+
+        type Damage = fn(&mut [u8]);
+        let cases: [(&str, Damage, &str); 4] = [
+            ("absent section", |b| b[0x40 + section::PART_DRAW_ORDER * 4..][..4].copy_from_slice(&[0; 4]), "absent"),
+            ("too many", |b| patch_u32(b, section::PART_KEYFORM_COUNT, 0, u32::MAX), "reach past"),
+            ("wrong grid", |b| patch_u32(b, section::PART_KEYFORM_COUNT, 0, 2), "imply 3"),
+            ("not finite", |b| patch_u32(b, section::PART_DRAW_ORDER, 1, f32::NAN.to_bits()), "not finite"),
+        ];
+        for (name, damage, text) in cases {
+            let mut bytes = grouped();
+            damage(&mut bytes);
+            let moc = Moc3::parse(&bytes).expect("a bad part table is not fatal");
+            assert!(moc.draw_groups.is_empty(), "{name}");
+            assert!(moc.notes.iter().any(|n| n.contains(text)), "{name}: {:?}", moc.notes);
+        }
     }
 
     #[test]

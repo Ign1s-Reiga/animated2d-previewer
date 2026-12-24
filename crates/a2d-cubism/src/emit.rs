@@ -7,7 +7,7 @@
 use a2d_core::{MaskId, RenderList, Rgba, TextureId, Vec2};
 
 use crate::eval::Pose;
-use crate::moc3::CubismIr;
+use crate::moc3::{CubismIr, DrawOrderObject};
 
 /// The draw order a drawable with no usable value is painted at, which is also
 /// where an unanimated drawable rests.
@@ -46,8 +46,7 @@ pub fn paint_sequence_of(count: usize, draw_orders: &[f32], tie_order: &[u32]) -
         }
     }
     let key = |i: usize| {
-        let order = draw_orders.get(i).copied().unwrap_or(DEFAULT_DRAW_ORDER as f32);
-        let rounded = if order.is_finite() { order.round() as i32 } else { DEFAULT_DRAW_ORDER };
+        let rounded = rounded(draw_orders.get(i).copied());
         match position.get(i).copied() {
             Some(at) if at != u32::MAX => (false, rounded, at),
             // Unlisted: after every listed drawable, ordered among themselves
@@ -57,6 +56,63 @@ pub fn paint_sequence_of(count: usize, draw_orders: &[f32], tie_order: &[u32]) -
     };
     let mut sequence: Vec<usize> = (0..count).collect();
     sequence.sort_by_key(|i| key(*i));
+    sequence
+}
+
+/// The layer a blended draw order lands on; missing or non-finite counts as 500.
+fn rounded(order: Option<f32>) -> i32 {
+    match order {
+        Some(o) if o.is_finite() => o.round() as i32,
+        _ => DEFAULT_DRAW_ORDER,
+    }
+}
+
+/// The paint order of a posed model, back to front: what both emitting and hit
+/// testing use.
+///
+/// A flat model sorts as [`paint_sequence_of`]. With draw-order groups, each
+/// group's objects sort by rounded draw order (a part's own for a grouped part),
+/// ties by list position, and a group is replaced in place by its own sorted
+/// objects. The result is always a permutation of the drawables, even for groups
+/// that fail [`CubismIr::draw_group_problem`].
+pub fn paint_order(ir: &CubismIr, pose: &Pose) -> Vec<usize> {
+    let count = ir.drawables.len();
+    if ir.draw_groups.is_empty() {
+        return paint_sequence_of(count, &pose.draw_orders, &ir.draw_order);
+    }
+    let order_of = |object: &DrawOrderObject| match object {
+        DrawOrderObject::Drawable(i) => rounded(pose.draw_orders.get(*i as usize).copied()),
+        DrawOrderObject::Group { group, .. } => rounded(pose.group_draw_orders.get(*group as usize).copied()),
+    };
+    let mut sequence = Vec::with_capacity(count);
+    let mut painted = vec![false; count];
+    let mut entered = vec![false; ir.draw_groups.len()];
+    // An explicit stack, last to paint at the bottom: a file can nest very deeply.
+    let root = DrawOrderObject::Group { group: 0, binding: 0, draw_orders: Vec::new() };
+    let mut stack = vec![&root];
+    let mut sorted: Vec<(i32, usize)> = Vec::new();
+    while let Some(object) = stack.pop() {
+        match object {
+            DrawOrderObject::Drawable(i) => {
+                if let Some(slot) = painted.get_mut(*i as usize).filter(|p| !**p) {
+                    *slot = true;
+                    sequence.push(*i as usize);
+                }
+            }
+            DrawOrderObject::Group { group, .. } => {
+                let at = *group as usize;
+                let (Some(slot), Some(members)) = (entered.get_mut(at), ir.draw_groups.get(at)) else { continue };
+                if std::mem::replace(slot, true) {
+                    continue;
+                }
+                sorted.clear();
+                sorted.extend(members.objects.iter().enumerate().map(|(n, o)| (order_of(o), n)));
+                sorted.sort_unstable();
+                stack.extend(sorted.iter().rev().filter_map(|(_, n)| members.objects.get(*n)));
+            }
+        }
+    }
+    sequence.extend((0..count).filter(|i| !painted[*i]));
     sequence
 }
 
@@ -92,11 +148,11 @@ impl CubismEmit for CubismIr {
     fn emit_scaled(&self, pose: &Pose, scale: Vec2, out: &mut RenderList) {
         // Paint order is decided per frame: each drawable's blended draw order
         // (which motions animate) picks its layer, and the model's draw-order
-        // object list breaks ties. Neither is a sequence on its own; the
-        // list alone is wrong at rest on three of the four models checked.
-        // Masks are shape sources looked up by index below, so none of this
-        // changes what they clip.
-        let order = paint_sequence_of(self.drawables.len(), &pose.draw_orders, &self.draw_order);
+        // object list breaks ties, within draw-order groups where the model has
+        // them. Neither is a sequence on its own; the list alone is wrong at
+        // rest on three of the four models checked. Masks are shape sources
+        // looked up by index below, so none of this changes what they clip.
+        let order = paint_order(self, pose);
 
         // Masks are shared: a face's worth of drawables usually clip to the
         // same one or two meshes, so identical lists are registered once.
@@ -447,6 +503,139 @@ mod tests {
         assert_eq!(mesh.uvs.len(), 3);
         assert_eq!(mesh.indices, [0, 1, 2]);
         assert_eq!(mesh.texture, TextureId(0));
+    }
+
+    const NONE: u32 = u32::MAX;
+
+    /// A grouped model of three or four drawables. Drawable keyform orders are
+    /// three per drawable, part keyform orders three per part.
+    fn grouped(objects: &[(u32, u32, u32)], groups: &[(u32, u32)], drawables: &[f32], parts: &[f32]) -> Moc3 {
+        let keyed = |v: &[f32]| v.iter().flat_map(|o| [*o; 3]).collect::<Vec<_>>();
+        let moc = Moc3::parse(
+            &crate::moc3::testing::Builder::new()
+                .drawables(drawables.len())
+                .group_shape(objects, groups)
+                .draw_orders(&keyed(drawables))
+                .part_draw_orders(&keyed(parts))
+                .build(),
+        )
+        .expect("fixture");
+        assert!(moc.notes.is_empty() && !moc.draw_groups.is_empty(), "{:?}", moc.notes);
+        moc
+    }
+
+    /// The drawables in emitted order, told apart by the `u` the builder tags them with.
+    fn emitted_in_order(moc: &Moc3, values: &[f32]) -> Vec<usize> {
+        let pose = moc.pose(values);
+        let mut list = RenderList::new();
+        moc.emit(&pose, &mut list);
+        let emitted: Vec<usize> = list.meshes().iter().map(|m| (m.uvs[0].x / 0.125) as usize).collect();
+        assert_eq!(emitted, paint_order(moc, &pose));
+        emitted
+    }
+
+    #[test]
+    fn a_grouped_part_is_painted_as_one_layer_between_two_meshes() {
+        // Flat, drawable 1 (900) would be last; its part (500) puts it between.
+        let moc = grouped(
+            &[(0, 2, NONE), (1, 0, 1), (0, 0, NONE), (0, 1, NONE)],
+            &[(0, 3), (3, 1)],
+            &[400.0, 900.0, 600.0],
+            &[500.0, 500.0],
+        );
+        assert_eq!(emitted_in_order(&moc, &[]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn ties_are_settled_by_list_position_in_each_group() {
+        let moc = grouped(
+            &[(0, 2, NONE), (1, 0, 1), (0, 0, NONE), (0, 3, NONE), (0, 1, NONE)],
+            &[(0, 3), (3, 2)],
+            &[500.0; 4],
+            &[500.0, 500.0],
+        );
+        assert_eq!(emitted_in_order(&moc, &[]), [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn a_part_sorts_on_its_rounded_draw_order() {
+        // 500.4 rounds to a tie with the meshes, so list position decides;
+        // 500.6 does not.
+        for (part, expected) in [(500.4, [1, 0, 2]), (500.6, [0, 2, 1])] {
+            let moc = grouped(
+                &[(1, 0, 1), (0, 0, NONE), (0, 2, NONE), (0, 1, NONE)],
+                &[(0, 3), (3, 1)],
+                &[500.0; 3],
+                &[part, 500.0],
+            );
+            assert_eq!(emitted_in_order(&moc, &[]), expected, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_keyed_part_draw_order_moves_its_whole_group() {
+        let mut moc = grouped(
+            &[(1, 0, 1), (0, 0, NONE), (0, 1, NONE), (0, 2, NONE)],
+            &[(0, 2), (2, 2)],
+            &[500.0; 3],
+            &[500.0, 500.0],
+        );
+        let DrawOrderObject::Group { draw_orders, .. } = &mut moc.model.draw_groups[0].objects[0] else {
+            panic!("the first object is the part")
+        };
+        *draw_orders = vec![400.0, 400.0, 600.0];
+        assert_eq!(emitted_in_order(&moc, &[-30.0]), [1, 2, 0]);
+        assert_eq!(emitted_in_order(&moc, &[30.0]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn groups_nest_two_levels_deep() {
+        // root: d3(500), part0(600) -> [d0(900), part1(100) -> [d2, d1]].
+        let moc = grouped(
+            &[(1, 0, 1), (0, 3, NONE), (0, 0, NONE), (1, 1, 2), (0, 2, NONE), (0, 1, NONE)],
+            &[(0, 2), (2, 2), (4, 2)],
+            &[900.0, 500.0, 500.0, 500.0],
+            &[600.0, 100.0],
+        );
+        assert_eq!(emitted_in_order(&moc, &[]), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn very_deep_nesting_is_walked_without_recursion() {
+        const DEPTH: u32 = 200_000;
+        let groups = (0..DEPTH)
+            .map(|g| crate::moc3::DrawOrderGroup {
+                objects: vec![if g + 1 < DEPTH {
+                    DrawOrderObject::Group { group: g + 1, binding: 0, draw_orders: vec![500.0] }
+                } else {
+                    DrawOrderObject::Drawable(0)
+                }],
+            })
+            .collect();
+        let mut ir: CubismIr = Moc3::parse(&crate::moc3::testing::Builder::new().build()).expect("fixture").into();
+        ir.draw_groups = groups;
+        ir.keyform_bindings[0].axes.clear();
+        assert_eq!(ir.draw_group_problem(), None);
+        assert_eq!(paint_order(&ir, &ir.pose(&[])), [0]);
+    }
+
+    #[test]
+    fn a_flat_model_and_a_single_group_give_the_same_sequence() {
+        let mut moc = Moc3::parse(
+            &crate::moc3::testing::Builder::new()
+                .drawables(3)
+                .draw_orders(&[600.0, 600.0, 600.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0])
+                .build(),
+        )
+        .expect("fixture");
+        assert!(moc.draw_groups.is_empty());
+        let pose = moc.pose(&[]);
+        let flat = paint_order(&moc, &pose);
+        assert_eq!(flat, paint_sequence(&pose.draw_orders, &moc.draw_order));
+        assert_eq!(flat, [1, 2, 0]);
+        let objects = moc.draw_order.iter().map(|i| DrawOrderObject::Drawable(*i)).collect();
+        moc.model.draw_groups = vec![crate::moc3::DrawOrderGroup { objects }];
+        assert_eq!(paint_order(&moc, &moc.pose(&[])), flat);
     }
 
     #[test]

@@ -50,8 +50,9 @@ pub mod physics3;
 pub use emit::CubismEmit;
 pub use eval::{CubismEval, Pose};
 pub use moc3::{
-    Canvas, Counts, CubismIr, CurveKey, Deformer, DeformerKind, Drawable, KeyformBinding, Keyforms, Moc3, Motion,
-    MotionCurve, Parameter, ParameterBinding, RotationDeformer, RotationKeyform, WarpDeformer,
+    Canvas, Counts, CubismIr, CurveKey, Deformer, DeformerKind, DrawOrderGroup, DrawOrderObject, Drawable,
+    KeyformBinding, Keyforms, Moc3, Motion, MotionCurve, Parameter, ParameterBinding, RotationDeformer,
+    RotationKeyform, WarpDeformer,
 };
 pub use model::GenericCubismModel;
 pub use physics::PhysicsState;

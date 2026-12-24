@@ -370,12 +370,18 @@ pub struct CubismIr {
     pub keyform_bindings: Vec<KeyformBinding>,
     /// The keyform coordinate pool, undivided.
     pub keyforms: Keyforms,
-    /// The tie-break order for painting: every drawable exactly once, as the
-    /// model's draw-order group lists them. It is **not** the paint sequence.
+    /// The tie-break order for painting when [`CubismIr::draw_groups`] is
+    /// empty: every drawable exactly once, as the model's draw-order group
+    /// lists them. It is **not** the paint sequence.
     /// Drawables are painted back to front by their blended draw order (see
     /// [`CubismIr::drawable_keyform_draw_orders`]) rounded to an integer, and
     /// where two are equal the one listed earlier here is painted first.
     pub draw_order: Vec<u32>,
+    /// Draw-order groups, group 0 the root. Empty means the model is flat and
+    /// [`CubismIr::draw_order`] applies. Otherwise every drawable is in exactly
+    /// one group, and a group is painted as one layer inside its parent; see
+    /// [`CubismIr::draw_group_problem`] for what a usable set satisfies.
+    pub draw_groups: Vec<DrawOrderGroup>,
     /// Opacity of each drawable keyform, in the same order as
     /// [`Keyforms::drawable_offsets`]. Empty when the source carried none, in
     /// which case the model draws fully opaque.
@@ -411,6 +417,29 @@ pub struct CubismIr {
     /// empty list means the source declared none (or a package written before
     /// they were stored is read).
     pub hit_areas: Vec<HitArea>,
+}
+
+/// One draw-order group: its objects in list order, which settles ties (the
+/// earlier one is painted first).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DrawOrderGroup {
+    pub objects: Vec<DrawOrderObject>,
+}
+
+/// What a draw-order group holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawOrderObject {
+    /// Index into [`CubismIr::drawables`], placed by its own draw order.
+    Drawable(u32),
+    /// A grouped part: `group` indexes [`CubismIr::draw_groups`] and is painted
+    /// whole where this object sorts.
+    Group {
+        group: u32,
+        /// The part's keyform binding.
+        binding: u32,
+        /// The part's draw order at each keyform of that binding.
+        draw_orders: Vec<f32>,
+    },
 }
 
 /// How a [`HitArea`]'s drawable is tested.
@@ -804,6 +833,67 @@ struct RepeatEvidence {
 }
 
 impl CubismIr {
+    /// The first reason [`CubismIr::draw_groups`] cannot be painted from, or
+    /// `None` when it can (an empty list is the flat case). Every drawable must
+    /// be listed exactly once, every group but the root opened exactly once and
+    /// reached from the root, and every part draw order finite, one per keyform.
+    pub fn draw_group_problem(&self) -> Option<String> {
+        let (groups, drawables) = (self.draw_groups.len(), self.drawables.len());
+        if groups == 0 {
+            return None;
+        }
+        let mut listed = vec![false; drawables];
+        let mut opened = vec![false; groups];
+        for object in self.draw_groups.iter().flat_map(|g| &g.objects) {
+            match object {
+                DrawOrderObject::Drawable(i) => match listed.get_mut(*i as usize) {
+                    None => return Some(format!("an entry names drawable {i} of {drawables}")),
+                    Some(true) => return Some(format!("drawable {i} is listed more than once")),
+                    Some(slot) => *slot = true,
+                },
+                DrawOrderObject::Group { group, binding, draw_orders } => {
+                    match opened.get_mut(*group as usize) {
+                        None => return Some(format!("an entry names group {group} of {groups}")),
+                        Some(_) if *group == 0 => return Some("a part opens the root group".to_string()),
+                        Some(true) => return Some(format!("group {group} is opened more than once")),
+                        Some(slot) => *slot = true,
+                    }
+                    let Some(binding) = self.keyform_bindings.get(*binding as usize) else {
+                        return Some(format!("group {group} names a keyform binding the model lacks"));
+                    };
+                    let grid = binding.axes.iter().fold(1usize, |n, axis| {
+                        n.saturating_mul(self.parameter_bindings.get(*axis as usize).map_or(0, |b| b.keys.len()))
+                    });
+                    if grid != draw_orders.len() {
+                        return Some(format!(
+                            "group {group} has {} draw orders but its parameters imply {grid}",
+                            draw_orders.len()
+                        ));
+                    }
+                    if draw_orders.iter().any(|v| !v.is_finite()) {
+                        return Some(format!("group {group} has a draw order that is not finite"));
+                    }
+                }
+            }
+        }
+        if let Some(i) = listed.iter().position(|l| !l) {
+            return Some(format!("drawable {i} is in no group"));
+        }
+        // No group is opened twice and the root never, so this walk ends; what
+        // it misses is an orphan or a cycle cut off from the root.
+        let mut reached = 0;
+        let mut stack = vec![0usize];
+        while let Some(at) = stack.pop() {
+            reached += 1;
+            for object in self.draw_groups.get(at).map_or(&[][..], |g| &g.objects) {
+                if let DrawOrderObject::Group { group, .. } = object {
+                    stack.push(*group as usize);
+                }
+            }
+        }
+        (reached != groups).then(|| format!("{} groups are not reached from the root", groups - reached))
+    }
+
     /// A parameter by identifier.
     pub fn parameter(&self, id: &str) -> Option<&Parameter> {
         self.parameters.iter().find(|p| p.id == id)

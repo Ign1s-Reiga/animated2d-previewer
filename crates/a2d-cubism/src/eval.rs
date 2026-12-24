@@ -251,7 +251,7 @@
 //! open points are listed there: the probe length, warp-in-warp order, and
 //! glue that has a gap at rest.
 
-use crate::moc3::{CubismIr, Deformer, DeformerKind, KeyformBinding, RotationKeyform};
+use crate::moc3::{CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, RotationKeyform};
 
 /// A posed model: where every drawable's vertices ended up.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -271,6 +271,9 @@ pub struct Pose {
     /// drawable rests at 500, so the model's draw-order object list alone
     /// decides the paint order.
     pub draw_orders: Vec<f32>,
+    /// The blended draw order of the part that opens each draw-order group, by
+    /// group index (the root's entry is unused). Empty for a flat model.
+    pub group_draw_orders: Vec<f32>,
     /// Drawables whose deformer chain produced something unusable, and which
     /// therefore hold their own coordinates rather than a posed result.
     ///
@@ -469,7 +472,21 @@ impl CubismEval for CubismIr {
             }
         }
 
-        Pose { drawables, opacities, draw_orders, unstable }
+        let mut group_draw_orders = vec![500.0f32; self.draw_groups.len()];
+        for object in self.draw_groups.iter().flat_map(|g| &g.objects) {
+            let DrawOrderObject::Group { group, binding, draw_orders: keyed } = object else { continue };
+            let Some(slot) = group_draw_orders.get_mut(*group as usize) else { continue };
+            if keyed.is_empty() {
+                continue;
+            }
+            *slot = self
+                .weights_for(*binding, &resolved)
+                .iter()
+                .filter_map(|(keyform, weight)| keyed.get(*keyform).map(|o| o * weight))
+                .sum();
+        }
+
+        Pose { drawables, opacities, draw_orders, group_draw_orders, unstable }
     }
     /// The deformer chain above an element, root last.
     fn deformer_chain(&self, from: u32) -> Vec<&Deformer> {

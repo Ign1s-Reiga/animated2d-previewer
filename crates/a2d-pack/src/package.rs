@@ -310,6 +310,17 @@ impl Package {
                  may only be information; re-import the source to separate them",
             );
         }
+        // An older package of a grouped model kept only the decoder's warning,
+        // not the groups, so it still paints flat.
+        if self.manifest.format_version < 12
+            && matches!(self.model, PackageModel::Cubism(_))
+            && self.manifest.import_warnings.iter().any(|w| w.contains("draw-order groups of an unsupported shape"))
+        {
+            report.note(
+                "this package predates stored draw-order groups (format 12): parts are painted flat, at the wrong \
+                 depth; re-import the source to include them",
+            );
+        }
         report.absorb(findings);
         report
     }
@@ -774,8 +785,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 11);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 11);
+        assert_eq!(FORMAT_VERSION, 12);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 12);
     }
 
     #[test]
