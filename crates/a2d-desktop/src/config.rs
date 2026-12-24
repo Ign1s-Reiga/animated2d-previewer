@@ -207,18 +207,21 @@ impl Config {
     /// relative entry is left as it is, since it may belong to another start
     /// directory. An absolute entry the platform spells differently (with a `..`
     /// in it, on Windows) is rewritten for the same reason. Entries that become
-    /// equal are merged, keeping the active
-    /// one's settings, else the first's. The active pointer follows its
-    /// model. Returns whether anything changed, i.e. whether to save.
+    /// equal are merged, keeping the active one's settings, else those of the
+    /// one that needed no rewriting (the only one a loaded model matched), else
+    /// the first's. The active pointer follows its model. Returns whether
+    /// anything changed, i.e. whether to save.
     pub fn migrate_relative_entries(&mut self, is_package: impl Fn(&Path) -> bool) -> bool {
         let active_before = self.active;
         let mut changed = false;
         let mut merged: Vec<ModelConfig> = Vec::with_capacity(self.models.len());
         let mut new_active = None;
+        let mut rewritten = Vec::new();
         for (index, model) in std::mem::take(&mut self.models).into_iter().enumerate() {
             let mut model = model;
             let absolute = absolute_path(&model.package);
-            if absolute != model.package && is_package(&absolute) {
+            let rewrite = absolute != model.package && is_package(&absolute);
+            if rewrite {
                 model.package = absolute;
                 changed = true;
             }
@@ -227,8 +230,11 @@ impl Config {
                 Some(at) => {
                     changed = true;
                     if is_active {
-                        merged[at] = model;
                         new_active = Some(at);
+                    }
+                    if is_active || (new_active != Some(at) && rewritten[at] && !rewrite) {
+                        merged[at] = model;
+                        rewritten[at] = rewrite;
                     }
                 }
                 None => {
@@ -236,6 +242,7 @@ impl Config {
                         new_active = Some(merged.len());
                     }
                     merged.push(model);
+                    rewritten.push(rewrite);
                 }
             }
         }
@@ -595,19 +602,25 @@ mod tests {
         assert_eq!(config.models.len(), 1);
         assert_eq!((config.active, config.models[0].scale), (0, 4.0));
 
-        // Neither active: the first wins.
+        // Neither active: the one already spelled right wins, wherever it is.
+        let right = ModelConfig { scale: 5.0, ..ModelConfig::new(here.clone()) };
+        for pair in [[right.clone(), settled("hero.a2dpack", 4.0)], [settled("hero.a2dpack", 4.0), right]] {
+            let mut models = vec![settled("villain.a2dpack", 1.0)];
+            models.extend(pair);
+            let mut config = Config { models, active: 0, ..Config::default() };
+            assert!(config.migrate_relative_entries(|p| p == here));
+            assert_eq!(config.models.len(), 2);
+            assert_eq!(config.models[1].scale, 5.0);
+        }
+
+        // The active one still wins when a rightly spelled one follows it.
         let mut config = Config {
-            models: vec![
-                settled("villain.a2dpack", 1.0),
-                ModelConfig { scale: 5.0, ..ModelConfig::new(here.clone()) },
-                settled("hero.a2dpack", 4.0),
-            ],
+            models: vec![settled("hero.a2dpack", 4.0), ModelConfig::new(here.clone())],
             active: 0,
             ..Config::default()
         };
         assert!(config.migrate_relative_entries(|p| p == here));
-        assert_eq!(config.models.len(), 2);
-        assert_eq!(config.models[1].scale, 5.0);
+        assert_eq!((config.models.len(), config.models[0].scale), (1, 4.0));
     }
 
     #[test]
