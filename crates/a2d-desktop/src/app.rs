@@ -194,14 +194,17 @@ pub fn run_with(
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let menu_open = Arc::new(AtomicBool::new(false));
+    let (click, clicks) = mpsc::channel();
     let (proxy, open) = (event_loop.create_proxy(), menu_open.clone());
+    // One thread for the whole run: two would fill each other's gaps, and the
+    // main loop would never get a turn. Without it the character stands still
+    // behind the menu.
+    let _ = std::thread::Builder::new()
+        .spawn(move || request_menu_frames(&clicks, &open, |frame| proxy.send_event(frame).is_ok()));
+    let open = menu_open.clone();
     tray::on_click(move || {
-        if !open.swap(true, Ordering::Relaxed) {
-            let (proxy, open) = (proxy.clone(), open.clone());
-            // Without the thread the character stands still behind the menu.
-            let _ = std::thread::Builder::new()
-                .spawn(move || request_menu_frames(&open, |frame| proxy.send_event(frame).is_ok()));
-        }
+        open.store(true, Ordering::Relaxed);
+        let _ = click.send(());
     });
 
     let started = Instant::now();
@@ -263,22 +266,26 @@ pub fn run_with(
 struct MenuFrame(#[allow(dead_code)] mpsc::Sender<()>);
 
 /// Left free between two menu frames. Windows handles sent events before mouse
-/// and keyboard input, so the menu would not respond without a gap.
+/// and keyboard input, and the main loop goes on only once no event is waiting,
+/// so without a gap the menu would not respond and could not end.
 const MENU_FRAME_GAP: Duration = Duration::from_millis(8);
 
-/// Sends one [`MenuFrame`] after another until `open` is cleared or `send` fails.
+/// After each click, sends one [`MenuFrame`] after another until `open` is
+/// cleared. Returns when `send` fails.
 ///
 /// On Windows an open tray menu runs its own message loop. That one never gets
 /// to `about_to_wait` and delivers no redraw requests, but it does deliver
 /// events sent through the event loop's proxy.
-fn request_menu_frames(open: &AtomicBool, send: impl Fn(MenuFrame) -> bool) {
-    while open.load(Ordering::Relaxed) {
-        let (frame, done) = mpsc::channel();
-        if !send(MenuFrame(frame)) {
-            return;
+fn request_menu_frames(clicks: &mpsc::Receiver<()>, open: &AtomicBool, send: impl Fn(MenuFrame) -> bool) {
+    while clicks.recv().is_ok() {
+        while open.load(Ordering::Relaxed) {
+            let (frame, done) = mpsc::channel();
+            if !send(MenuFrame(frame)) {
+                return;
+            }
+            let _ = done.recv();
+            std::thread::sleep(MENU_FRAME_GAP);
         }
-        let _ = done.recv();
-        std::thread::sleep(MENU_FRAME_GAP);
     }
 }
 
@@ -1220,24 +1227,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_frames_are_asked_for_one_at_a_time_until_the_menu_closes() {
-        let open = Arc::new(AtomicBool::new(true));
-        let (tx, frames) = mpsc::channel();
-        let asking = open.clone();
-        let thread = std::thread::spawn(move || request_menu_frames(&asking, |frame| tx.send(frame).is_ok()));
-        for _ in 0..3 {
-            let frame = frames.recv().unwrap();
-            assert!(frames.recv_timeout(Duration::from_millis(50)).is_err(), "asked again before the frame was drawn");
-            drop(frame);
-        }
-        let last = frames.recv().unwrap();
-        open.store(false, Ordering::Relaxed);
-        drop(last);
-        assert!(frames.recv().is_err(), "asked again after the menu closed");
-        thread.join().unwrap();
+    fn menu_frames_are_asked_for_one_at_a_time_while_the_menu_is_open() {
+        const NEVER: Duration = Duration::from_millis(50);
+        const SOON: Duration = Duration::from_secs(20);
+        let open = Arc::new(AtomicBool::new(false));
+        let ((click, clicks), (tx, frames)) = (mpsc::channel(), mpsc::channel());
+        let (asking, (ended, end)) = (open.clone(), mpsc::channel());
+        std::thread::spawn(move || {
+            request_menu_frames(&clicks, &asking, |frame| tx.send(frame).is_ok());
+            ended.send(()).unwrap();
+        });
+        let click = || {
+            open.store(true, Ordering::Relaxed);
+            click.send(()).unwrap();
+        };
 
-        // A closed event loop ends it too, whatever the flag says.
-        request_menu_frames(&AtomicBool::new(true), |_| false);
+        for _ in 0..2 {
+            click();
+            let mut frame = frames.recv_timeout(SOON).unwrap();
+            for _ in 0..3 {
+                // The menu closes and is opened again before the thread sees it.
+                open.store(false, Ordering::Relaxed);
+                click();
+                assert!(frames.recv_timeout(NEVER).is_err(), "asked again before the frame was drawn");
+                let drawn = Instant::now();
+                drop(frame);
+                frame = frames.recv_timeout(SOON).unwrap();
+                assert!(drawn.elapsed() >= MENU_FRAME_GAP, "left no gap for input");
+            }
+            open.store(false, Ordering::Relaxed);
+            drop(frame);
+            assert!(frames.recv_timeout(NEVER).is_err(), "asked again after the menu closed");
+        }
+
+        drop(frames);
+        click();
+        end.recv_timeout(SOON).expect("a closed event loop should end the thread");
     }
 
     #[test]

@@ -177,9 +177,9 @@ impl Tray {
     }
 }
 
-/// Calls `f` when the tray icon is clicked, just before the menu opens. Only the
-/// first call in a process has an effect, and it has to come before the first
-/// [`Tray`]. Linux reports no clicks.
+/// Calls `f` when a click on the tray icon is released, which on Windows is just
+/// before the menu opens. Only the first call in a process has an effect, and it
+/// has to come before the first [`Tray`]. Linux reports no clicks.
 pub(crate) fn on_click(f: impl Fn() + Send + Sync + 'static) {
     TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(event, TrayIconEvent::Click { button_state: MouseButtonState::Up, .. }) {
