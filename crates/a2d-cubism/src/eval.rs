@@ -251,7 +251,9 @@
 //! open points are listed there: the probe length, warp-in-warp order, and
 //! glue that has a gap at rest.
 
-use crate::moc3::{CubismIr, Deformer, DeformerKind, KeyformBinding, RotationKeyform};
+use a2d_core::ir::cubism::MAX_BLEND_AXES;
+
+use crate::moc3::{CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, RotationKeyform};
 
 /// A posed model: where every drawable's vertices ended up.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -271,6 +273,9 @@ pub struct Pose {
     /// drawable rests at 500, so the model's draw-order object list alone
     /// decides the paint order.
     pub draw_orders: Vec<f32>,
+    /// The blended draw order of the part that opens each draw-order group, by
+    /// group index (the root's entry is unused). Empty for a flat model.
+    pub group_draw_orders: Vec<f32>,
     /// Drawables whose deformer chain produced something unusable, and which
     /// therefore hold their own coordinates rather than a posed result.
     ///
@@ -469,7 +474,21 @@ impl CubismEval for CubismIr {
             }
         }
 
-        Pose { drawables, opacities, draw_orders, unstable }
+        let mut group_draw_orders = vec![500.0f32; self.draw_groups.len()];
+        for object in self.draw_groups.iter().flat_map(|g| &g.objects) {
+            let DrawOrderObject::Group { group, binding, draw_orders: keyed } = object else { continue };
+            let Some(slot) = group_draw_orders.get_mut(*group as usize) else { continue };
+            if keyed.is_empty() {
+                continue;
+            }
+            *slot = self
+                .weights_for(*binding, &resolved)
+                .iter()
+                .filter_map(|(keyform, weight)| keyed.get(*keyform).map(|o| o * weight))
+                .sum();
+        }
+
+        Pose { drawables, opacities, draw_orders, group_draw_orders, unstable }
     }
     /// The deformer chain above an element, root last.
     fn deformer_chain(&self, from: u32) -> Vec<&Deformer> {
@@ -514,34 +533,45 @@ impl EvalInternals for CubismIr {
             return vec![(0, 1.0)];
         }
 
-        let mut positions = Vec::with_capacity(axes.len());
-        let mut sizes = Vec::with_capacity(axes.len());
+        // Only an axis between two keys doubles the corners; one on a key just
+        // moves the base. `between` holds each such (fraction, stride).
+        let mut between = [(0.0f32, 0usize); MAX_BLEND_AXES];
+        let (mut active, mut base, mut stride) = (0, 0usize, 1usize);
         for axis in axes {
             let Some(pb) = self.parameter_bindings.get(*axis as usize) else { return vec![(0, 1.0)] };
             let value = pb.parameter.try_into().ok().and_then(|i: usize| values.get(i).copied()).unwrap_or(0.0);
-            positions.push(locate(&pb.keys, value));
-            sizes.push(pb.keys.len());
+            let AxisPosition { lower, fraction } = locate(&pb.keys, value);
+            let mut key = lower;
+            if fraction != 0.0 && fraction != 1.0 && active < MAX_BLEND_AXES {
+                between[active] = (fraction, stride);
+                active += 1;
+            } else if fraction >= 0.5 {
+                // On the upper key, or past the cap and snapped to the nearer.
+                key += 1;
+            }
+            // The first axis varies fastest. Saturating: a hand-edited binding
+            // can name more axes than an index holds.
+            base = base.saturating_add(key.saturating_mul(stride));
+            stride = stride.saturating_mul(pb.keys.len());
         }
 
-        // The first axis varies fastest, so its stride is one.
-        let mut strides = vec![1usize; sizes.len()];
-        for i in 1..sizes.len() {
-            strides[i] = strides[i - 1] * sizes[i - 1];
-        }
-
-        let corners = 1usize << axes.len().min(16);
+        let corners = 1usize << active;
         let mut out = Vec::with_capacity(corners);
         for corner in 0..corners {
-            let mut index = 0usize;
+            let mut index = base;
             let mut weight = 1.0f32;
-            for (axis, position) in positions.iter().enumerate() {
-                let upper = corner >> axis & 1 == 1;
-                let key = if upper { (position.lower + 1).min(sizes[axis] - 1) } else { position.lower };
-                weight *= if upper { position.fraction } else { 1.0 - position.fraction };
-                index += key * strides[axis];
+            for (axis, (fraction, stride)) in between[..active].iter().enumerate() {
+                if corner >> axis & 1 == 1 {
+                    weight *= fraction;
+                    index = index.saturating_add(*stride);
+                } else {
+                    weight *= 1.0 - fraction;
+                }
             }
             if weight > 0.0 {
-                out.push((index, weight));
+                // Keyform counts are 32-bit, so this stays past every table
+                // without overflowing what is added to it.
+                out.push((index.min(u32::MAX as usize), weight));
             }
         }
         if out.is_empty() {
@@ -826,6 +856,33 @@ fn rotate_point(origin: (f32, f32), angle: f32, scale: f32, point: (f32, f32)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binding_wider_than_the_cap_neither_panics_nor_loses_weight() {
+        use crate::moc3::{CubismIr, ParameterBinding};
+        let ir = |keys: Vec<f32>, axes: usize| CubismIr {
+            parameter_bindings: vec![ParameterBinding { parameter: 0, keys }],
+            keyform_bindings: vec![KeyformBinding { axes: vec![0; axes] }],
+            ..CubismIr::default()
+        };
+        // 65 one-key axes used to overflow the corner shift.
+        let narrow = ir(vec![0.0], 65);
+        assert_eq!(narrow.weights_for(0, &[0.0]), [(0, 1.0)]);
+        assert!(narrow.blend_degradations().is_empty());
+        assert!(ir(vec![0.0, 1.0], MAX_BLEND_AXES).blend_degradations().is_empty());
+
+        // One past the cap, a quarter of the way: the last axis snaps down.
+        let wide = ir(vec![0.0, 1.0], MAX_BLEND_AXES + 1);
+        let weights = wide.weights_for(0, &[0.25]);
+        assert_eq!(weights.len(), 1 << MAX_BLEND_AXES);
+        assert!((weights.iter().map(|w| w.1).sum::<f32>() - 1.0).abs() < 1e-3);
+        assert!(weights.iter().all(|w| w.0 < 1 << MAX_BLEND_AXES));
+        assert_eq!(wide.blend_degradations().len(), 1);
+        // Three quarters: it snaps up.
+        assert!(wide.weights_for(0, &[0.75]).iter().all(|w| w.0 >= 1 << MAX_BLEND_AXES));
+        // More axes than an index holds.
+        let _ = ir(vec![0.0, 1.0], 70).weights_for(0, &[1.0]);
+    }
 
     #[test]
     fn a_model_without_an_opacity_track_poses_fully_opaque() {

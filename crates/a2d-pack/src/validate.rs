@@ -440,7 +440,8 @@ pub fn validate_cubism(
     // drawable, so without the track the object list alone decides.
     if ir.drawable_keyform_draw_orders.is_empty() && !ir.drawables.is_empty() {
         report.warn(Degradation::Note(
-            "no drawable draw-order track; drawables are painted in object-list order and cannot be reordered by motions"
+            "no drawable draw-order track; every drawable takes the default draw order 500, so list position decides \
+             between them and motions cannot reorder single drawables"
                 .into(),
         ));
     }
@@ -509,6 +510,10 @@ pub fn validate_cubism(
     // Playback skips a curve aimed at a parameter the model lacks. Package
     // validation never builds the model, so it has to say so itself.
     for degradation in ir.unresolved_motion_targets() {
+        report.warn(degradation);
+    }
+
+    for degradation in ir.blend_degradations() {
         report.warn(degradation);
     }
 

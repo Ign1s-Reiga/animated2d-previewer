@@ -779,8 +779,7 @@ impl AnimatedModel for GenericCubismModel {
         if !(px.is_finite() && py.is_finite()) {
             return None;
         }
-        let order =
-            crate::emit::paint_sequence_of(self.moc.drawables.len(), &self.pose.draw_orders, &self.moc.draw_order);
+        let order = crate::emit::paint_order(&self.moc, &self.pose);
         for &index in order.iter().rev() {
             for area in self.moc.hit_areas.iter().filter(|a| a.drawable as usize == index) {
                 let (Some(drawable), Some(points)) = (self.moc.drawables.get(index), self.pose.drawables.get(index))
@@ -837,6 +836,9 @@ impl AnimatedModel for GenericCubismModel {
         // A look rig the model cannot use is left off; say why.
         if let Some(problem) = self.moc.look.as_ref().and_then(|rig| rig.problem(&self.moc.parameters)) {
             report.warn(a2d_core::Degradation::Note(format!("look-at rig not applied: {problem}")));
+        }
+        for degradation in self.moc.blend_degradations() {
+            report.warn(degradation);
         }
         // Where the motions suggest a parameter repeats but the source says it
         // does not (or, with no stored flags, where one is inferred), name it so
@@ -2839,6 +2841,7 @@ mod hit_tests {
             drawables: shapes.iter().map(|(p, _)| p.clone()).collect(),
             opacities: vec![0.0; shapes.len()],
             draw_orders: vec![500.0; shapes.len()],
+            group_draw_orders: Vec::new(),
             unstable: Vec::new(),
         };
         m
@@ -2850,6 +2853,26 @@ mod hit_tests {
 
     fn hit(name: &str) -> Option<HitAreaId> {
         Some(HitAreaId(name.into()))
+    }
+
+    #[test]
+    fn hit_testing_follows_the_grouped_paint_order() {
+        use a2d_core::ir::cubism::{DrawOrderGroup, DrawOrderObject};
+        let shape = quad(-1.0, -1.0, 1.0, 1.0);
+        let mut m = rig(
+            &[shape.clone(), shape],
+            vec![area("Grouped", 0, HitPrecision::Triangles), area("Loose", 1, HitPrecision::Triangles)],
+        );
+        // Drawable 0's own order is below drawable 1's; its part's is above.
+        m.pose.draw_orders = vec![100.0, 500.0];
+        assert_eq!(m.hit_test(0.0, 0.0), hit("Loose"));
+        let part = DrawOrderObject::Group { group: 1, binding: 0, draw_orders: vec![600.0] };
+        m.moc.draw_groups = vec![
+            DrawOrderGroup { objects: vec![part, DrawOrderObject::Drawable(1)] },
+            DrawOrderGroup { objects: vec![DrawOrderObject::Drawable(0)] },
+        ];
+        m.pose.group_draw_orders = vec![500.0, 600.0];
+        assert_eq!(m.hit_test(0.0, 0.0), hit("Grouped"));
     }
 
     #[test]

@@ -56,6 +56,15 @@
 //!   package: it cannot say whether its source had any, and a model without
 //!   them simply hits nothing. Every drawable index must be one of the
 //!   model's.
+//! * Version 12: appends `draw_groups: seq` of groups, group 0 the root, each
+//!   `objects: seq`. An object is a `u8` kind: 0 then `drawable: u32`, or 1
+//!   then `group: u32, binding: u32, draw_orders: f32 seq`, so a version 11 body
+//!   is a prefix of a version 12 one. A version 11 or older model reads with no
+//!   groups and paints flat. The groups must pass
+//!   `CubismIr::draw_group_problem`. [`crate::Package::validate`] tells an older
+//!   package of a grouped model to re-import if it recorded the decoder's
+//!   warning; one written before that warning existed (format 4 or earlier, and
+//!   early format 5) cannot be told apart and gets no note.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
@@ -109,6 +118,7 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     validate_handovers(ir)?;
     validate_look(ir)?;
     validate_hit_areas(ir)?;
+    validate_draw_groups(ir)?;
     write_canvas(w, &ir.canvas);
     w.seq(&ir.parameters, write_parameter);
     write_ids(w, &ir.part_ids);
@@ -151,6 +161,8 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     w.opt(ir.look.as_ref(), write_look);
     // Added in format version 11.
     w.seq(&ir.hit_areas, write_hit_area);
+    // Added in format version 12.
+    w.seq(&ir.draw_groups, |w, g| w.seq(&g.objects, write_draw_object));
     Ok(())
 }
 
@@ -183,6 +195,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         keyform_bindings: r.seq("keyform binding", 4, read_keyform_binding)?,
         keyforms: read_keyforms(r)?,
         draw_order: r.u32_seq()?,
+        draw_groups: Vec::new(),
         drawable_keyform_opacities: r.f32_seq()?,
         drawable_keyform_draw_orders: r.f32_seq()?,
         motions: Vec::new(),
@@ -229,6 +242,11 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     if version >= 11 {
         ir.hit_areas = r.seq("hit area", 9, read_hit_area)?;
     }
+    if version >= 12 {
+        ir.draw_groups = r.seq("draw-order group", 4, |r| {
+            Ok(DrawOrderGroup { objects: r.seq("draw-order object", 5, read_draw_object)? })
+        })?;
+    }
     validate_references(&ir)?;
     validate_glues(&ir)?;
     validate_warp_opacities(&ir)?;
@@ -238,6 +256,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     validate_handovers(&ir)?;
     validate_look(&ir)?;
     validate_hit_areas(&ir)?;
+    validate_draw_groups(&ir)?;
     Ok(ir)
 }
 
@@ -551,6 +570,36 @@ fn validate_draw_order_track(ir: &CubismIr) -> Result<(), DecodeError> {
         return Err(DecodeError::corrupt(format!("a drawable draw order of {bad} is not finite")));
     }
     Ok(())
+}
+
+fn validate_draw_groups(ir: &CubismIr) -> Result<(), DecodeError> {
+    match ir.draw_group_problem() {
+        Some(problem) => Err(DecodeError::corrupt(format!("draw-order groups: {problem}"))),
+        None => Ok(()),
+    }
+}
+
+fn write_draw_object(w: &mut Writer, object: &DrawOrderObject) {
+    match object {
+        DrawOrderObject::Drawable(i) => {
+            w.u8(0);
+            w.u32(*i);
+        }
+        DrawOrderObject::Group { group, binding, draw_orders } => {
+            w.u8(1);
+            w.u32(*group);
+            w.u32(*binding);
+            w.f32_seq(draw_orders);
+        }
+    }
+}
+
+fn read_draw_object(r: &mut Reader<'_>) -> Result<DrawOrderObject, DecodeError> {
+    match r.u8()? {
+        0 => Ok(DrawOrderObject::Drawable(r.u32()?)),
+        1 => Ok(DrawOrderObject::Group { group: r.u32()?, binding: r.u32()?, draw_orders: r.f32_seq()? }),
+        other => Err(DecodeError::corrupt(format!("a draw-order object kind is {other}, not 0 or 1"))),
+    }
 }
 
 /// The one set of rules for glue, applied by the writer before it emits a byte
@@ -1605,13 +1654,13 @@ mod tests {
         }
     }
 
-    /// Bytes versions 7, 8 and 11 add after a version 6 model when it has no
-    /// default motion, no handovers, no look rig and no hit areas: the absent
-    /// marker and an empty handover count, the absent look marker, then the
-    /// empty 4-byte hit area count.
-    const POST_V6_TAIL: usize = 1 + 4 + 1 + 4;
+    /// Bytes versions 7, 8, 11 and 12 add after a version 6 model when it has no
+    /// default motion, no handovers, no look rig, no hit areas and no groups:
+    /// the absent marker and an empty handover count, the absent look marker,
+    /// then the empty 4-byte hit area and draw-order group counts.
+    const POST_V6_TAIL: usize = 1 + 4 + 1 + 4 + 4;
 
-    /// Removes the version 7, 8 and 11 tails of a model with neither default nor handovers.
+    /// Removes the version 7, 8, 11 and 12 tails of a model with neither default nor handovers.
     fn strip_v7_tail(bytes: &mut Vec<u8>) {
         let at = bytes.len() - POST_V6_TAIL;
         assert_eq!(&bytes[at..], &[0u8; POST_V6_TAIL], "the version 7 tail of a model with none");
@@ -1987,7 +2036,7 @@ mod tests {
         tail.f32(2.25);
         tail.f32(0.5);
         let tail = tail.into_bytes();
-        let end = bytes.len() - 1 - 4; // the absent look marker of version 8 and the empty hit area count
+        let end = bytes.len() - 1 - 8; // the absent look marker and the empty hit area and group counts
         assert_eq!(&bytes[end - tail.len()..end], &tail[..]);
     }
 
@@ -2067,7 +2116,7 @@ mod tests {
     fn an_implausible_handover_count_is_refused_before_allocating() {
         let mut bytes = encode(&with_handovers());
         // The count precedes one handover: two 4-byte-prefixed 4-letter names, then at and mix.
-        let count_at = bytes.len() - 1 - 4 - (4 + (4 + 4) + (4 + 4) + 4 + 4);
+        let count_at = bytes.len() - 1 - 8 - (4 + (4 + 4) + (4 + 4) + 4 + 4);
         bytes[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let err = Package::decode_model(&bytes).expect_err("a huge count should be refused");
         assert!(err.to_string().contains("motion handover count"), "{err}");
@@ -2138,13 +2187,13 @@ mod tests {
         let mut w = Writer::new();
         write(&mut w, &with_handovers()).unwrap();
         let mut bytes = w.into_bytes();
-        assert_eq!(bytes.split_off(bytes.len() - 4), [0; 4], "the empty hit area count");
+        assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8], "the empty hit area and group counts");
         assert_eq!(bytes.pop(), Some(0), "the absent look marker");
         let mut tail = Writer::new();
         tail.u8(1);
         look(&mut tail);
         bytes.extend(tail.into_bytes());
-        bytes.extend([0u8; 4]);
+        bytes.extend([0u8; 8]);
         bytes
     }
 
@@ -2181,11 +2230,11 @@ mod tests {
     }
 
     #[test]
-    fn the_current_writer_without_a_look_rig_or_hit_areas_is_the_version_7_layout_plus_five_zero_bytes() {
+    fn the_current_writer_without_a_look_rig_or_hit_areas_is_the_version_7_layout_plus_nine_zero_bytes() {
         let v7 = include_bytes!("../tests/fixtures/cubism_v7.model.bin");
         let now = encode(&with_handovers());
-        assert_eq!(&now[8..now.len() - 5], &v7[8..]);
-        assert_eq!(&now[now.len() - 5..], &[0u8; 5]);
+        assert_eq!(&now[8..now.len() - 9], &v7[8..]);
+        assert_eq!(&now[now.len() - 9..], &[0u8; 9]);
     }
 
     #[test]
@@ -2220,7 +2269,7 @@ mod tests {
         tail.u8(1);
         raw_look(&mut tail, 0, 0.15, [0.25, -0.125, 0.5], [0.0625, 0.5, -0.75], &[(&a, 0, 0.5), (&b, 2, -2.0)]);
         let tail = tail.into_bytes();
-        let end = bytes.len() - 4; // the empty hit area count of version 11
+        let end = bytes.len() - 8; // the empty hit area and group counts
         assert_eq!(&bytes[end - tail.len()..end], &tail[..]);
     }
 
@@ -2329,9 +2378,9 @@ mod tests {
             return;
         }
         let mut bytes = encode(&with_handovers());
-        // The current writer's output minus the trailing look marker and hit area count. That is what a
+        // The current writer's output minus the trailing look marker and two counts. That is what a
         // version 7 writer wrote only while later versions merely append to version 7.
-        assert_eq!(bytes.split_off(bytes.len() - 4), [0; 4]);
+        assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8]);
         assert_eq!(bytes.pop(), Some(0));
         bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cubism_v7.model.bin"), bytes).unwrap();
@@ -2343,7 +2392,7 @@ mod tests {
     /// written raw, bypassing the writer's checks.
     fn with_raw_hit_areas(areas: &[(&str, u32, u8)]) -> Vec<u8> {
         let mut bytes = encode(&with_look());
-        assert_eq!(bytes.split_off(bytes.len() - 4), [0; 4], "the empty hit area count");
+        assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8], "the empty hit area and group counts");
         let mut tail = Writer::new();
         tail.seq(areas, |w, (name, drawable, precision)| {
             w.str(name);
@@ -2351,6 +2400,7 @@ mod tests {
             w.u8(*precision);
         });
         bytes.extend(tail.into_bytes());
+        bytes.extend([0u8; 4]);
         bytes
     }
 
@@ -2377,6 +2427,7 @@ mod tests {
         tail.str("");
         tail.u32(1);
         tail.u8(1);
+        tail.u32(0); // no draw-order groups
         let tail = tail.into_bytes();
         assert_eq!(&bytes[bytes.len() - tail.len()..], &tail[..]);
     }
@@ -2385,7 +2436,7 @@ mod tests {
     fn a_version_10_model_reads_with_no_hit_areas() {
         // The version 10 layout is the current one without the hit area table.
         let mut bytes = encode(&with_look());
-        assert_eq!(bytes.split_off(bytes.len() - 4), [0; 4]);
+        assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8]);
         bytes[4..8].copy_from_slice(&10u32.to_le_bytes());
         let PackageModel::Cubism(ir) = Package::decode_model(&bytes).expect("v10 must still load") else {
             panic!("a Cubism package must decode as one")
@@ -2440,6 +2491,77 @@ mod tests {
         assert!(!notes.to_lowercase().contains("hit"), "{notes}");
     }
 
+    // ---- Version 12: draw-order groups ----
+
+    #[test]
+    fn draw_groups_round_trip_and_re_encode_to_identical_bytes() {
+        let ir = with_draw_groups();
+        let first = encode(&ir);
+        let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, ir);
+        assert_eq!(encode(&back), first);
+    }
+
+    #[test]
+    fn a_version_11_model_reads_with_no_draw_groups() {
+        let mut bytes = encode(&with_look());
+        assert_eq!(bytes.split_off(bytes.len() - 4), [0; 4], "the empty group count");
+        bytes[4..8].copy_from_slice(&11u32.to_le_bytes());
+        let PackageModel::Cubism(ir) = Package::decode_model(&bytes).expect("v11 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(ir, with_look());
+        bytes[4..8].copy_from_slice(&12u32.to_le_bytes());
+        assert!(Package::decode_model(&bytes).is_err());
+    }
+
+    #[test]
+    fn corrupt_draw_groups_are_refused_by_the_writer_and_the_reader_alike() {
+        let mut ir = with_draw_groups();
+        ir.draw_groups[1].objects.clear();
+        let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("drawable 0 is nowhere");
+        assert!(err.to_string().contains("drawable 0 is in no group"), "{err}");
+
+        // The last object is `drawable 0` in group 1: name drawable 1 instead.
+        let mut bytes = encode(&with_draw_groups());
+        let at = bytes.len() - 4;
+        bytes[at..].copy_from_slice(&1u32.to_le_bytes());
+        let err = Package::decode_model(&bytes).expect_err("drawable 1 twice");
+        assert!(err.to_string().contains("drawable 1 is listed more than once"), "{err}");
+        bytes[at - 1] = 7;
+        let err = Package::decode_model(&bytes).expect_err("kind 7");
+        assert!(err.to_string().contains("object kind"), "{err}");
+    }
+
+    #[test]
+    fn an_older_package_that_painted_groups_flat_is_told_to_re_import() {
+        let notes = |warning: &str, format_version: u32| {
+            let mut package = Package::from_cubism(with_look(), "test", "x");
+            package.manifest.format_version = format_version;
+            package.manifest.import_warnings = vec![warning.to_string()];
+            package.validate().to_string()
+        };
+        // The wording old builds recorded, for a grouped model and a damaged list.
+        let old = |issues: &str| {
+            format!(
+                "draw-order groups of an unsupported shape ({issues}); parts are ignored and drawables are painted by \
+                 their own draw order, ties broken by their order in the object list"
+            )
+        };
+        let grouped = old("24 groups, 23 objects that are not art meshes, 23 objects with a self index");
+        let damaged = old("1 repeated entries, 1 drawables left out");
+        let text = notes(&grouped, 11);
+        assert!(text.contains("stored draw-order groups"), "{text}");
+        assert!(!text.contains("recorded at import"), "{text}");
+        for (warning, version) in [(&grouped, crate::FORMAT_VERSION), (&damaged, 11)] {
+            let text = notes(warning, version);
+            assert!(!text.contains("stored draw-order groups"), "{text}");
+            assert!(text.contains("recorded at import"), "{text}");
+        }
+    }
+
     #[test]
     fn corruption_sweep_cubism_model_bin_never_panics() {
         let models = [
@@ -2450,6 +2572,7 @@ mod tests {
             ("handovers", with_handovers()),
             ("look", with_look()),
             ("hit areas", with_hit_areas()),
+            ("draw groups", with_draw_groups()),
         ];
         for (name, ir) in models {
             let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();

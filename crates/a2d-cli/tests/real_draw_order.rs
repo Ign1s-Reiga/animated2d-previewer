@@ -49,7 +49,7 @@ use std::time::Duration;
 
 use a2d_core::ir::cubism::CubismIr;
 use a2d_core::{AnimatedModel, LoadReport, PlayOptions, RenderList};
-use a2d_cubism::emit::paint_sequence;
+use a2d_cubism::emit::paint_order;
 use a2d_cubism::{CubismEval, GenericCubismModel, Pose};
 use a2d_unity::{behaviour_body, behaviour_owner_name, Bundle, Inventory, SerializedFile};
 
@@ -127,7 +127,7 @@ fn at_rest_the_paint_order_matches_the_render_orders_the_engine_stored() {
     // Slot k of the stored data is where drawable i sits; the sequence the
     // rule produces lists drawables back to front, so invert it.
     let pose = ir.pose(&[]);
-    let sequence = paint_sequence(&pose.draw_orders, &ir.draw_order);
+    let sequence = paint_order(ir, &pose);
     let mut mine = vec![0usize; n];
     for (position, drawable) in sequence.iter().enumerate() {
         mine[*drawable] = position;
@@ -214,15 +214,15 @@ fn every_motion_frame_paints_each_visible_drawable_once_in_the_rule_order() {
         for frame in 0..frames {
             model.update(Duration::from_secs_f32(1.0 / FPS)).expect("update");
             let pose = model.pose();
-            let sequence = paint_sequence(&pose.draw_orders, &ir.draw_order);
+            let sequence = paint_order(&ir, pose);
 
-            // The sequence is a permutation, ascending in (rounded order, list position).
+            // The sequence is a permutation; a flat one is ascending in (rounded order, list position).
             let mut seen = vec![false; n];
             for i in &sequence {
                 assert!(!std::mem::replace(&mut seen[*i], true), "{label} frame {frame}: drawable {i} painted twice");
             }
             assert_eq!(sequence.len(), n, "{label} frame {frame}");
-            for pair in sequence.windows(2) {
+            for pair in sequence.windows(2).filter(|_| ir.draw_groups.is_empty()) {
                 let key = |i: usize| (pose.draw_orders[i].round() as i32, listed[i]);
                 assert!(key(pair[0]) <= key(pair[1]), "{label} frame {frame}: {pair:?} out of order");
             }

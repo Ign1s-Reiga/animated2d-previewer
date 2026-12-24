@@ -91,7 +91,7 @@ Draw-order groups, sections 81 to 88, sit beside it. Per group (count slot 18):
 |---|---|
 | 81 | group object begin (into the flat object arrays) |
 | 82 | group object count |
-| 83 | group total object count (counting nested groups) |
+| 83 | art meshes in the group's subtree (part objects not counted; seen on the grouped model) |
 | 84 | group maximum draw order |
 | 85 | group minimum draw order |
 
@@ -103,7 +103,7 @@ Per object, across all groups (count slot 19):
 | 87 | object index: the drawable (or part) it names |
 | 88 | object self index: the group a part object opens, -1 for none |
 
-Only 81, 82, 86, 87 and 88 are read; 83 to 85 are not. The reading is
+Only 81, 82, 86, 87 and 88 are read; 83 to 85 are not needed to paint. The reading is
 positional, taken from an independent MIT-licensed MOC3 reader's section table,
 and its indices agree with every index this document established on its own.
 Sections 84 and 85 equal the maximum and minimum of section 69 over the whole
@@ -524,10 +524,53 @@ section 87 are equal draw orders — so the tie direction is heavily exercised.
 Two further real models carry renderer values that are not permutations (stale,
 from another revision of the model), so the rule is unchecked on them.
 
-Section 58 holds a per-part draw order on the same scale. It is 500 for all but
-a few parts, and no part is in a draw-order group on any model seen, so it takes
-no part in the ordering here. The editor manual says a part's draw order only
-takes effect once the part is grouped.
+Section 58 holds a per-part draw order on the same scale. It takes effect only
+for a part that is a draw-order group; see "Draw-order groups" below.
+
+### Draw-order groups
+
+A part can be a group: it and everything in it are painted as one layer. The
+rule, as implemented:
+
+1. group 0 is the root; a group holds art meshes and part objects;
+2. within a group, objects sort by rounded draw order, lowest first; ties go by
+   list position, the earlier one painted first;
+3. an art mesh sorts on its own draw order (section 69), a part object on the
+   part's (section 58, blended through the part's keyform binding, sections 4 to
+   6);
+4. a part object is then replaced, in place, by the sorted objects of its group.
+
+A model with one group and only art meshes is the flat list of the rule above.
+The groups are used only if every drawable is listed exactly once, every group
+but the root is opened exactly once and reached from the root, and every part
+has one finite draw order per keyform. Otherwise the model paints flat and the
+load note says what was wrong.
+
+*Stated by a source* (the Live2D Editor manual): a grouped part behaves as one
+layer and the orders inside it are local; the part's own draw order (default
+500, can be keyed) places it; of equal values, the one higher in the Parts
+palette is in front.
+
+*Seen in a real file* (one grouped model, MOC3 version 1: 24 groups, 23 part
+objects among 252, 229 drawables): each drawable is listed exactly once and the
+23 part objects map one-to-one to groups 1 to 23; 16 of those parts have a keyed
+draw order; section 83 equals the number of art meshes in the group's subtree,
+and sections 84 and 85 the range of the keyform draw orders of its direct
+objects (all 24 groups). Rendered, the grouped order differs from the flat one
+in most sampled poses, and a hand that the flat order painted behind the body
+is in front. The numbers fit too: one leg's part is keyed 238 or 232 by a parameter
+whose name ends in `Layer`, the other leg's meshes lie in the root at 234, and
+motions switch the value while the legs cross. Only a part placed by its own
+order (section 58) among the root's meshes makes that switch do anything; the
+leg's own meshes stay at 238 to 254 throughout.
+
+*Inferred*: that list position, ascending, is what the manual's palette order
+becomes in the file (it matches the flat case, verified above); that a part's
+blended order is rounded like a drawable's. **Unverified**: groups more than one
+level below the root (the file has none, so nesting beyond that rests on the
+manual and on synthetic tests), the rounding of a fractional part order (every
+part keyform in the file is an integer), and any comparison with the official
+runtime.
 
 ### Deformer opacity: sections 59 and 61
 
@@ -571,13 +614,13 @@ read. A part's own opacity is also not applied; see "Parts" below.
 |---|---|---|---|
 | 2 | u32 | runtime space | order of the part block in the open-source `moc3` crate's layout; not read here ("not read") |
 | 3 | string | part id | read and used (`part_ids`) |
-| 4 | u32 | keyform binding index | the same crate; on all six real models it names a binding with no axes, so no parameter drives a part |
-| 5 | u32 | keyform begin | the same crate; the identity on all six |
-| 6 | u32 | keyform count | the same crate; 1 per part on all six, and count slot 6 equals the part count |
+| 4 | u32 | keyform binding index | the same crate; read for grouped parts. On the six flat models it names a binding with no axes; the grouped model keys it |
+| 5 | u32 | keyform begin | the same crate; the identity on all six; read for grouped parts |
+| 6 | u32 | keyform count | the same crate; 1 per part on all six, and count slot 6 equals the part count (the grouped model has more keyforms than parts) |
 | 7, 8 | u32 | visible, enabled | the same crate; 1 on every part of all six |
 | 9 | u32 | parent part, `u32::MAX` at a root | the crate, and independently here: every index is in range and the trees are shallow (depth 0 to 3, up to 33 roots) |
 | 15 | u32 | (per deformer) the part it belongs to | the crate (13 and 14 being its visible and enabled flags, as noted under Deformer opacity above); in range wherever set, `u32::MAX` on a handful of deformers per model |
-| 58 | f32 | (per part keyform) draw order | see above |
+| 58 | f32 | (per part keyform) draw order | see "Draw-order groups" |
 
 **A part keyform holds a draw order and nothing else.** The `moc3` crate's
 part-keyform layout has only section 58, and the real models agree (one keyform
@@ -616,7 +659,7 @@ reference viewer:
 
 ### Section 87 is the group's object list, not a paint sequence
 
-Section 87 lists the drawables of the model's one draw-order group. Painting it
+On a model with a single draw-order group, section 87 lists its drawables. Painting it
 as given is wrong at rest on three of the four models checked (on the fourth
 the list alone happens to be exact): it breaks ties and nothing else. Slot `k` is
 *not* a per-drawable value saying where each one sits either — that reading is
@@ -633,14 +676,13 @@ clue that the reading was wrong rather than the data.
 The fixture pins the direction with a *rotation* rather than a reversal,
 because a reversal is its own inverse and could not tell the two apart.
 
-All six real models have exactly one group, count slot 19 equal to the drawable
-count, every object of type 0 with self index -1, and every drawable listed
-exactly once; none repeats an entry. That shape reads straight through. Any
-other (several groups, part objects, nested groups, a repeated or out-of-range
-entry) is reported as a load note and reduced to the art-mesh objects in list
-order, with any drawable left out appended in model order, so nothing goes
-unpainted. A layout without sections 81 to 88 reads the first `n` entries of
-section 87 and says so.
+The six models above each have exactly one group, count slot 19 equal to the
+drawable count, every object of type 0 with self index -1, and every drawable
+listed exactly once. That shape reads straight through; other shapes are read as
+in "Draw-order groups", and fall back to the art-mesh objects in list order (any
+drawable left out appended in model order) when they do not pass its check. A
+layout without sections 81 to 88 reads the first `n` entries of section 87 and
+says so.
 
 ### Why the eyes were invisible
 
@@ -923,9 +965,8 @@ names.
   rounds, truncates or floors a fractional blend (rounding is used; every value
   at rest is an exact integer); whether draw order blends linearly with the
   geometry weights (assumed, as the manual says draw-order keyforms behave like
-  shape keyforms); and nested groups and part objects (type 1, a self index,
-  section 58, section 83), which no model seen uses and which are reported
-  rather than ordered. Checked at rest against the render orders stored in the
+  shape keyforms); and draw-order groups more than one level deep and the
+  rounding of a part's draw order (see "Draw-order groups" in section 6). Checked at rest against the render orders stored in the
   prefabs: four of the six models agree exactly; two (the small rigs) could not
   be checked. What established each claim:
   - *Verified (bundle type trees):* the stored integer is the `CubismRenderer`

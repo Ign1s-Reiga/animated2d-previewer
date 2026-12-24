@@ -298,9 +298,20 @@ impl Package {
         }
         let derived: Vec<String> = findings.warnings().iter().map(|w| w.to_string()).collect();
 
+        // An older package of a grouped model kept only the decoder's warning,
+        // not the groups, so it still paints flat. Both phrases are the wording
+        // frozen in old manifests and must not follow the decoder's; the second
+        // is in that warning only for a grouped model, not a damaged flat list.
+        let lost_groups = |w: &str| {
+            self.manifest.format_version < 12
+                && matches!(self.model, PackageModel::Cubism(_))
+                && w.contains("draw-order groups of an unsupported shape")
+                && w.contains("objects that are not art meshes")
+        };
         let mut report = LoadReport::new();
         for warning in &self.manifest.import_warnings {
-            if !derived.contains(warning) {
+            // The note below says it better than the recorded warning.
+            if !derived.contains(warning) && !lost_groups(warning) {
                 report.note(format!("recorded at import: {warning}"));
             }
         }
@@ -308,6 +319,12 @@ impl Package {
             report.note(
                 "this package predates classified import notes (format 9): some of the entries recorded at import \
                  may only be information; re-import the source to separate them",
+            );
+        }
+        if self.manifest.import_warnings.iter().any(|w| lost_groups(w)) {
+            report.note(
+                "this package predates stored draw-order groups (format 12): parts are painted flat, at the wrong \
+                 depth; re-import the source to include them",
             );
         }
         report.absorb(findings);
@@ -774,8 +791,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 11);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 11);
+        assert_eq!(FORMAT_VERSION, 12);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 12);
     }
 
     #[test]

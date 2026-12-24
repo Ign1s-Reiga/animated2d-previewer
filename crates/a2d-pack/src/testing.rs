@@ -91,6 +91,7 @@ pub fn model() -> CubismIr {
             drawable_offsets: vec![48, 64, 80],
         },
         draw_order: vec![1, 0],
+        draw_groups: vec![],
         drawable_keyform_opacities: vec![1.0, 1.0, 0.0, 1.0, 0.5, 0.25],
         drawable_keyform_draw_orders: vec![500.0; 3],
         motions: vec![],
@@ -259,5 +260,16 @@ pub fn with_hit_areas() -> CubismIr {
     let mut ir = with_look();
     assert!(ir.drawables.len() >= 2, "the fixture model needs two drawables");
     ir.hit_areas = vec![hit_area("Head", 0, HitPrecision::BoundingBox), hit_area("", 1, HitPrecision::Triangles)];
+    ir
+}
+
+/// `with_look()` with drawable 0 grouped under a keyed part.
+pub fn with_draw_groups() -> CubismIr {
+    let mut ir = with_look();
+    let part = DrawOrderObject::Group { group: 1, binding: 0, draw_orders: vec![400.0, 500.0, 600.0] };
+    ir.draw_groups = vec![
+        DrawOrderGroup { objects: vec![DrawOrderObject::Drawable(1), part] },
+        DrawOrderGroup { objects: vec![DrawOrderObject::Drawable(0)] },
+    ];
     ir
 }
