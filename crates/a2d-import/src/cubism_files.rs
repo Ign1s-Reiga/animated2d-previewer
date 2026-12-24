@@ -269,7 +269,8 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
                     Some(*size)
                 }
                 Err(why) => {
-                    not_read(report, "texture page", source, &why);
+                    // `validate` only knows the stored name, so say which page it is there.
+                    not_read(report, "texture page", &format!("{source} ({file} in the package)"), &why);
                     None
                 }
             }
@@ -565,9 +566,9 @@ mod tests {
             r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Textures":["t","a\u0000.png","gone.png"]}}"#,
         );
         let report = folder.import().1;
-        assert!(report.contains("texture page \"t\" is not a file"), "{report}");
-        assert!(report.contains("texture page \"a\\0.png\" was not read:"), "{report}");
-        assert!(report.contains("missing texture page: gone.png"), "{report}");
+        assert!(report.contains("texture page \"t (texture_00.png in the package)\" is not a file"), "{report}");
+        assert!(report.contains("texture page \"a\\0.png (texture_01.png in the package)\" was not read:"), "{report}");
+        assert!(report.contains("missing texture page: gone.png (texture_02.png in the package)"), "{report}");
     }
 
     #[test]
