@@ -26,12 +26,18 @@
 //! As the SDK reads them: a motion's missing or negative fade is 1 second, a
 //! curve's missing or negative fade means "use the motion's".
 //!
-//! # Gaps
+//! # Looping
 //!
-//! `Meta.Fps` is not used, and not reported per motion. When looping, the
-//! current native SDK runs a pass of `Duration + 1 / Fps` and interpolates from
-//! the last point back to the first in that extra frame; playback here wraps at
-//! `Duration`.
+//! As in the native framework, a looping pass lasts `Duration + 1 / Fps` and
+//! each curve runs from its last point back to its first across the extra
+//! frame ([`Motion::loop_gap`]; a stepped final segment holds instead). Two
+//! limits, each for that one frame and noted when a curve has it: an
+//! inverse-stepped final segment is stored like a stepped one, so it holds its
+//! last value where the source takes the first value at once, and a curve that
+//! opens with an inverse-stepped segment closes toward the value it holds, where
+//! the source aims at its first point's own.
+//! A missing `Meta.Fps` gives no extra frame, as does a rate below 1 or one
+//! that is not a finite number, which is noted.
 //!
 //! `Meta.Loop: false` is a note. The native SDK leaves looping to the host, but
 //! the Unity SDK's importer copies the flag onto the clip, and the model stores
@@ -89,8 +95,9 @@ struct Meta {
     total_segment_count: Option<u64>,
     total_point_count: Option<u64>,
     user_data_count: Option<u64>,
-    #[serde(rename = "Fps")]
-    _fps: Option<IgnoredAny>,
+    /// Any JSON value, so that a rate of the wrong type or sign costs the closing
+    /// frame, not the motion.
+    fps: Option<serde_json::Value>,
     #[serde(rename = "TotalUserDataSize")]
     _total_user_data_size: Option<IgnoredAny>,
     #[serde(flatten)]
@@ -116,6 +123,8 @@ struct Keys {
     points: u64,
     /// Unrestricted Beziers whose control times are off the thirds.
     approximate: u64,
+    /// The loop closes differently from the source: see the module docs.
+    closes_differently: bool,
 }
 
 fn key(time: f32, value: f32) -> CurveKey {
@@ -127,7 +136,8 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
         return Err("a segment number is not finite".into());
     }
     let [t, v, rest @ ..] = raw else { return Err("the segment array lacks a first point".into()) };
-    let mut out = Keys { keys: vec![key(*t, *v)], segments: 0, points: 1, approximate: 0 };
+    let mut out = Keys { keys: vec![key(*t, *v)], segments: 0, points: 1, approximate: 0, closes_differently: false };
+    let mut last_tag = 0.0;
     let (mut t0, mut v0) = (*t, *v);
     let mut rest = rest;
     while let [tag, tail @ ..] = rest {
@@ -176,7 +186,9 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
         out.segments += 1;
         out.points += if size == 6 { 3 } else { 1 };
         (t0, v0) = (t1, v1);
+        last_tag = *tag;
     }
+    out.closes_differently = out.keys[0].value != *v || (last_tag == 3.0 && v0 != *v);
     Ok(out)
 }
 
@@ -213,11 +225,25 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
         return Err(corrupt(format!("duration {} is not a finite non-negative length", meta.duration)));
     }
 
+    let loop_gap = match &meta.fps {
+        None => 0.0,
+        Some(stated) => match stated.as_f64().map(|v| v as f32).filter(|v| v.is_finite() && *v >= 1.0) {
+            Some(fps) => fps.recip(),
+            None => {
+                report.note(format!(
+                    "motion {name:?}: Meta.Fps is {stated}, not a usable frame rate; a loop wraps at the duration"
+                ));
+                0.0
+            }
+        },
+    };
+
     let mut curves: Vec<MotionCurve> = Vec::new();
     let mut part_curves: Vec<MotionCurve> = Vec::new();
-    // Where each stored curve sits and its approximate segments, keyed by
-    // whether it is a part's: a part and a parameter may share an id.
-    let mut index: HashMap<(bool, &str), (usize, u64)> = HashMap::new();
+    // Where each stored curve sits, its approximate segments and whether it
+    // closes differently, keyed by whether it is a part's: a part and a
+    // parameter may share an id.
+    let mut index: HashMap<(bool, &str), (usize, u64, bool)> = HashMap::new();
     let mut ignored = Ignored::default();
     let (mut segments, mut points) = (0u64, 0u64);
     for curve in &file.curves {
@@ -244,9 +270,9 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
                 if let Some(slot) = index.get_mut(&(part, id)) {
                     ignored.duplicates += 1;
                     list[slot.0] = stored;
-                    slot.1 = read.approximate;
+                    (slot.1, slot.2) = (read.approximate, read.closes_differently);
                 } else {
-                    index.insert((part, id), (list.len(), read.approximate));
+                    index.insert((part, id), (list.len(), read.approximate, read.closes_differently));
                     list.push(stored);
                 }
             }
@@ -293,6 +319,13 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
              their easing is approximate"
         ));
     }
+    let closing = index.values().filter(|slot| slot.2).count();
+    if loop_gap > 0.0 && closing > 0 {
+        report.note(format!(
+            "motion {name:?}: {closing} curve(s) begin or end on an inverse-stepped segment; the last frame of a loop \
+             differs from the source"
+        ));
+    }
 
     let mut lost = |n: usize, text: &str| {
         if n > 0 {
@@ -331,7 +364,7 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     };
     let (fade_in, fade_out) = (motion_fade(meta.fade_in_time, "fade-in"), motion_fade(meta.fade_out_time, "fade-out"));
 
-    Ok(Motion { name: name.to_string(), duration: meta.duration, fade_in, fade_out, curves, part_curves })
+    Ok(Motion { name: name.to_string(), duration: meta.duration, loop_gap, fade_in, fade_out, curves, part_curves })
 }
 
 #[cfg(test)]
@@ -539,6 +572,47 @@ mod tests {
         assert_eq!((m.curves[1].fade_in, m.curves[1].fade_out), (None, None));
         let m = parse(&file(r#""FadeOutTime":0"#, &[]), "m", &mut LoadReport::new()).unwrap();
         assert_eq!((m.fade_in, m.fade_out), (1.0, 0.0));
+    }
+
+    #[test]
+    fn the_frame_rate_gives_the_loop_gap() {
+        for (meta, gap, noted) in [
+            (r#""Fps":30"#, 1.0 / 30.0, false),
+            (r#""Fps":60.0"#, 1.0 / 60.0, false),
+            (r#""Fps":1"#, 1.0, false),
+            (r#""Fps":1e30"#, 1e-30, false),
+            (RESTRICTED, 0.0, false),
+            (r#""Fps":null"#, 0.0, false),
+            (r#""Fps":0"#, 0.0, true),
+            (r#""Fps":0.5"#, 0.0, true),
+            (r#""Fps":-30"#, 0.0, true),
+            (r#""Fps":1e39"#, 0.0, true),
+            (r#""Fps":"30""#, 0.0, true),
+        ] {
+            let mut report = LoadReport::new();
+            let m = parse(&file(meta, &[curve("Parameter", "A", "0,1")]), "m", &mut report).unwrap();
+            assert_eq!(m.loop_gap, gap, "{meta}");
+            assert_eq!(report.to_string().contains("Meta.Fps is"), noted, "{meta}: {report}");
+            assert_eq!(report.len(), usize::from(noted), "{meta}: {report}");
+        }
+    }
+
+    #[test]
+    fn a_loop_closed_differently_from_the_source_is_noted() {
+        let noted = |fps: &str, segments: &str| {
+            let mut report = LoadReport::new();
+            parse(&file(fps, &[curve("Parameter", "A", segments)]), "m", &mut report).unwrap();
+            report.to_string().contains("1 curve(s) begin or end on an inverse-stepped segment")
+        };
+        let fps = r#""Fps":30"#;
+        // Ends on one with another value than the first; begins with one.
+        assert!(noted(fps, "0,1, 0,1,2, 3,2,5"));
+        assert!(noted(fps, "0,2, 3,0.5,8, 0,1,4"));
+        // Back at the first value, in the middle, stepped, or with no gap: the same.
+        for same in ["0,1, 0,1,2, 3,2,1", "0,1, 0,1,2, 3,2,5, 0,3,4", "0,1, 0,1,2, 2,2,5"] {
+            assert!(!noted(fps, same), "{same}");
+        }
+        assert!(!noted(RESTRICTED, "0,1, 0,1,2, 3,2,5"));
     }
 
     #[test]

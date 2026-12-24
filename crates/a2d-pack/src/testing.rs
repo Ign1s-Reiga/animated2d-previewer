@@ -110,6 +110,7 @@ pub fn with_motions() -> CubismIr {
             // Deliberately not alphabetical: order is meaningful.
             name: "Walk".into(),
             duration: 2.5,
+            loop_gap: 0.0,
             fade_in: 0.25,
             fade_out: 0.5,
             curves: vec![

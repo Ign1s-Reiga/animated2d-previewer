@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 /// * 14 -- Cubism `model.bin` gains the physics frame rate; an older package
 ///   steps physics once per displayed frame, which `validate` notes if the
 ///   import recorded that the rig states a rate. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 14;
+/// * 15 -- Cubism `model.bin` gains each motion's loop gap; an older package
+///   wraps every loop at the motion's duration. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 15;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -76,6 +76,12 @@
 //!   model reads with none. A rate without a rig is refused, as is one outside
 //!   `1..=1000`. [`crate::Package::validate`] tells an older package to
 //!   re-import if it recorded that a stated rate was not applied.
+//! * Version 15: appends one `loop_gap: f32` per motion, in motion order, so a
+//!   version 14 body is a prefix of a version 15 one. A version 14 or older
+//!   model reads with 0, which wraps at the duration. No re-import note is
+//!   given for an older package: only motions read from `motion3.json` files have
+//!   a gap, the model does not say whether its own were, and the manifest's
+//!   `sourceGame` is informational, not something to branch on here.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
@@ -186,6 +192,10 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     // Added in format version 14. Apart from the rig so that the older layout
     // stays a prefix.
     w.opt(ir.physics.as_ref().and_then(|p| p.fps), |w, v| w.f32(v));
+    // Added in format version 15.
+    for m in &ir.motions {
+        w.f32(m.loop_gap);
+    }
     Ok(())
 }
 
@@ -283,6 +293,12 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         if let Some(fps) = r.opt(|r| r.f32())? {
             let rig = ir.physics.as_mut().ok_or_else(|| DecodeError::corrupt("a physics frame rate without a rig"))?;
             rig.fps = Some(fps);
+        }
+    }
+    if version >= 15 {
+        for m in &mut ir.motions {
+            m.loop_gap = r.f32()?;
+            validate_motion(m)?;
         }
     }
     validate_references(&ir)?;
@@ -848,15 +864,15 @@ fn is_valid_duration(v: f32) -> bool {
 /// travels.
 fn validate_motion(m: &Motion) -> Result<(), DecodeError> {
     let length = |v: f32| !is_valid_duration(v);
-    // Looping wraps at the duration, so a NaN or negative one would stall or
-    // spin the playhead.
+    // Looping wraps at the duration plus the loop gap, so a NaN or negative one
+    // would stall or spin the playhead.
     if length(m.duration) {
         return Err(DecodeError::corrupt(format!(
             "motion {:?} has duration {}, which is not a finite non-negative length",
             m.name, m.duration
         )));
     }
-    for (what, value) in [("fade in", m.fade_in), ("fade out", m.fade_out)] {
+    for (what, value) in [("loop gap", m.loop_gap), ("fade in", m.fade_in), ("fade out", m.fade_out)] {
         if length(value) {
             return Err(DecodeError::corrupt(format!(
                 "motion {:?} has {what} {value}, which is not a finite non-negative length",
@@ -909,6 +925,8 @@ fn read_motion(r: &mut Reader<'_>) -> Result<Motion, DecodeError> {
     let m = Motion {
         name: r.str()?,
         duration: r.f32()?,
+        // Stored at the end of the model, since version 15.
+        loop_gap: 0.0,
         fade_in: r.f32()?,
         fade_out: r.f32()?,
         curves: r.seq("motion curve", 10, read_curve)?,
@@ -1716,8 +1734,17 @@ mod tests {
     /// then the empty 4-byte hit area and draw-order group counts.
     const POST_V6_TAIL: usize = 1 + 4 + 1 + 4 + 4;
 
-    /// Removes the version 14 tail of a model with no physics frame rate.
-    fn strip_v14(bytes: &mut Vec<u8>) {
+    /// Removes the version 15 tail of a model with no loop gaps.
+    fn strip_v15(bytes: &mut Vec<u8>, ir: &CubismIr) {
+        let at = bytes.len() - 4 * ir.motions.len();
+        assert!(bytes[at..].iter().all(|b| *b == 0), "the version 15 tail of a model with none");
+        bytes.truncate(at);
+    }
+
+    /// Removes the version 15 tail, then the version 14 tail of a model with no
+    /// physics frame rate.
+    fn strip_v14(bytes: &mut Vec<u8>, ir: &CubismIr) {
+        strip_v15(bytes, ir);
         assert_eq!(bytes.pop(), Some(0), "the absent frame rate marker");
     }
 
@@ -1725,7 +1752,7 @@ mod tests {
     /// part parents and no part curves: an empty parent count, then an empty
     /// curve count per motion.
     fn strip_v13(bytes: &mut Vec<u8>, ir: &CubismIr) {
-        strip_v14(bytes);
+        strip_v14(bytes, ir);
         let at = bytes.len() - 4 - 4 * ir.motions.len();
         assert!(bytes[at..].iter().all(|b| *b == 0), "the version 13 tail of a model with none");
         bytes.truncate(at);
@@ -2700,6 +2727,9 @@ mod tests {
                 w.u32(0);
             }
             w.u8(0); // no physics frame rate
+            for _ in &ir.motions {
+                w.f32(0.0); // no loop gap
+            }
             bytes.extend(w.into_bytes());
             Package::decode_model(&bytes)
         };
@@ -2734,10 +2764,10 @@ mod tests {
             panic!("a Cubism package must decode as one")
         };
         assert_eq!(ir, v13_model());
-        // The current writer adds only the absent marker.
-        let now = encode(&ir);
-        assert_eq!(&now[8..now.len() - 1], &bytes[8..]);
-        assert_eq!(now[now.len() - 1], 0);
+        // The current writer adds only the absent marker and the empty gaps.
+        let mut now = encode(&ir);
+        strip_v14(&mut now, &ir);
+        assert_eq!(&now[8..], &bytes[8..]);
         let mut relabelled = bytes.to_vec();
         relabelled[4..8].copy_from_slice(&14u32.to_le_bytes());
         assert!(Package::decode_model(&relabelled).is_err());
@@ -2760,9 +2790,12 @@ mod tests {
     fn a_bad_frame_rate_is_refused_by_the_writer_and_the_reader_alike() {
         let tail = |ir: &CubismIr, fps: f32| {
             let mut bytes = encode(ir);
-            strip_v14(&mut bytes);
+            strip_v14(&mut bytes, ir);
             let mut w = Writer::new();
             w.opt(Some(fps), |w, v| w.f32(v));
+            for _ in &ir.motions {
+                w.f32(0.0);
+            }
             bytes.extend(w.into_bytes());
             Package::decode_model(&bytes)
         };
@@ -2814,6 +2847,66 @@ mod tests {
         assert!(notes(fade, "something else", 12).contains("stored part opacity"));
     }
 
+    // ---- Version 15: the loop gap ----
+
+    /// `v13_model` with a rate and a loop gap on its first motion, the rest
+    /// left at none.
+    fn with_loop_gap(gap: f32) -> CubismIr {
+        let mut ir = v13_model();
+        ir.physics.as_mut().unwrap().fps = Some(30.0);
+        ir.motions[0].loop_gap = gap;
+        ir
+    }
+
+    #[test]
+    fn a_version_14_model_reads_with_no_loop_gap() {
+        // Written by the version 14 writer from `with_loop_gap(0.0)`.
+        let bytes = include_bytes!("../tests/fixtures/cubism_v14.model.bin");
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 14);
+        let PackageModel::Cubism(ir) = Package::decode_model(bytes).expect("v14 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(ir, with_loop_gap(0.0));
+        let mut now = encode(&ir);
+        strip_v15(&mut now, &ir);
+        assert_eq!(&now[8..], &bytes[8..]);
+        let mut relabelled = bytes.to_vec();
+        relabelled[4..8].copy_from_slice(&15u32.to_le_bytes());
+        assert!(Package::decode_model(&relabelled).is_err());
+    }
+
+    #[test]
+    fn a_loop_gap_round_trips_and_re_encodes_to_identical_bytes() {
+        let mut ir = with_loop_gap(1.0 / 30.0);
+        ir.motions.push(ir.motions[0].clone());
+        ir.motions.last_mut().unwrap().loop_gap = 0.5;
+        let first = encode(&ir);
+        let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, ir);
+        assert_eq!(encode(&back), first);
+    }
+
+    #[test]
+    fn a_bad_loop_gap_is_refused_by_the_writer_and_the_reader_alike() {
+        let good = with_loop_gap(0.0);
+        for gap in [-0.5, f32::NAN, f32::INFINITY] {
+            let err = Package::from_cubism(with_loop_gap(gap), "test", "x").encode_model().expect_err("bad gap");
+            assert!(err.to_string().contains("loop gap"), "{gap}: {err}");
+            let mut bytes = encode(&good);
+            strip_v15(&mut bytes, &good);
+            let mut w = Writer::new();
+            w.f32(gap);
+            for _ in 1..good.motions.len() {
+                w.f32(0.0);
+            }
+            bytes.extend(w.into_bytes());
+            let err = Package::decode_model(&bytes).expect_err("bad gap");
+            assert!(err.to_string().contains("loop gap"), "{gap}: {err}");
+        }
+    }
+
     #[test]
     fn corruption_sweep_cubism_model_bin_never_panics() {
         let models = [
@@ -2827,6 +2920,7 @@ mod tests {
             ("draw groups", with_draw_groups()),
             ("parts", with_parts()),
             ("physics rate", with_rate(30.0)),
+            ("loop gap", with_loop_gap(1.0 / 30.0)),
         ];
         for (name, ir) in models {
             let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();

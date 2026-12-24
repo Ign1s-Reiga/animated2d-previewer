@@ -111,7 +111,8 @@ impl PlayOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationInfo {
     pub name: String,
-    /// Length of one pass, in seconds.
+    /// Authored length in seconds. A looping pass may run slightly longer, to
+    /// close back to its start.
     pub duration: f32,
     /// What the source says follows this animation, if it says anything.
     pub then: Option<Handover>,

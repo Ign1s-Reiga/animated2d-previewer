@@ -8,7 +8,7 @@
 //! plays. Authored fades are stored in the IR but not applied here; crossfades
 //! between motions are the model's business (`GenericCubismModel`).
 
-use a2d_core::ir::cubism::{CubismIr, CurveKey};
+use a2d_core::ir::cubism::{CubismIr, CurveKey, Parameter};
 
 /// Samples a curve at `t` seconds.
 ///
@@ -52,6 +52,30 @@ pub fn sample(keys: &[CurveKey], t: f32) -> Option<f32> {
     Some(if v.is_finite() { v } else { k0.value })
 }
 
+/// [`sample`], plus the closing of a looping pass that ends at `end`: past the
+/// last key the value runs linearly to the first key's, which it reaches at
+/// `end`, unless the final segment is stepped. For a parameter that repeats,
+/// given as `repeat`, it goes the short way round the range (the native
+/// framework goes straight across, which spins a full turn back in one frame).
+fn sample_closing(keys: &[CurveKey], t: f32, end: f32, repeat: Option<&Parameter>) -> Option<f32> {
+    let value = sample(keys, t)?;
+    let (first, last) = (keys.first()?, keys.last()?);
+    let stepped = keys.len() >= 2 && keys[keys.len() - 2].stepped;
+    if stepped || t.is_nan() || t <= last.time {
+        return Some(value);
+    }
+    let s = ((t - last.time) / (end - last.time)).clamp(0.0, 1.0);
+    let span = repeat.map(|p| p.maximum - p.minimum).filter(|span| span.is_finite() && *span > 0.0);
+    let short = span.and_then(|span| {
+        let turn = (first.value - last.value).rem_euclid(span);
+        let turn = if turn > span / 2.0 { turn - span } else { turn };
+        Some(last.value + turn * s).filter(|v| v.is_finite())
+    });
+    // Weighted rather than `last + (first - last) * s`, whose difference can overflow.
+    let v = short.unwrap_or(last.value * (1.0 - s) + first.value * s);
+    Some(if v.is_finite() { v } else { last.value })
+}
+
 /// Maps a playhead onto a motion of `duration` seconds.
 ///
 /// Looping wraps (also for a negative playhead, which backwards playback makes);
@@ -79,6 +103,9 @@ pub struct MotionPlayer {
     part_bindings: Vec<(usize, usize)>,
     time: f32,
     looping: bool,
+    /// [`Motion::loop_gap`] for a player started looping, else 0. It outlives
+    /// `looping`, so that a handover can play out or hold the whole pass.
+    gap: f32,
     speed: f32,
     finished: bool,
 }
@@ -102,7 +129,8 @@ impl MotionPlayer {
         // Backwards playback starts at the end, looping or not; starting at 0 would
         // count the very first step as a finished pass.
         let start = if speed < 0.0 { m.duration.max(0.0) } else { 0.0 };
-        Some(MotionPlayer { motion, bindings, part_bindings, time: start, looping, speed, finished: false })
+        let gap = if looping && m.loop_gap > 0.0 && (m.duration + m.loop_gap).is_finite() { m.loop_gap } else { 0.0 };
+        Some(MotionPlayer { motion, bindings, part_bindings, time: start, looping, gap, speed, finished: false })
     }
 
     pub fn motion_index(&self) -> usize {
@@ -128,7 +156,7 @@ impl MotionPlayer {
     /// side of a queued handover.
     pub fn hold_end(&mut self, ir: &CubismIr) {
         let duration = ir.motions.get(self.motion).map_or(0.0, |m| m.duration);
-        self.time = if self.speed < 0.0 { 0.0 } else { duration.max(0.0) };
+        self.time = if self.speed < 0.0 { 0.0 } else { duration.max(0.0) + self.gap };
         self.looping = false;
     }
 
@@ -187,9 +215,10 @@ impl MotionPlayer {
             return None;
         }
         let raw = self.time + dt * self.speed;
-        self.time = wrap_time(raw, m.duration, self.looping);
+        let pass = m.duration + self.gap;
+        self.time = wrap_time(raw, pass, self.looping);
         let past = if self.speed > 0.0 {
-            raw - m.duration
+            raw - pass
         } else if self.speed < 0.0 {
             -raw
         } else {
@@ -211,15 +240,22 @@ impl MotionPlayer {
     /// Part opacities, clamped to 0..1, go after the parameters in `values`.
     pub fn apply(&self, ir: &CubismIr, values: &mut [f32]) {
         let Some(m) = ir.motions.get(self.motion) else { return };
+        let value = |keys: &[CurveKey], repeat: Option<&Parameter>| {
+            if self.gap > 0.0 {
+                sample_closing(keys, self.time, m.duration + self.gap, repeat)
+            } else {
+                sample(keys, self.time)
+            }
+        };
         for &(ci, pi, repeats) in &self.bindings {
             let (Some(curve), Some(param)) = (m.curves.get(ci), ir.parameters.get(pi)) else { continue };
-            let Some(v) = sample(&curve.keys, self.time) else { continue };
+            let Some(v) = value(&curve.keys, repeats.then_some(param)) else { continue };
             if let Some(slot) = values.get_mut(pi) {
                 *slot = if repeats { param.wrap(v) } else { param.clamp(v) };
             }
         }
         for &(ci, part) in &self.part_bindings {
-            let Some(v) = m.part_curves.get(ci).and_then(|c| sample(&c.keys, self.time)) else { continue };
+            let Some(v) = m.part_curves.get(ci).and_then(|c| value(&c.keys, None)) else { continue };
             if let Some(slot) = values.get_mut(ir.parameters.len() + part) {
                 *slot = v.clamp(0.0, 1.0);
             }
@@ -410,6 +446,166 @@ mod tests {
             last = values[0];
         }
         assert!(wraps >= 2, "{wraps}");
+    }
+
+    // ---- the closing of a looping pass ----
+
+    /// A two second motion with a half second gap. Parameters `L` (linear 0 to
+    /// 8), `B` (eased 1 to 3), `S` (stepped 2 then 6), `E` (1 to 5, ending at
+    /// 1 s), `O` (one key, 7) on [-30, 30], `R` the same but repeating (0 to
+    /// 50), and a part `P` fading 1 to 0.
+    fn closing_ir() -> CubismIr {
+        let linear = |to: f32, from: f32, end: f32| {
+            let slope = (to - from) / end;
+            vec![key(0.0, from, slope, slope), key(end, to, slope, slope)]
+        };
+        let mut stepped = key(0.0, 2.0, 0.0, 0.0);
+        stepped.stepped = true;
+        let motion = Motion {
+            name: "m".into(),
+            duration: 2.0,
+            loop_gap: 0.5,
+            curves: vec![
+                curve("L", linear(8.0, 0.0, 2.0)),
+                curve("B", vec![key(0.0, 1.0, 0.0, 0.0), key(2.0, 3.0, 0.0, 0.0)]),
+                curve("S", vec![stepped, key(2.0, 6.0, 0.0, 0.0)]),
+                curve("E", linear(5.0, 1.0, 1.0)),
+                curve("O", vec![key(0.5, 7.0, 0.0, 0.0)]),
+                curve("R", linear(50.0, 0.0, 2.0)),
+            ],
+            part_curves: vec![curve("P", linear(0.0, 1.0, 2.0))],
+            ..Motion::default()
+        };
+        let parameters = ["L", "B", "S", "E", "O", "R"].map(|id| Parameter {
+            id: id.into(),
+            minimum: -30.0,
+            maximum: 30.0,
+            default: 0.0,
+        });
+        CubismIr {
+            parameters: parameters.to_vec(),
+            parameter_repeats: Some(vec![false, false, false, false, false, true]),
+            part_ids: vec!["P".into()],
+            motions: vec![motion],
+            ..CubismIr::default()
+        }
+    }
+
+    fn values(ir: &CubismIr, player: &MotionPlayer) -> Vec<f32> {
+        let mut values = vec![0.0; ir.parameters.len() + ir.part_ids.len()];
+        player.apply(ir, &mut values);
+        values
+    }
+
+    fn close(got: &[f32], want: &[f32]) {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-4), "{got:?}, expected {want:?}");
+    }
+
+    /// A player advanced from the start to `t`.
+    fn played(ir: &CubismIr, looping: bool, t: f32) -> MotionPlayer {
+        let mut player = MotionPlayer::new(ir, 0, looping, 1.0).expect("motion");
+        player.advance(ir, t);
+        player
+    }
+
+    #[test]
+    fn a_looping_pass_closes_from_the_last_key_to_the_first() {
+        let ir = closing_ir();
+        //                      L    B    S    E          O    R     P
+        for (t, want) in [
+            (1.0, [4.0, 2.0, 2.0, 5.0, 7.0, 25.0, 0.5]),
+            // E is a third of the way from 5 (at 1 s) to 1 (at 2.5 s) at 1.5 s.
+            (1.5, [6.0, 2.6875, 2.0, 11.0 / 3.0, 7.0, -22.5, 0.25]),
+            (2.0, [8.0, 3.0, 6.0, 7.0 / 3.0, 7.0, -10.0, 0.0]),
+            // R goes the short way, 50 (-10) up to 60 (0), not back down.
+            (2.125, [6.0, 2.5, 6.0, 2.0, 7.0, -7.5, 0.25]),
+            (2.25, [4.0, 2.0, 6.0, 5.0 / 3.0, 7.0, -5.0, 0.5]),
+            (2.375, [2.0, 1.5, 6.0, 4.0 / 3.0, 7.0, -2.5, 0.75]),
+        ] {
+            close(&values(&ir, &played(&ir, true, t)), &want);
+        }
+        // Played once, or without a gap, the last key is held.
+        let held = [8.0, 3.0, 6.0, 5.0, 7.0, -10.0, 0.0];
+        close(&values(&ir, &played(&ir, false, 2.25)), &held);
+        let mut flat = closing_ir();
+        flat.motions[0].loop_gap = 0.0;
+        let mut player = played(&flat, true, 1.5);
+        assert_eq!(values(&flat, &player)[3], 5.0);
+        assert_eq!(player.advance(&flat, 0.5), Some(0.0));
+    }
+
+    #[test]
+    fn a_looping_pass_lasts_the_duration_and_the_gap_in_both_directions() {
+        let ir = closing_ir();
+        let mut player = played(&ir, true, 2.25);
+        assert_eq!(player.playhead(), 2.25);
+        assert_eq!(player.advance(&ir, 0.5), Some(0.25));
+        assert_eq!(player.playhead(), 0.25);
+        // A step longer than the gap, over all of it.
+        let mut player = played(&ir, true, 1.875);
+        assert_eq!(player.advance(&ir, 1.0), Some(0.375));
+        assert_eq!(player.playhead(), 0.375);
+
+        let mut back = MotionPlayer::new(&ir, 0, true, -1.0).expect("motion");
+        assert_eq!(back.playhead(), 2.0);
+        assert_eq!(back.advance(&ir, 1.0), None);
+        assert_eq!(back.advance(&ir, 1.25), Some(0.25));
+        assert_eq!(back.playhead(), 2.25);
+        close(&values(&ir, &back)[..1], &[4.0]);
+
+        let once = played(&ir, false, 2.25);
+        assert_eq!((once.playhead(), once.is_finished()), (2.0, true));
+        let mut once = MotionPlayer::new(&ir, 0, false, 1.0).expect("motion");
+        assert_eq!(once.advance(&ir, 2.25), Some(0.25));
+    }
+
+    #[test]
+    fn a_held_or_detached_looping_player_keeps_the_whole_pass() {
+        let ir = closing_ir();
+        let first = [0.0, 1.0, 6.0, 1.0, 7.0, 0.0, 1.0];
+        let mut held = played(&ir, true, 2.75);
+        held.hold_end(&ir);
+        assert_eq!(held.playhead(), 2.5);
+        close(&values(&ir, &held), &first);
+
+        let mut detached = played(&ir, true, 0.5);
+        detached.detach_at(&ir, 1.0);
+        assert_eq!(detached.advance(&ir, 10.0), Some(8.5));
+        assert_eq!((detached.playhead(), detached.is_finished()), (2.5, true));
+        close(&values(&ir, &detached), &first);
+
+        // No handover starts inside the gap.
+        assert_eq!(played(&ir, true, 1.75).crossing(&ir, 0.5, 2.125), None);
+
+        // A still picture stops at the duration.
+        let mut sought = played(&ir, true, 0.5);
+        sought.seek(&ir, 9.0);
+        assert_eq!(sought.playhead(), 2.0);
+        close(&values(&ir, &sought)[..1], &[8.0]);
+    }
+
+    #[test]
+    fn closing_stays_finite_and_falls_back_on_an_unusable_range() {
+        let keys = [key(0.0, -3e38, 0.0, 0.0), key(1.0, 3e38, 0.0, 0.0)];
+        let param = |minimum, maximum| Parameter { id: "A".into(), minimum, maximum, default: 0.0 };
+        for repeat in [None, Some(param(0.0, 0.0)), Some(param(f32::MIN, f32::MAX)), Some(param(-30.0, 30.0))] {
+            for t in [1.25, 1.5, 2.0] {
+                let v = sample_closing(&keys, t, 2.0, repeat.as_ref()).unwrap();
+                assert!(v.is_finite(), "{repeat:?} at {t}: {v}");
+            }
+        }
+        // No usable range: straight across, 4 to 0.
+        let keys = [key(0.0, 0.0, 0.0, 0.0), key(1.0, 4.0, 0.0, 0.0)];
+        for range in [param(0.0, 0.0), param(f32::NAN, 1.0), param(1.0, -1.0)] {
+            assert_eq!(sample_closing(&keys, 1.5, 2.0, Some(&range)), Some(2.0));
+        }
+        // Only the final segment decides: stepped, then linear, still closes.
+        let mut steps = [key(0.0, 0.0, 0.0, 0.0), key(0.5, 2.0, 4.0, 0.0), key(1.0, 4.0, 4.0, 4.0)];
+        steps[0].stepped = true;
+        assert_eq!(sample_closing(&steps, 1.5, 2.0, None), Some(2.0));
+        // The short way can also be downwards: 4 back to 0, not up to 60.
+        assert_eq!(sample_closing(&keys, 1.5, 2.0, Some(&param(-30.0, 30.0))), Some(2.0));
+        assert_eq!(sample_closing(&[], 1.5, 2.0, None), None);
     }
 
     #[test]
