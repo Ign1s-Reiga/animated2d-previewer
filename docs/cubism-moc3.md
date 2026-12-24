@@ -558,7 +558,11 @@ draw order; section 83 equals the number of art meshes in the group's subtree,
 and sections 84 and 85 the range of the keyform draw orders of its direct
 objects (all 24 groups). Rendered, the grouped order differs from the flat one
 in most sampled poses, and a hand that the flat order painted behind the body
-is in front.
+is in front. The numbers fit too: one leg's part is keyed 238 or 232 by a parameter
+whose name ends in `Layer`, the other leg's meshes lie in the root at 234, and
+motions switch the value while the legs cross. Only a part placed by its own
+order (section 58) among the root's meshes makes that switch do anything; the
+leg's own meshes stay at 238 to 254 throughout.
 
 *Inferred*: that list position, ascending, is what the manual's palette order
 becomes in the file (it matches the flat case, verified above); that a part's
