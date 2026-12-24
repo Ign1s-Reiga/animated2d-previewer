@@ -111,9 +111,9 @@ impl TrackEntry {
             }
         }
         if forward {
-            (a >= duration).then(|| (start, (a - duration) / self.speed))
+            (a >= duration).then_some((start, (a - duration) / self.speed))
         } else {
-            (a <= 0.0).then(|| (start, a / self.speed))
+            (a <= 0.0).then_some((start, a / self.speed))
         }
     }
 
