@@ -184,7 +184,7 @@ fn a_real_model_yields_meshes_whose_triangles_are_all_in_range() {
         assert_eq!(points.len(), d.vertex_count(), "{} poses to the wrong number of points", d.id);
     }
     let mut list = a2d_core::RenderList::new();
-    a2d_cubism::CubismEmit::emit(&moc.model, &pose, a2d_core::TextureId(0), &mut list);
+    a2d_cubism::CubismEmit::emit(&moc.model, &pose, &mut list);
     assert!(!list.meshes().is_empty(), "a posed model should emit something to draw");
     assert!(list.meshes().len() <= moc.drawables.len() - empty);
     // A sanity ceiling, not a format property: a few placeholder meshes are

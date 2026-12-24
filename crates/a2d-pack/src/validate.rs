@@ -8,6 +8,7 @@ use a2d_core::ir::ids::BoneId;
 use a2d_core::ir::spine::{AttachmentKind, PathConstraint, SpineIr, Timeline};
 use a2d_core::{Degradation, LoadReport};
 
+use crate::manifest::TextureEntry;
 use crate::package::TextureFile;
 
 /// Runs every Spine-side check against a decoded package.
@@ -383,10 +384,23 @@ fn check_timeline_targets(ir: &SpineIr, animation: &str, timeline: &Timeline, re
 /// so what is left here is what a package can be *coherently* missing: a
 /// texture page with no file, a model with nothing to draw, and the tracks a
 /// drawable needs to be posed at all.
-pub fn validate_cubism(ir: &CubismIr, format_version: u32, textures: &[TextureFile], report: &mut LoadReport) {
-    for entry in ir.drawables.iter().map(|d| d.texture).collect::<std::collections::BTreeSet<_>>() {
-        if textures.get(entry as usize).is_none() {
-            report.warn(Degradation::MissingReference { kind: "texture page".into(), name: format!("page {entry}") });
+pub fn validate_cubism(
+    ir: &CubismIr,
+    format_version: u32,
+    pages: &[TextureEntry],
+    textures: &[TextureFile],
+    report: &mut LoadReport,
+) {
+    // `textures` holds only the files that were found, so a page is matched to
+    // its file by name, never by position.
+    for page in pages {
+        if !textures.iter().any(|t| t.file == page.file) {
+            report.warn(Degradation::MissingReference { kind: "texture page".into(), name: page.file.clone() });
+        }
+    }
+    for index in ir.drawables.iter().map(|d| d.texture).collect::<std::collections::BTreeSet<_>>() {
+        if index as usize >= pages.len() {
+            report.warn(Degradation::MissingReference { kind: "texture page".into(), name: format!("page {index}") });
         }
     }
     if ir.drawables.is_empty() {
@@ -1028,12 +1042,46 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_cubism_page_is_named_by_its_manifest_entry() {
+        use a2d_core::ir::cubism::{CubismIr, Drawable};
+        let drawable = |texture| Drawable {
+            id: String::new(),
+            parent_deformer: None,
+            uvs: vec![],
+            indices: vec![],
+            keyform_begin: 0,
+            keyform_count: 0,
+            keyform_binding: 0,
+            masks: vec![],
+            flags: 0,
+            part: None,
+            texture,
+        };
+        let ir =
+            CubismIr { drawables: vec![drawable(0), drawable(1), drawable(2), drawable(7)], ..CubismIr::default() };
+        let page = |file: &str| TextureEntry { file: file.into(), size: None, premultiplied_alpha: false };
+        // The first page's file is missing, so the found files hold one entry.
+        let found = [TextureFile { file: "b.png".into(), bytes: vec![] }];
+        let mut report = LoadReport::new();
+        validate_cubism(&ir, crate::FORMAT_VERSION, &[page("a.png"), page("b.png")], &found, &mut report);
+        let pages: Vec<&str> = report
+            .warnings()
+            .iter()
+            .filter_map(|w| match w {
+                Degradation::MissingReference { kind, name } if kind == "texture page" => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pages, ["a.png", "page 2", "page 7"]);
+    }
+
+    #[test]
     fn a_hit_area_naming_a_missing_drawable_is_reported() {
         use a2d_core::ir::cubism::{CubismIr, HitArea, HitPrecision};
         let area = |drawable| HitArea { name: "Head".into(), drawable, precision: HitPrecision::BoundingBox };
         let mut ir = CubismIr { hit_areas: vec![area(3)], ..CubismIr::default() };
         let mut report = LoadReport::new();
-        validate_cubism(&ir, crate::FORMAT_VERSION, &[], &mut report);
+        validate_cubism(&ir, crate::FORMAT_VERSION, &[], &[], &mut report);
         assert!(
             report.warnings().iter().any(|w| matches!(w, Degradation::MissingReference { kind, name }
                 if kind == "hit area drawable" && name.contains("Head") && name.contains('3'))),
@@ -1042,7 +1090,7 @@ mod tests {
         // In range: no such finding.
         ir.hit_areas = vec![];
         let mut clean = LoadReport::new();
-        validate_cubism(&ir, crate::FORMAT_VERSION, &[], &mut clean);
+        validate_cubism(&ir, crate::FORMAT_VERSION, &[], &[], &mut clean);
         assert!(!clean.to_string().contains("hit area"), "{clean}");
     }
 
@@ -1066,7 +1114,7 @@ mod tests {
             ..CubismIr::default()
         };
         let mut report = LoadReport::new();
-        validate_cubism(&ir, crate::FORMAT_VERSION, &[], &mut report);
+        validate_cubism(&ir, crate::FORMAT_VERSION, &[], &[], &mut report);
         let hits: Vec<String> = report
             .warnings()
             .iter()
@@ -1097,7 +1145,7 @@ mod tests {
         };
         let notes = |ir: &CubismIr| {
             let mut report = LoadReport::new();
-            validate_cubism(ir, crate::FORMAT_VERSION, &[], &mut report);
+            validate_cubism(ir, crate::FORMAT_VERSION, &[], &[], &mut report);
             report.warnings().iter().map(|w| w.to_string()).filter(|w| w.contains("ParamSpin")).collect::<Vec<_>>()
         };
         // The source does not mark it: clamped, and said once however many motions show it.

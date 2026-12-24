@@ -74,15 +74,15 @@ impl Harness {
     }
 
     fn from_loaded(gpu: GpuContext, loaded: (GenericCubismModel, a2d_pack::Package)) -> Harness {
-        let (mut model, package) = loaded;
+        let (model, package) = loaded;
         let mut renderer = Renderer::new(gpu.clone());
-        let entry = &package.manifest.textures[0];
-        let file = package.textures.iter().find(|t| t.file == entry.file).expect("page should be present");
-        let id = renderer
-            .textures_mut()
-            .upload_png(&gpu, &entry.file, &file.bytes, entry.premultiplied_alpha, SamplerConfig::default())
-            .expect("page should upload");
-        model.set_texture(id);
+        for entry in &package.manifest.textures {
+            let file = package.textures.iter().find(|t| t.file == entry.file).expect("page should be present");
+            renderer
+                .textures_mut()
+                .upload_png(&gpu, &entry.file, &file.bytes, entry.premultiplied_alpha, SamplerConfig::default())
+                .expect("page should upload");
+        }
 
         let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
         let viewport = Viewport::new(SIZE, SIZE);
@@ -372,5 +372,148 @@ fn a_mirrored_model_renders_as_the_horizontally_flipped_image() {
         // edge pixels may differ; the bulk must agree.
         assert!(diff.differing_pixels * 100 < diff.total_pixels, "t={time}: {diff}");
         assert!(coverage(&b) > 0.02, "t={time}: the mirrored model drew nothing");
+    }
+}
+
+// ---- several texture pages -------------------------------------------------
+//
+// The two quads of the draw-order fixture, A on page 0 and B on page 1, each
+// page one colour of its own, exported through `preview -o` as a user would.
+
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const YELLOW: [u8; 4] = [255, 255, 0, 255];
+const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+
+fn two_page_package(b_page: u32, with_motion: bool) -> a2d_pack::Package {
+    let mut package = support::cubism_draw_order_package(vec![0, 1]);
+    let a2d_pack::package::PackageModel::Cubism(ir) = &mut package.model else { panic!("fixture is Cubism") };
+    ir.drawables[1].texture = b_page;
+    if !with_motion {
+        ir.motions.clear();
+    }
+    package.manifest.textures.clear();
+    package.textures.clear();
+    for (file, colour) in [("texture_00.png", GREEN), ("texture_01.png", YELLOW)] {
+        package.manifest.textures.push(a2d_pack::TextureEntry {
+            file: file.into(),
+            size: Some([4, 4]),
+            premultiplied_alpha: false,
+        });
+        let image = Rgba8Image::solid(4, 4, colour);
+        let bytes = a2d_render::encode_png(&image).expect("the page should encode");
+        package.textures.push(a2d_pack::TextureFile { file: file.into(), bytes });
+    }
+    package
+}
+
+/// Writes the package (without the files named in `lose`), runs `preview -o`,
+/// and returns what A alone and B alone look like in every frame, and the text
+/// printed.
+fn export_pages(package: a2d_pack::Package, lose: &[&str], label: &str) -> (Vec<[[u8; 4]; 2]>, String) {
+    let dir = temp_dir(label);
+    let package_dir = dir.path().join("synthetic.a2dpack");
+    package.write_to(&package_dir).expect("package should write");
+    for file in lose {
+        std::fs::remove_file(package_dir.join("textures").join(file)).expect("page should be there");
+    }
+    let frames = dir.path().join("frames");
+    let mut out = Vec::new();
+    let result = a2d_cli::preview(&mut out, &package_dir, Some(&frames), a2d_cli::ViewerFlags::default());
+    let text = String::from_utf8_lossy(&out).into_owned();
+    result.unwrap_or_else(|e| panic!("preview -o failed: {e}\n{text}"));
+    let names: Vec<String> = if package.model.as_cubism().is_some_and(|ir| ir.motions.is_empty()) {
+        vec!["pose.png".into()]
+    } else {
+        TIMESTAMPS.iter().map(|t| format!("frame_{t:.2}.png")).collect()
+    };
+    let pixels = names
+        .iter()
+        .map(|name| {
+            let bytes = std::fs::read(frames.join(name)).expect("frame should exist");
+            let image = a2d_render::decode_png(&bytes, name).expect("frame should decode");
+            // The canvas is centred; A alone is left of the overlap, B alone right.
+            [image.width * 3 / 10, image.width * 7 / 10].map(|x| {
+                let at = ((image.height / 2 * image.width + x) * 4) as usize;
+                [image.pixels[at], image.pixels[at + 1], image.pixels[at + 2], image.pixels[at + 3]]
+            })
+        })
+        .collect();
+    (pixels, text)
+}
+
+#[test]
+fn each_drawable_is_drawn_from_its_own_page() {
+    if gpu().is_none() {
+        return;
+    }
+    for (with_motion, label) in [(true, "pages-motion"), (false, "pages-rest")] {
+        let (frames, text) = export_pages(two_page_package(1, with_motion), &[], label);
+        assert!(frames.iter().all(|f| *f == [GREEN, YELLOW]), "{frames:?}\n{text}");
+        assert!(!text.contains("placeholder"), "{text}");
+    }
+}
+
+#[test]
+fn a_missing_first_page_leaves_the_second_in_its_slot() {
+    if gpu().is_none() {
+        return;
+    }
+    for (with_motion, label) in [(true, "lost-motion"), (false, "lost-rest")] {
+        let (frames, text) = export_pages(two_page_package(1, with_motion), &["texture_00.png"], label);
+        assert!(frames.iter().all(|f| *f == [MAGENTA, YELLOW]), "{frames:?}\n{text}");
+        assert_eq!(text.matches("a placeholder is drawn instead").count(), 1, "one page, one note: {text}");
+    }
+}
+
+#[test]
+fn a_page_index_beyond_the_list_is_reported_and_drawn_with_the_placeholder() {
+    if gpu().is_none() {
+        return;
+    }
+    for (index, with_motion, label) in [(u32::MAX, true, "beyond-motion"), (2, false, "beyond-rest")] {
+        let (frames, text) = export_pages(two_page_package(index, with_motion), &[], label);
+        assert!(frames.iter().all(|f| *f == [GREEN, MAGENTA]), "{frames:?}\n{text}");
+        let said = "1 drawable(s) name a texture page beyond the 2 listed";
+        assert_eq!(text.matches(said).count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn switching_models_replaces_the_pages_and_the_placeholder() {
+    let Some(gpu) = gpu() else { return };
+    let loaded = |package: a2d_pack::Package| {
+        let ir = package.model.as_cubism().cloned().expect("fixture is a Cubism model");
+        let pages = package
+            .textures
+            .iter()
+            .map(|t| {
+                let image = a2d_render::decode_png(&t.bytes, &t.file).expect("page should decode");
+                (t.file.clone(), Some(image), false, SamplerConfig::default())
+            })
+            .collect();
+        let model = Box::new(GenericCubismModel::load(ir, "synthetic"));
+        a2d_desktop::LoadedModel::from_parts(std::path::Path::new("synthetic"), model, pages, &mut Default::default())
+    };
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let viewport = Viewport::new(SIZE, SIZE);
+    // One blue page, so B's page 1 is the placeholder and nothing green may survive the switch.
+    let mut one_page = two_page_package(1, true);
+    one_page.textures.truncate(1);
+    one_page.textures[0].bytes =
+        a2d_render::encode_png(&Rgba8Image::solid(4, 4, BLUE)).expect("the page should encode");
+    let models = vec![loaded(two_page_package(1, true)), loaded(one_page)];
+    let mut viewer = a2d_desktop::Viewer::new(gpu.clone(), models).expect("viewer");
+    viewer.pose_at("idle", 0.0).expect("idle should exist");
+    let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO);
+    for (model, a, b) in [(0, GREEN, YELLOW), (1, BLUE, MAGENTA), (0, GREEN, YELLOW)] {
+        viewer.set_active(model).expect("switch");
+        viewer.pose_at("idle", 0.0).expect("idle should exist");
+        viewer.render(target.view(), target.format(), viewport, camera, false).expect("render");
+        let image = target.read_pixels(&gpu).expect("read-back");
+        let at = |x: u32| {
+            let at = ((SIZE / 2 * SIZE + x) * 4) as usize;
+            image.pixels[at..at + 4].to_vec()
+        };
+        assert_eq!((at(SIZE * 3 / 10), at(SIZE * 7 / 10)), (a.to_vec(), b.to_vec()), "model {model}");
     }
 }

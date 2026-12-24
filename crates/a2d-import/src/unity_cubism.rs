@@ -363,8 +363,49 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
     // Texture pages. Unity stores these block-compressed, so they are decoded
     // and re-encoded as PNG: a package holds pages the viewer can read without
     // knowing anything about Unity's formats.
-    for (index, texture) in a2d_unity::read_textures(&file)?.into_iter().enumerate() {
-        let name = format!("{}.png", sanitize(&texture.name, index));
+    add_pages(&mut package, a2d_unity::read_textures(&file)?, report)?;
+
+    record_warnings(&mut package, report);
+    Ok(package)
+}
+
+/// Writes a bundle's textures into `package` as its pages.
+///
+/// Drawables name pages by number, but a bundle stores its textures in object
+/// order. With several pages they are sorted by the number in `texture_NN`;
+/// when the names do not count from 0 without a gap, object order is kept and
+/// reported.
+fn add_pages(
+    package: &mut Package,
+    mut textures: Vec<a2d_unity::Texture>,
+    report: &mut LoadReport,
+) -> Result<(), DecodeError> {
+    if textures.len() > 1 {
+        let number = |name: &str| {
+            let digits = name.strip_prefix("texture_")?;
+            digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<u32>().ok()).flatten()
+        };
+        let numbers: Option<std::collections::HashSet<u32>> = textures.iter().map(|t| number(&t.name)).collect();
+        // All different and all below the count: exactly 0, 1, 2 and so on. With a
+        // gap, a page would land in a slot other than its own number.
+        if numbers.is_some_and(|n| n.len() == textures.len() && n.iter().all(|i| (*i as usize) < textures.len())) {
+            textures.sort_by_key(|t| number(&t.name));
+        } else {
+            report.warn(Degradation::Note(
+                "the texture names do not number the pages from 0 without a gap; \
+                 they are kept in bundle order, which is unconfirmed"
+                    .into(),
+            ));
+        }
+    }
+    let mut names: Vec<String> = textures.iter().enumerate().map(|(i, t)| sanitize(&t.name, i)).collect();
+    let distinct: std::collections::HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    if distinct.len() < names.len() {
+        // A page is looked up by its file name, so sharing one shows the wrong image.
+        names = (0..names.len()).map(|i| format!("texture_{i:02}")).collect();
+    }
+    for (texture, name) in textures.into_iter().zip(names) {
+        let name = format!("{name}.png");
         let png = encode_png(texture.width, texture.height, &texture.rgba, &name)?;
         package.manifest.textures.push(PackTextureEntry {
             file: name.clone(),
@@ -377,9 +418,7 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
     if package.textures.is_empty() {
         report.warn(Degradation::MissingReference { kind: "texture".into(), name: "any Texture2D".into() });
     }
-
-    record_warnings(&mut package, report);
-    Ok(package)
+    Ok(())
 }
 
 /// The default motion and handovers of a bundle, found without assembling a
@@ -945,7 +984,7 @@ mod tests {
         // Validation derives the same note once, so import then validate shows it once.
         let a2d_pack::PackageModel::Cubism(ir) = &package.model else { panic!("cubism package expected") };
         let mut validated = LoadReport::new();
-        a2d_pack::validate::validate_cubism(ir, a2d_pack::FORMAT_VERSION, &[], &mut validated);
+        a2d_pack::validate::validate_cubism(ir, a2d_pack::FORMAT_VERSION, &[], &[], &mut validated);
         let repeats = validated.warnings().iter().filter(|w| w.to_string().contains("repeating")).count();
         assert_eq!(repeats, 1);
     }
@@ -980,7 +1019,7 @@ mod tests {
         assert!(package.manifest.import_warnings.is_empty(), "{:?}", package.manifest.import_warnings);
         let a2d_pack::PackageModel::Cubism(ir) = &package.model else { panic!("cubism package expected") };
         let mut validated = LoadReport::new();
-        a2d_pack::validate::validate_cubism(ir, a2d_pack::FORMAT_VERSION, &[], &mut validated);
+        a2d_pack::validate::validate_cubism(ir, a2d_pack::FORMAT_VERSION, &[], &[], &mut validated);
         let notes = validated.warnings().iter().filter(|w| w.to_string().contains("does not mark it")).count();
         assert_eq!(notes, 1);
 
@@ -1131,6 +1170,41 @@ mod tests {
         assert_eq!(package.manifest.import_notes, vec!["kept".to_string()]);
         assert!(package.manifest.import_warnings.is_empty(), "{:?}", package.manifest.import_warnings);
         assert!(package.encode_model().is_ok());
+    }
+
+    #[test]
+    fn several_pages_are_sorted_by_their_number_or_reported_as_unconfirmed() {
+        let order = |names: &[&str]| {
+            let textures = names
+                .iter()
+                .map(|n| a2d_unity::Texture {
+                    name: (*n).into(),
+                    width: 1,
+                    height: 1,
+                    format: a2d_unity::TextureFormat::Rgba32,
+                    rgba: vec![0; 4],
+                })
+                .collect();
+            let mut package = cubism_package(Vec::new());
+            let mut report = LoadReport::new();
+            add_pages(&mut package, textures, &mut report).expect("pages should encode");
+            let files: Vec<String> = package.manifest.textures.iter().map(|t| t.file.clone()).collect();
+            (files, report.to_string().contains("unconfirmed"))
+        };
+        let sorted = |files: &[&str]| files.iter().map(|f| format!("{f}.png")).collect::<Vec<_>>();
+        assert_eq!(order(&["texture_01", "texture_00"]), (sorted(&["texture_00", "texture_01"]), false));
+        // By number, not by text.
+        let mixed = ["texture_02", "texture_1", "texture_0"];
+        assert_eq!(order(&mixed), (sorted(&["texture_0", "texture_1", "texture_02"]), false));
+        // A gap or a start other than 0 would put a page in another page's slot.
+        assert_eq!(order(&["texture_02", "texture_00"]), (sorted(&["texture_02", "texture_00"]), true));
+        assert_eq!(order(&["texture_02", "texture_01"]), (sorted(&["texture_02", "texture_01"]), true));
+        assert_eq!(order(&["texture_01", "body"]), (sorted(&["texture_01", "body"]), true));
+        assert_eq!(order(&["texture_01", "texture_1"]), (sorted(&["texture_01", "texture_1"]), true));
+        // Names that become one file name would make every such page show the first.
+        assert_eq!(order(&["Body", "body", "x"]), (sorted(&["texture_00", "texture_01", "texture_02"]), true));
+        // One page is left alone whatever it is called.
+        assert_eq!(order(&["body"]), (sorted(&["body"]), false));
     }
 
     #[test]

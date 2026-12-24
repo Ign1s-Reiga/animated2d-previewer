@@ -288,9 +288,13 @@ impl Package {
             PackageModel::Spine(ir) => {
                 crate::validate::validate_spine(ir, self.manifest.format_version, &self.textures, &mut findings)
             }
-            PackageModel::Cubism(ir) => {
-                crate::validate::validate_cubism(ir, self.manifest.format_version, &self.textures, &mut findings)
-            }
+            PackageModel::Cubism(ir) => crate::validate::validate_cubism(
+                ir,
+                self.manifest.format_version,
+                &self.manifest.textures,
+                &self.textures,
+                &mut findings,
+            ),
         }
         let derived: Vec<String> = findings.warnings().iter().map(|w| w.to_string()).collect();
 
