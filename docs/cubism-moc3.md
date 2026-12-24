@@ -91,7 +91,7 @@ Draw-order groups, sections 81 to 88, sit beside it. Per group (count slot 18):
 |---|---|
 | 81 | group object begin (into the flat object arrays) |
 | 82 | group object count |
-| 83 | group total object count (counting nested groups) |
+| 83 | art meshes in the group's subtree (part objects not counted; seen on the grouped model) |
 | 84 | group maximum draw order |
 | 85 | group minimum draw order |
 

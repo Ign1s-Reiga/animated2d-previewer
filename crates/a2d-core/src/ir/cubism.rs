@@ -419,6 +419,10 @@ pub struct CubismIr {
     pub hit_areas: Vec<HitArea>,
 }
 
+/// How many parameters of one keyform binding are blended at once; see
+/// [`CubismIr::blend_degradations`].
+pub const MAX_BLEND_AXES: usize = 16;
+
 /// One draw-order group: its objects in list order, which settles ties (the
 /// earlier one is painted first).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -833,6 +837,25 @@ struct RepeatEvidence {
 }
 
 impl CubismIr {
+    /// Says when posing can be inexact: a binding over more than
+    /// [`MAX_BLEND_AXES`] parameters with two or more keys blends that many of
+    /// those lying between keys and snaps the rest to the nearer key.
+    pub fn blend_degradations(&self) -> Vec<crate::Degradation> {
+        let keyed = |axis: &u32| self.parameter_bindings.get(*axis as usize).is_some_and(|p| p.keys.len() > 1);
+        let wide = self
+            .keyform_bindings
+            .iter()
+            .filter(|b| b.axes.iter().filter(|a| keyed(a)).nth(MAX_BLEND_AXES).is_some())
+            .count();
+        if wide == 0 {
+            return Vec::new();
+        }
+        vec![crate::Degradation::Note(format!(
+            "{wide} keyform binding(s) span more than {MAX_BLEND_AXES} keyed parameters: when more than that many \
+             lie between keys, the rest snap to their nearest key"
+        ))]
+    }
+
     /// The first reason [`CubismIr::draw_groups`] cannot be painted from, or
     /// `None` when it can (an empty list is the flat case). Every drawable must
     /// be listed exactly once, every group but the root opened exactly once and
@@ -844,6 +867,16 @@ impl CubismIr {
         }
         let mut listed = vec![false; drawables];
         let mut opened = vec![false; groups];
+        // Once per binding: many groups can share one with a great many axes.
+        let grids: Vec<usize> = self
+            .keyform_bindings
+            .iter()
+            .map(|b| {
+                b.axes.iter().fold(1usize, |n, axis| {
+                    n.saturating_mul(self.parameter_bindings.get(*axis as usize).map_or(0, |p| p.keys.len()))
+                })
+            })
+            .collect();
         for object in self.draw_groups.iter().flat_map(|g| &g.objects) {
             match object {
                 DrawOrderObject::Drawable(i) => match listed.get_mut(*i as usize) {
@@ -858,12 +891,9 @@ impl CubismIr {
                         Some(true) => return Some(format!("group {group} is opened more than once")),
                         Some(slot) => *slot = true,
                     }
-                    let Some(binding) = self.keyform_bindings.get(*binding as usize) else {
+                    let Some(&grid) = grids.get(*binding as usize) else {
                         return Some(format!("group {group} names a keyform binding the model lacks"));
                     };
-                    let grid = binding.axes.iter().fold(1usize, |n, axis| {
-                        n.saturating_mul(self.parameter_bindings.get(*axis as usize).map_or(0, |b| b.keys.len()))
-                    });
                     if grid != draw_orders.len() {
                         return Some(format!(
                             "group {group} has {} draw orders but its parameters imply {grid}",

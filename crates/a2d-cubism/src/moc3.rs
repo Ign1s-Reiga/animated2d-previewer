@@ -196,7 +196,7 @@ mod section {
     /// groups, and the largest and smallest draw order among its drawables.
     pub const DRAW_GROUP_OBJECT_BEGIN: usize = 81;
     pub const DRAW_GROUP_OBJECT_COUNT: usize = 82;
-    /// Not read: it equals the direct count whenever nothing is nested.
+    /// Not read: the art meshes in the group's subtree, part objects excluded.
     #[allow(dead_code)]
     pub const DRAW_GROUP_TOTAL_OBJECT_COUNT: usize = 83;
     /// Not read; recorded because on every real model they equal the maximum
@@ -466,7 +466,7 @@ impl Moc3 {
         let drawable_keyform_draw_orders = if drawable_keyform_count == 0 {
             Vec::new()
         } else if section_offset(&sections, section::DRAWABLE_KEYFORM_DRAW_ORDER, "drawable draw order").is_err() {
-            notes.push("no drawable draw-order track; drawables are painted in object-list order".to_string());
+            notes.push("no drawable draw-order track; every drawable takes the default draw order 500".to_string());
             Vec::new()
         } else {
             let values = read_floats(
@@ -1680,6 +1680,9 @@ fn read_draw_groups(
     // Ranges that add up to the table bound what is built below; overlaps and
     // gaps that cancel out show up as repeated or missing entries.
     let held: u64 = groups.iter().map(|g| u64::from(g.1)).sum();
+    if groups.is_empty() {
+        return Err("there are no groups".to_string());
+    }
     if held != objects.len() as u64 {
         return Err(format!("{} groups hold {held} objects, the table has {}", groups.len(), objects.len()));
     }
@@ -1687,7 +1690,8 @@ fn read_draw_groups(
         let base = section_offset(sections, section, "part draw order").map_err(|e| e.to_string())?;
         u32_at(bytes, base + at * 4).map_err(|e| e.to_string())
     };
-    // Parts may not share keyforms, so what is copied cannot exceed the total.
+    // Parts may share keyforms, but the copies together may not exceed the
+    // declared total, which bounds what is allocated.
     let mut copied = 0u64;
     let mut part_orders = |part: u32| -> Result<(u32, Vec<f32>), String> {
         if part >= counts.parts {
@@ -1698,9 +1702,17 @@ fn read_draw_groups(
         let begin = word(section::PART_KEYFORM_BEGIN, part)?;
         let size = word(section::PART_KEYFORM_COUNT, part)?;
         copied += u64::from(size);
-        let end = u64::from(begin) + u64::from(size);
-        if end > u64::from(total) || copied > u64::from(total) || total as usize > bytes.len() / 4 {
+        if total as usize > bytes.len() / 4 {
+            return Err(format!("the count table declares {total} part keyforms, more than the file could hold"));
+        }
+        if u64::from(begin) + u64::from(size) > u64::from(total) {
             return Err(format!("part {part} keyforms reach past the {total} the count table declares"));
+        }
+        if copied > u64::from(total) {
+            return Err(format!(
+                "parts share keyforms: {copied} are used by part {part}, more than the {total} the count table \
+                 declares"
+            ));
         }
         let values = (begin..begin + size)
             .map(|k| word(section::PART_DRAW_ORDER, k as usize).map(f32::from_bits))
@@ -2176,8 +2188,9 @@ pub mod testing {
             offsets[section::PARAMETER_KEYS] = place(&mut body, &key_bytes);
 
             // One keyform binding naming those parameter bindings, in order.
-            offsets[section::KEYFORM_BINDING_BEGIN] = place(&mut body, &u32_array(&[0]));
-            offsets[section::KEYFORM_BINDING_COUNT] = place(&mut body, &u32_array(&[param_bindings as u32]));
+            // Binding 1 has no axes, for a part to be bound to.
+            offsets[section::KEYFORM_BINDING_BEGIN] = place(&mut body, &u32_array(&[0, param_bindings as u32]));
+            offsets[section::KEYFORM_BINDING_COUNT] = place(&mut body, &u32_array(&[param_bindings as u32, 0]));
             let refs: Vec<u32> = (0..param_bindings as u32).collect();
             offsets[section::PARAMETER_BINDING_REFS] = place(&mut body, &u32_array(&refs));
 
@@ -2381,7 +2394,7 @@ pub mod testing {
             counts[count::KEYFORM_POSITION_FLOATS] = (warp_floats + draw_floats) as u32;
             counts[count::PARAMETER_BINDINGS] = param_bindings as u32;
             counts[count::PARAMETER_KEYS] = all_keys.len() as u32;
-            counts[count::KEYFORM_BINDINGS] = 1;
+            counts[count::KEYFORM_BINDINGS] = 2;
             counts[count::PARAMETER_BINDING_REFS] = param_bindings as u32;
             counts[count::UV_FLOATS] = (verts.iter().sum::<usize>() * 2) as u32;
             counts[count::INDICES] = idxs.iter().sum::<usize>() as u32;
@@ -2665,7 +2678,7 @@ pub(crate) mod tests {
         // Part objects are (1, part, group opened); groups are (begin, count).
         type Case = (&'static str, Vec<(u32, u32, u32)>, Vec<(u32, u32)>, &'static str);
         let art = |i: u32| (0, i, NONE);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             (
                 "cycle cut off from the root",
                 vec![art(0), art(1), art(2), (1, 0, 2), (1, 1, 1)],
@@ -2680,6 +2693,7 @@ pub(crate) mod tests {
             ("group", vec![(1, 0, 9), art(0), art(1), art(2)], vec![(0, 3), (3, 1)], "names group 9"),
             ("part", vec![(1, 5, 1), art(0), art(1), art(2)], vec![(0, 3), (3, 1)], "names part 5"),
             ("range", vec![(1, 0, 1), art(0), art(1), art(2)], vec![(0, 3), (9, 1)], "spans past"),
+            ("nothing", vec![], vec![], "there are no groups"),
         ];
         for (name, objects, groups, text) in cases {
             let moc = with_shape(&objects, &groups);
@@ -2719,6 +2733,50 @@ pub(crate) mod tests {
             let moc = Moc3::parse(&bytes).expect("a bad part table is not fatal");
             assert!(moc.draw_groups.is_empty(), "{name}");
             assert!(moc.notes.iter().any(|n| n.contains(text)), "{name}: {:?}", moc.notes);
+        }
+    }
+
+    #[test]
+    fn each_part_is_read_and_posed_from_its_own_keyforms_and_binding() {
+        let mut bytes = Builder::new()
+            .drawables(3)
+            .group_shape(&[(1, 0, 1), (0, 0, NONE), (1, 1, 2), (0, 1, NONE), (0, 2, NONE)], &[(0, 3), (3, 1), (4, 1)])
+            .draw_orders(&[500.0; 9])
+            .part_draw_orders(&[400.0, 500.0, 700.0, 650.0])
+            .build();
+        // Part 1 has one keyform, on the binding with no axes.
+        patch_u32(&mut bytes, section::PART_KEYFORM_BINDING, 1, 1);
+        patch_u32(&mut bytes, section::PART_KEYFORM_COUNT, 1, 1);
+        let moc = Moc3::parse(&bytes).expect("fixture");
+        assert!(moc.notes.is_empty(), "{:?}", moc.notes);
+        let part = |at: usize| moc.draw_groups[0].objects[at].clone();
+        assert_eq!(part(0), DrawOrderObject::Group { group: 1, binding: 0, draw_orders: vec![400.0, 500.0, 700.0] });
+        assert_eq!(part(2), DrawOrderObject::Group { group: 2, binding: 1, draw_orders: vec![650.0] });
+
+        // Halfway between the keys 0 and 30: 600, not either neighbour.
+        let pose = moc.pose(&[15.0]);
+        assert_eq!(pose.group_draw_orders[1..], [600.0, 650.0]);
+        assert_eq!(crate::emit::paint_order(&moc, &pose), [0, 1, 2]);
+    }
+
+    #[test]
+    fn parts_may_share_keyforms_only_within_the_declared_total() {
+        let grouped = |total: u32| {
+            let mut bytes = Builder::new()
+                .drawables(2)
+                .group_shape(&[(1, 0, 1), (1, 1, 2), (0, 0, NONE), (0, 1, NONE)], &[(0, 2), (2, 1), (3, 1)])
+                .build();
+            patch_u32(&mut bytes, section::PART_KEYFORM_BEGIN, 1, 0);
+            patch_u32(&mut bytes, section::COUNTS, count::PART_KEYFORMS, total);
+            Moc3::parse(&bytes).expect("a bad part table is not fatal")
+        };
+        let shared = grouped(6);
+        assert!(shared.notes.is_empty(), "{:?}", shared.notes);
+        assert_eq!(shared.draw_groups.len(), 3);
+        for (total, text) in [(3, "parts share keyforms"), (u32::MAX, "more than the file could hold")] {
+            let moc = grouped(total);
+            assert!(moc.draw_groups.is_empty(), "{total}");
+            assert!(moc.notes.iter().any(|n| n.contains(text)), "{total}: {:?}", moc.notes);
         }
     }
 
@@ -3045,7 +3103,7 @@ pub(crate) mod tests {
         assert_eq!(moc.parameter_bindings[0].parameter, 0);
         assert_eq!(moc.parameter_bindings[0].keys, [-30.0, 0.0, 30.0]);
 
-        assert_eq!(moc.keyform_bindings.len(), 1);
+        assert_eq!(moc.keyform_bindings.len(), 2);
         assert_eq!(moc.keyform_bindings[0].axes, [0]);
 
         // The tree: a rotation at the root with the warp hanging off it.

@@ -61,8 +61,10 @@
 //!   then `group: u32, binding: u32, draw_orders: f32 seq`, so a version 11 body
 //!   is a prefix of a version 12 one. A version 11 or older model reads with no
 //!   groups and paints flat. The groups must pass
-//!   `CubismIr::draw_group_problem`. An older package from a grouped model is
-//!   told to re-import by [`crate::Package::validate`].
+//!   `CubismIr::draw_group_problem`. [`crate::Package::validate`] tells an older
+//!   package of a grouped model to re-import if it recorded the decoder's
+//!   warning; one written before that warning existed (format 4 or earlier, and
+//!   early format 5) cannot be told apart and gets no note.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
@@ -2541,10 +2543,23 @@ mod tests {
             package.manifest.import_warnings = vec![warning.to_string()];
             package.validate().to_string()
         };
-        let old = "draw-order groups of an unsupported shape (24 groups)";
-        assert!(notes(old, 11).contains("stored draw-order groups"));
-        assert!(!notes(old, crate::FORMAT_VERSION).contains("stored draw-order groups"));
-        assert!(!notes("something else", 11).contains("stored draw-order groups"));
+        // The wording old builds recorded, for a grouped model and a damaged list.
+        let old = |issues: &str| {
+            format!(
+                "draw-order groups of an unsupported shape ({issues}); parts are ignored and drawables are painted by \
+                 their own draw order, ties broken by their order in the object list"
+            )
+        };
+        let grouped = old("24 groups, 23 objects that are not art meshes, 23 objects with a self index");
+        let damaged = old("1 repeated entries, 1 drawables left out");
+        let text = notes(&grouped, 11);
+        assert!(text.contains("stored draw-order groups"), "{text}");
+        assert!(!text.contains("recorded at import"), "{text}");
+        for (warning, version) in [(&grouped, crate::FORMAT_VERSION), (&damaged, 11)] {
+            let text = notes(warning, version);
+            assert!(!text.contains("stored draw-order groups"), "{text}");
+            assert!(text.contains("recorded at import"), "{text}");
+        }
     }
 
     #[test]

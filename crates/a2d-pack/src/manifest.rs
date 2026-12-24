@@ -33,7 +33,8 @@ use serde::{Deserialize, Serialize};
 ///   spin; `validate` notes that case. Cubism is unchanged.
 /// * 11 -- Cubism `model.bin` gains its hit areas. Spine is unchanged.
 /// * 12 -- Cubism `model.bin` gains its draw-order groups; an older package of a
-///   grouped model paints flat, which `validate` notes. Spine is unchanged.
+///   grouped model paints flat, which `validate` notes if the import recorded
+///   it (not before late format 5). Spine is unchanged.
 pub const FORMAT_VERSION: u32 = 12;
 
 /// Which runtime family loads this package.

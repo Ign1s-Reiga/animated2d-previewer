@@ -13,7 +13,7 @@ use crate::moc3::{CubismIr, DrawOrderObject};
 /// where an unanimated drawable rests.
 const DEFAULT_DRAW_ORDER: i32 = 500;
 
-/// The drawables in the order they are painted, back to front.
+/// The paint order of a flat model, back to front.
 ///
 /// `draw_orders` holds each drawable's blended draw order; `tie_order` is the
 /// model's draw-order object list, naming drawables. Drawables sort ascending
@@ -27,16 +27,10 @@ const DEFAULT_DRAW_ORDER: i32 = 500;
 /// unlisted ones (ties between them fall to index order), so an empty list
 /// still animates; an entry naming no drawable, or repeating one, is ignored
 /// (the first position wins). The result is always a permutation of
-/// `0..draw_orders.len()`.
-pub fn paint_sequence(draw_orders: &[f32], tie_order: &[u32]) -> Vec<usize> {
-    paint_sequence_of(draw_orders.len(), draw_orders, tie_order)
-}
-
-/// [`paint_sequence`] for exactly `count` drawables, however many draw orders
-/// there are: a missing one rests at 500 and an extra one is ignored, so a
-/// pose that disagrees with the model in length neither panics nor drops
+/// `0..count`: a missing draw order rests at 500 and an extra one is ignored,
+/// so a pose that disagrees with the model in length neither panics nor drops
 /// drawables.
-pub fn paint_sequence_of(count: usize, draw_orders: &[f32], tie_order: &[u32]) -> Vec<usize> {
+fn paint_sequence_of(count: usize, draw_orders: &[f32], tie_order: &[u32]) -> Vec<usize> {
     let mut position = vec![u32::MAX; count];
     for (at, index) in tie_order.iter().enumerate() {
         if let Some(slot) = position.get_mut(*index as usize) {
@@ -70,7 +64,8 @@ fn rounded(order: Option<f32>) -> i32 {
 /// The paint order of a posed model, back to front: what both emitting and hit
 /// testing use.
 ///
-/// A flat model sorts as [`paint_sequence_of`]. With draw-order groups, each
+/// A flat model sorts its drawables by rounded draw order, ties by position in
+/// the model's object list. With draw-order groups, each
 /// group's objects sort by rounded draw order (a part's own for a grouped part),
 /// ties by list position, and a group is replaced in place by its own sorted
 /// objects. The result is always a permutation of the drawables, even for groups
@@ -249,6 +244,10 @@ impl CubismEmit for CubismIr {
 mod tests {
     use super::*;
     use crate::{CubismEval, Moc3};
+
+    fn paint_sequence(draw_orders: &[f32], tie_order: &[u32]) -> Vec<usize> {
+        paint_sequence_of(draw_orders.len(), draw_orders, tie_order)
+    }
 
     #[test]
     fn meshes_are_painted_in_the_sequence_the_model_names() {

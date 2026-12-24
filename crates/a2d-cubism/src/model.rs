@@ -837,6 +837,9 @@ impl AnimatedModel for GenericCubismModel {
         if let Some(problem) = self.moc.look.as_ref().and_then(|rig| rig.problem(&self.moc.parameters)) {
             report.warn(a2d_core::Degradation::Note(format!("look-at rig not applied: {problem}")));
         }
+        for degradation in self.moc.blend_degradations() {
+            report.warn(degradation);
+        }
         // Where the motions suggest a parameter repeats but the source says it
         // does not (or, with no stored flags, where one is inferred), name it so
         // a wrong call is visible.
