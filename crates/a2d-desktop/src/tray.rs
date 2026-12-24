@@ -227,14 +227,18 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_ticked_item_leaves_it_ticked() {
+    #[cfg(not(target_os = "macos"))] // menus need the main thread there
+    fn exactly_the_chosen_item_is_ticked_after_a_click() {
         let items: Vec<_> = (0..3).map(|i| CheckMenuItem::with_id(model_id(i), "m", true, i == 1, None)).collect();
         // On Windows an item reports its tick only once it is in a menu.
         let menu = Submenu::new("Model", true);
         items.iter().for_each(|item| menu.append(item).unwrap());
-        items[1].set_checked(false); // what the menu does on such a click
-        check_only(&items, 1);
-        assert_eq!(items.iter().map(CheckMenuItem::is_checked).collect::<Vec<_>>(), [false, true, false]);
+        // What the menu does on a click: on the ticked item, then on another.
+        for (clicked, tick, expected) in [(1, false, [false, true, false]), (2, true, [false, false, true])] {
+            items[clicked].set_checked(tick);
+            check_only(&items, clicked);
+            assert_eq!(items.iter().map(CheckMenuItem::is_checked).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
