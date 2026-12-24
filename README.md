@@ -176,8 +176,8 @@ animated2d preview  <package.a2dpack> -o <dir>  # 0.0 / 0.25 / 0.5 / 1.0 秒を 
 終了時に保存し、次回起動時に復元するもの:
 
 - ウィンドウの位置とサイズ、最前面・クリックスルー・カーソル追従の設定（すべてのモデル）
-- 選択中のモデルとアニメーション、拡大率、位置、左右反転（Spine のパッケージのみ。
-  Cubism のパッケージや直接開いた Unity バンドルは記憶しません）
+- 選択中のモデルと、キャラクターごとのアニメーション、拡大率、位置、左右反転（Spine と
+  Cubism のパッケージ。直接開いた Unity バンドルだけは記憶しません）
 
 保存先は、Windows では `%APPDATA%\animated2d\config.json`、
 macOS では `~/Library/Application Support/animated2d/config.json`、それ以外では

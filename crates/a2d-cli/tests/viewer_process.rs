@@ -187,6 +187,45 @@ fn a_cubism_package_opens_in_the_viewer_and_presents_frames() {
 }
 
 #[test]
+fn packages_of_both_families_are_remembered_and_reopened() {
+    // The opener is supplied by the CLI, so only a real run proves a remembered
+    // Cubism package is loaded beside a Spine one, and the other way round.
+    let (dir, spine, config_dir) = prepare("families");
+    let cubism = dir.path().join("synthetic.a2dpack");
+    let mut package = support::cubism_package(true);
+    package.manifest.import_warnings.push("a curve was dropped".into());
+    package.write_to(&cubism).expect("the package should write");
+    let mut package = a2d_pack::Package::read_from(&spine).expect("the package should read");
+    package.manifest.import_warnings.push("a bone was dropped".into());
+    package.write_to(&spine).expect("the package should write");
+    let config_file = config_dir.join("config.json");
+
+    for (run, opened) in [&cubism, &spine, &cubism].into_iter().enumerate() {
+        let Some(stdout) = run_or_skip(opened, &config_dir) else { return };
+        assert!(presented_frames(&stdout) > 0, "run {run}:\n{stdout}");
+        assert!(!stdout.contains("could not be loaded"), "run {run}:\n{stdout}");
+        assert!(!stdout.contains("forgot"), "run {run}:\n{stdout}");
+        // What a package recorded at import is shown when it is the one
+        // opened, and only counted when it is merely remembered.
+        for (other, warning) in [(&cubism, "a curve was dropped"), (&spine, "a bone was dropped")] {
+            let in_full = stdout.contains(&format!("recorded at import: {warning}"));
+            assert_eq!(in_full, opened == other, "run {run}:\n{stdout}");
+            let name = format!("{}: ", other.file_name().unwrap().to_string_lossy());
+            let counted =
+                stdout.lines().any(|l| l.contains(&name) && l.contains("1 note(s) recorded at import not shown"));
+            // The first run has nothing remembered, so nothing to count.
+            assert_eq!(counted, run > 0 && opened != other, "run {run}:\n{stdout}");
+        }
+
+        let (config, _) = Config::load_from(&config_file);
+        let listed: Vec<_> = config.models.iter().map(|m| &m.package).collect();
+        let expected = if run == 0 { vec![&cubism] } else { vec![&cubism, &spine] };
+        assert_eq!(listed, expected, "run {run}");
+        assert_eq!(config.active_model().map(|m| &m.package), Some(opened), "run {run}");
+    }
+}
+
+#[test]
 fn a_second_run_restores_what_the_first_one_saved() {
     // Persistence is only worth anything if it survives a restart, which needs
     // two real processes sharing one config directory.

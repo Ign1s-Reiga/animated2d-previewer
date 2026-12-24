@@ -360,9 +360,7 @@ pub fn has_manifest(dir: &Path) -> bool {
 /// - a regular file (a raw bundle remembered by an older build),
 /// - missing while its parent directory exists and is not empty (deleted; an
 ///   empty parent may be the mount point of a volume that is not mounted),
-/// - a directory with no `manifest.json`, or
-/// - a package whose readable manifest names a model type the viewer cannot
-///   open.
+/// - a directory with no `manifest.json`.
 ///
 /// Relative paths (they depend on the start directory), unreachable roots
 /// (an unmounted drive, a network share), permission errors, and packages
@@ -376,14 +374,7 @@ pub fn is_dead_entry(path: &Path) -> bool {
     }
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => true,
-        Ok(meta) if meta.is_dir() => {
-            let manifest = path.join("manifest.json");
-            match std::fs::read_to_string(&manifest) {
-                Ok(text) => a2d_pack::Manifest::from_json(&text)
-                    .is_ok_and(|m| !crate::viewer::LoadedModel::can_open(m.model_type)),
-                Err(e) => e.kind() == NotFound,
-            }
-        }
+        Ok(meta) if meta.is_dir() => matches!(path.join("manifest.json").try_exists(), Ok(false)),
         Ok(_) => false,
         // Deleted, as opposed to on a volume that is not mounted: the parent
         // must exist *and hold something*. An unmounted volume can leave its
@@ -519,7 +510,7 @@ mod tests {
         assert!(is_dead_entry(&file), "a regular file is not a package");
         assert!(is_dead_entry(&bare), "a directory without a manifest is not a package");
         assert!(is_dead_entry(&dir.join("deleted.a2dpack")), "missing under an existing parent is deleted");
-        assert!(is_dead_entry(&cubism), "a model type the viewer cannot open will never load");
+        assert!(!is_dead_entry(&cubism), "the host opens every model type");
         assert!(!is_dead_entry(&spine));
         assert!(!is_dead_entry(&corrupt), "a corrupt manifest is a real problem to warn about");
 
@@ -530,7 +521,7 @@ mod tests {
         let mut report = LoadReport::new();
         assert!(config.forget_dead_models(is_dead_entry, &mut report));
         let kept: Vec<_> = config.models.iter().map(|m| m.package.clone()).collect();
-        assert_eq!(kept, vec![spine, corrupt]);
+        assert_eq!(kept, vec![spine, cubism, corrupt]);
         assert_eq!(report.len(), 1, "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }

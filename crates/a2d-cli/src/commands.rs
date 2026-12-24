@@ -428,7 +428,7 @@ Opening {} in the desktop viewer.",
     writeln!(out)?;
 
     let options = a2d_desktop::RunOptions { packages: Vec::new(), exit_after: flags.exit_after, hidden: flags.hidden };
-    let result = a2d_desktop::run_with(options, vec![loaded], &mut report);
+    let result = a2d_desktop::run_with(options, vec![loaded], &open_package, &mut report);
     print_report(out, &report)?;
 
     let summary = result?;
@@ -497,11 +497,22 @@ fn seed_report(recorded: &[String], report: &mut LoadReport, from_disk: bool) {
         return;
     }
     for warning in recorded {
-        report.note(format!("recorded at import: {warning}"));
+        report.note(format!("{}{warning}", a2d_desktop::RECORDED_AT_IMPORT));
     }
 }
 
-/// Turns a Cubism package into a viewer-ready model with its texture page.
+/// Opens a package from disk for the viewer, whichever family it holds.
+fn open_package(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
+    let package = Package::read_from(path)?;
+    seed_report(&package.manifest.recorded_at_import(), report, true);
+    match package.manifest.model_type {
+        a2d_pack::ModelType::Spine => LoadedModel::from_package(path, &package, report),
+        a2d_pack::ModelType::Cubism => Ok(cubism_loaded(path, &package, report)?.0),
+    }
+}
+
+/// Turns a Cubism package into a viewer-ready model with its texture page, and
+/// the lines describing it for whoever has somewhere to print them.
 ///
 /// Every Cubism path -- a package, or a bundle imported into one -- goes through
 /// here, so the window and the frame export show the same thing, motions
@@ -509,23 +520,22 @@ fn seed_report(recorded: &[String], report: &mut LoadReport, from_disk: bool) {
 /// decoder, spec §3), so the model is built here and handed over behind the
 /// shared interface.
 fn cubism_loaded(
-    out: &mut dyn std::io::Write,
     path: &Path,
     package: &Package,
     report: &mut LoadReport,
-) -> Result<LoadedModel, CliError> {
+) -> Result<(LoadedModel, String), DecodeError> {
     let ir = package
         .model
         .as_cubism()
         .ok_or_else(|| DecodeError::UnsupportedFormat("the package does not hold a Cubism model".into()))?;
-    writeln!(out, "Model:     {} drawables, {} parameters", ir.drawables.len(), ir.parameters.len())?;
+    let mut summary = format!("Model:     {} drawables, {} parameters\n", ir.drawables.len(), ir.parameters.len());
 
     // Every drawable samples page zero; a model needing more would need the per
     // drawable texture index, which is not wired through yet.
     let decoded = cubism_pages(package, report);
     let page = match decoded.first() {
         Some((name, Some(image), premultiplied)) => {
-            writeln!(out, "Texture:   {name} {}x{}", image.width, image.height)?;
+            summary += &format!("Texture:   {name} {}x{}\n", image.width, image.height);
             (name.clone(), Some(image.clone()), *premultiplied, Default::default())
         }
         Some((name, None, premultiplied)) => {
@@ -547,10 +557,10 @@ fn cubism_loaded(
         report.note(format!("{} drawable(s) could not be posed and are drawn undeformed", model.unstable().len()));
     }
     match a2d_core::preferred_animation(model.animations()) {
-        Some(name) => writeln!(out, "Animation: {name} ({} motion(s))", model.animations().len())?,
-        None => writeln!(out, "Animation: none; the model has no motions")?,
+        Some(name) => summary += &format!("Animation: {name} ({} motion(s))\n", model.animations().len()),
+        None => summary += "Animation: none; the model has no motions\n",
     }
-    Ok(LoadedModel::from_parts(path, Box::new(model), vec![page], report))
+    Ok((LoadedModel::from_parts(path, Box::new(model), vec![page], report), summary))
 }
 
 /// Opens a Cubism package in the desktop window, or renders its frames.
@@ -566,11 +576,16 @@ fn preview_cubism(
     frames_dir: Option<&Path>,
     flags: ViewerFlags,
 ) -> Result<(), CliError> {
-    seed_report(&package.manifest.recorded_at_import(), &mut report, is_read_back(path));
+    let from_disk = is_read_back(path);
+    seed_report(&package.manifest.recorded_at_import(), &mut report, from_disk);
     if let Some(dir) = frames_dir {
         return render_cubism_frames(out, path, package, dir, report);
     }
-    let loaded = cubism_loaded(out, path, package, &mut report)?;
+    let (mut loaded, summary) = cubism_loaded(path, package, &mut report)?;
+    write!(out, "{summary}")?;
+    if from_disk {
+        loaded = loaded.reopenable();
+    }
 
     writeln!(
         out,
@@ -584,9 +599,8 @@ Opening {} in the desktop viewer.",
     }
     writeln!(out)?;
 
-    // No packages: the remembered list would otherwise open a Spine model too.
     let options = a2d_desktop::RunOptions { packages: Vec::new(), exit_after: flags.exit_after, hidden: flags.hidden };
-    let result = a2d_desktop::run_with(options, vec![loaded], &mut report);
+    let result = a2d_desktop::run_with(options, vec![loaded], &open_package, &mut report);
     print_report(out, &report)?;
 
     let summary = result?;
@@ -624,7 +638,8 @@ fn render_cubism_frames(
         let pages = cubism_pages(package, &mut report);
         return render_cubism_pose(out, ir, &pages, frames_dir, &report);
     }
-    let loaded = cubism_loaded(out, path, package, &mut report)?;
+    let (loaded, summary) = cubism_loaded(path, package, &mut report)?;
+    write!(out, "{summary}")?;
     // The camera is fitted from the model's canvas (see `GenericCubismModel::bounds`),
     // so the frames are framed the way the single rest-pose export is.
     render_frames(out, loaded, frames_dir, report)
@@ -788,7 +803,7 @@ fn open_viewer(out: &mut dyn std::io::Write, package_dir: &Path, flags: ViewerFl
         exit_after: flags.exit_after,
         hidden: flags.hidden,
     };
-    let result = a2d_desktop::run(options, &mut report);
+    let result = a2d_desktop::run_with(options, Vec::new(), &open_package, &mut report);
     print_report(out, &report)?;
 
     let summary = result?;
@@ -810,7 +825,7 @@ Presented {} frames in {:.1}s ({:.0} fps) on {} with {} alpha.",
 
 fn export_frames(out: &mut dyn std::io::Write, package_dir: &Path, frames_dir: &Path) -> Result<(), CliError> {
     let mut report = LoadReport::new();
-    let model = LoadedModel::load(package_dir, &mut report)?;
+    let model = open_package(package_dir, &mut report)?;
     writeln!(out, "Package:   {}", package_dir.display())?;
     render_frames(out, model, frames_dir, report)
 }
@@ -1432,6 +1447,21 @@ mod tests {
     #[test]
     fn classifying_a_missing_path_yields_nothing_rather_than_failing() {
         assert!(classify_path(Path::new("no/such/file")).is_empty());
+    }
+
+    #[test]
+    fn an_opened_cubism_package_that_is_active_on_save_stays_in_the_config() {
+        let dir = std::env::temp_dir().join(format!("a2d-opened-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("model.a2dpack");
+        Package::from_cubism(a2d_pack::testing::model(), "Model", "test").write_to(&path).expect("writes");
+
+        let loaded = Viewer::load_all(std::slice::from_ref(&path), &[], &open_package, &mut LoadReport::new());
+        let entries = loaded.iter().map(LoadedModel::entry).collect();
+        let mut config = a2d_desktop::Config::default();
+        a2d_desktop::ViewerState::from_config(&config, entries).write_into(&mut config);
+        assert_eq!(config.active_model().map(|m| m.package.as_path()), Some(path.as_path()), "{:?}", config.models);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
