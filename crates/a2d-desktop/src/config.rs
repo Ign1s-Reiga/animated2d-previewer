@@ -107,7 +107,7 @@ pub struct Config {
     /// Set on load when the file could be neither used nor copied. Saving is
     /// then refused, so that what the user had is not replaced.
     #[serde(skip)]
-    pub keep_file: bool,
+    pub(crate) keep_file: bool,
 }
 
 impl Default for Config {
@@ -364,9 +364,10 @@ impl Config {
 }
 
 /// Copies a file beside itself and returns where. An earlier copy that differs
-/// is never overwritten; an identical one is reused.
-fn back_up(path: &Path) -> std::io::Result<PathBuf> {
-    let old = std::fs::read(path)?;
+/// is never overwritten; an identical one is reused. An error names the file
+/// that stood in the way.
+fn back_up(path: &Path) -> Result<PathBuf, String> {
+    let old = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut copy = path.with_extension("json.bak");
     let mut n = 1;
     loop {
@@ -377,10 +378,12 @@ fn back_up(path: &Path) -> std::io::Result<PathBuf> {
                 copy.set_extension(format!("bak{n}"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::write(&copy, &old)?;
-                return Ok(copy);
+                return match std::fs::write(&copy, &old) {
+                    Ok(()) => Ok(copy),
+                    Err(e) => Err(format!("{}: {e}", copy.display())),
+                };
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(format!("{}: {e}", copy.display())),
         }
     }
 }
@@ -764,6 +767,14 @@ mod tests {
         // The obstacle is gone by the time the viewer quits, as a lock would be.
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "what the user had").unwrap();
+        assert!(config.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "what the user had");
+
+        // Readable this time, but the place for the copy is taken.
+        let copy = path.with_extension("json.bak");
+        std::fs::create_dir(&copy).unwrap();
+        let (config, report) = Config::load_from(&path);
+        assert!(report.to_string().contains(&copy.display().to_string()), "{report}");
         assert!(config.save_to(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "what the user had");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
