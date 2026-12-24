@@ -189,7 +189,7 @@ impl MotionPlayer {
             return None;
         }
         let raw = self.time + dt * self.speed;
-        (self.time <= at && raw >= at).then(|| (raw - at) / self.speed)
+        (self.time <= at && raw >= at).then_some((raw - at) / self.speed)
     }
 
     /// Whether a non-looping motion has reached its end.
