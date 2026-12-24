@@ -19,7 +19,9 @@
 //! the four parallel arrays agree in length. Two fits, or none, is an error:
 //! a wrong layout must fail loudly rather than yield a plausible motion.
 
-use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
+use std::collections::BTreeSet;
+
+use a2d_core::ir::cubism::{CubismIr, CurveKey, Motion, MotionCurve};
 use a2d_core::{DecodeError, LoadReport};
 use a2d_unity::{AnimationCurve, Reader};
 
@@ -114,7 +116,8 @@ fn choose_layout(
 pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport) -> Motion {
     let mut weighted = false;
     let mut nan_slope = false;
-    let mut curves = Vec::new();
+    let mut curves: Vec<MotionCurve> = Vec::new();
+    let mut repeated = BTreeSet::new();
 
     for (i, curve) in fade.curves.iter().enumerate() {
         let id = &fade.parameter_ids[i];
@@ -169,12 +172,27 @@ pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport
             }
             Some(v).filter(|v| v.is_finite() && *v >= 0.0)
         };
-        curves.push(MotionCurve {
+        let read = MotionCurve {
             target: id.clone(),
             fade_in: fade_time(fade.parameter_fade_in.get(i), "fade-in"),
             fade_out: fade_time(fade.parameter_fade_out.get(i), "fade-out"),
             keys,
-        });
+        };
+        // The last one wins, as it does for a motion read from a file.
+        match curves.iter_mut().find(|c| c.target == *id) {
+            Some(earlier) => {
+                *earlier = read;
+                repeated.insert(id.as_str());
+            }
+            None => curves.push(read),
+        }
+    }
+    if !repeated.is_empty() {
+        let ids: Vec<&str> = repeated.into_iter().collect();
+        report.note(format!(
+            "motion {name:?}: more than one curve for {}; only the last of each is kept",
+            ids.join(", ")
+        ));
     }
 
     if weighted {
@@ -206,7 +224,17 @@ pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport
     };
     let (fade_in, fade_out) = (motion_fade(fade.fade_in, "fade-in"), motion_fade(fade.fade_out, "fade-out"));
 
-    Motion { name, duration, fade_in, fade_out, curves }
+    Motion { name, duration, fade_in, fade_out, curves, part_curves: Vec::new() }
+}
+
+/// Moves a fade motion's part curves to their own list.
+///
+/// Fade data keeps one flat id list, and the SDK's fade controller matches it
+/// against the parameters and the parts, so an id that names both drives both.
+/// An id that names neither stays a parameter curve and is reported as one.
+pub(super) fn split_part_curves(motion: &mut Motion, model: &CubismIr) {
+    motion.part_curves = motion.curves.iter().filter(|c| model.part_target(&c.target).is_some()).cloned().collect();
+    motion.curves.retain(|c| model.motion_target(&c.target).is_some() || model.part_target(&c.target).is_none());
 }
 
 #[cfg(test)]
@@ -381,6 +409,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_id_listed_twice_keeps_its_last_curve_and_is_named() {
+        let mut fade = sample();
+        fade.parameter_ids = ["ParamA", "ParamB", "ParamA"].map(String::from).to_vec();
+        fade.curves = [1.0, 2.0, 3.0].map(|v| curve(vec![key(0.0, v, 0.0, 0.0)])).to_vec();
+        let mut report = LoadReport::new();
+        let m = to_motion(&fade, "m".into(), &mut report);
+        let got: Vec<(&str, f32)> = m.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
+        assert_eq!(got, [("ParamA", 3.0), ("ParamB", 2.0)]);
+        assert_eq!(report.len(), 1, "{report}");
+        assert!(report.to_string().contains("more than one curve for ParamA;"), "{report}");
+    }
+
+    #[test]
+    fn part_curves_are_told_apart_by_the_model_ids() {
+        use a2d_core::ir::cubism::Parameter;
+        let mut fade = sample();
+        fade.parameter_ids = ["ParamA", "PartArm", "Both", "Nothing"].map(String::from).to_vec();
+        fade.curves = vec![curve(vec![key(0.0, 0.0, 0.0, 0.0)]); 4];
+        let parameter = |id: &str| Parameter { id: id.into(), minimum: 0.0, maximum: 1.0, default: 0.0 };
+        let model = CubismIr {
+            parameters: vec![parameter("ParamA"), parameter("Both")],
+            part_ids: vec!["PartArm".into(), "Both".into()],
+            ..CubismIr::default()
+        };
+        let mut m = to_motion(&fade, "m".into(), &mut LoadReport::new());
+        split_part_curves(&mut m, &model);
+        let ids = |curves: &[MotionCurve]| curves.iter().map(|c| c.target.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&m.curves), ["ParamA", "Both", "Nothing"]);
+        assert_eq!(ids(&m.part_curves), ["PartArm", "Both"]);
+    }
+
+    #[test]
     fn an_infinite_tangent_marks_a_stepped_segment_and_is_replaced() {
         let mut fade = sample();
         fade.curves = vec![
@@ -481,7 +541,7 @@ pub(super) mod tests {
             ("a1".to_string(), Ok((rd(&bytes_a1), "a1".to_string()))),
         ];
         let mut report = LoadReport::new();
-        let (motions, covered) = motions_from_bodies(items, &mut report);
+        let (motions, covered) = motions_from_bodies(items, &CubismIr::default(), &mut report);
         assert!(covered.contains("alpha") && covered.contains("beta") && !covered.contains("junk"));
 
         let names: Vec<&str> = motions.iter().map(|m| m.name.as_str()).collect();

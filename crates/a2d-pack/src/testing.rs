@@ -16,6 +16,7 @@ pub fn model() -> CubismIr {
         ],
         parameter_repeats: None,
         part_ids: vec!["Part01".into()],
+        part_parents: Vec::new(),
         deformer_ids: vec!["Rotation1".into(), "Warp1".into()],
         drawable_ids: vec!["ArtMesh1".into(), "ArtMesh2".into()],
         glue_ids: vec![],
@@ -132,8 +133,9 @@ pub fn with_motions() -> CubismIr {
                     keys: vec![key(0.0, 1.0)],
                 },
             ],
+            part_curves: vec![],
         },
-        Motion { name: "Idle".into(), duration: 4.0, fade_in: 0.0, fade_out: 0.0, curves: vec![] },
+        Motion { name: "Idle".into(), duration: 4.0, ..Motion::default() },
     ];
     ir
 }
@@ -260,6 +262,20 @@ pub fn with_hit_areas() -> CubismIr {
     let mut ir = with_look();
     assert!(ir.drawables.len() >= 2, "the fixture model needs two drawables");
     ir.hit_areas = vec![hit_area("Head", 0, HitPrecision::BoundingBox), hit_area("", 1, HitPrecision::Triangles)];
+    ir
+}
+
+/// `with_draw_groups()` with a second part inside the first and a part curve.
+pub fn with_parts() -> CubismIr {
+    let mut ir = with_draw_groups();
+    ir.part_ids.push("Part02".into());
+    ir.part_parents = vec![None, Some(0)];
+    ir.motions[0].part_curves = vec![MotionCurve {
+        target: "Part02".into(),
+        fade_in: None,
+        fade_out: None,
+        keys: vec![CurveKey { stepped: true, ..key(0.0, 1.0) }, key(1.0, 0.0)],
+    }];
     ir
 }
 

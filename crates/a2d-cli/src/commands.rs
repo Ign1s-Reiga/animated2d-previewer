@@ -283,7 +283,13 @@ fn inspect_cubism_files(out: &mut dyn std::io::Write, input: &Path) -> Result<()
         writeln!(out, "    (none)")?;
     }
     for motion in &ir.motions {
-        writeln!(out, "    {:<28} {:>7.3}s  {} curves", motion.name, motion.duration, motion.curves.len())?;
+        writeln!(
+            out,
+            "    {:<28} {:>7.3}s  {} curves",
+            motion.name,
+            motion.duration,
+            motion.curves.len() + motion.part_curves.len()
+        )?;
     }
 
     writeln!(out, "\n  physics:     {}", physics_summary(ir.physics.as_ref()))?;

@@ -351,6 +351,10 @@ pub struct CubismIr {
     /// inferred from motions, see [`CubismIr::repeating_parameters`].
     pub parameter_repeats: Option<Vec<bool>>,
     pub part_ids: Vec<String>,
+    /// The part each part sits in, `None` at a root; one entry per part, or
+    /// empty when the source states none (or a package older than format 13
+    /// is read). A parent's opacity applies to its children.
+    pub part_parents: Vec<Option<u32>>,
     pub deformer_ids: Vec<String>,
     pub drawable_ids: Vec<String>,
     pub glue_ids: Vec<String>,
@@ -796,6 +800,9 @@ pub struct Motion {
     /// Seconds to fade out. Stored, not applied.
     pub fade_out: f32,
     pub curves: Vec<MotionCurve>,
+    /// Part opacity curves, targeting part ids. Their own list, because a part
+    /// and a parameter may share an id.
+    pub part_curves: Vec<MotionCurve>,
 }
 
 /// A curve driving one target, by identifier.
@@ -938,7 +945,47 @@ impl CubismIr {
         self.parameters.iter().position(|p| p.id == id)
     }
 
-    /// One degradation per motion curve whose target names no parameter.
+    /// Why [`CubismIr::part_parents`] cannot be used, if it cannot: the wrong
+    /// length, a parent out of range, or a cycle.
+    pub fn part_parent_problem(&self) -> Option<String> {
+        let (parents, parts) = (&self.part_parents, self.part_ids.len());
+        if parents.is_empty() {
+            return None;
+        }
+        if parents.len() != parts {
+            return Some(format!("{} part parents for {parts} parts", parents.len()));
+        }
+        // 0 unvisited, 1 on the path being walked, 2 known to reach a root.
+        let mut state = vec![0u8; parts];
+        let mut path = Vec::new();
+        for start in 0..parts {
+            let mut at = Some(start);
+            while let Some(i) = at {
+                match state.get(i) {
+                    None => return Some(format!("a part names parent {i} of {parts}")),
+                    Some(1) => return Some(format!("part {i} is its own ancestor")),
+                    Some(2) => break,
+                    Some(_) => {
+                        state[i] = 1;
+                        path.push(i);
+                        at = parents[i].map(|p| p as usize);
+                    }
+                }
+            }
+            for i in path.drain(..) {
+                state[i] = 2;
+            }
+        }
+        None
+    }
+
+    /// The index of the part a part curve with this target drives.
+    pub fn part_target(&self, id: &str) -> Option<usize> {
+        self.part_ids.iter().position(|p| p == id)
+    }
+
+    /// One degradation per motion curve whose target names no parameter (or,
+    /// for a part curve, no part).
     ///
     /// Playback skips such a curve; this is how it is reported instead of being
     /// lost silently. Both the model and package validation use it, so the
@@ -946,13 +993,13 @@ impl CubismIr {
     pub fn unresolved_motion_targets(&self) -> Vec<crate::Degradation> {
         let mut out = Vec::new();
         for m in &self.motions {
-            for c in &m.curves {
-                if self.motion_target(&c.target).is_none() {
-                    out.push(crate::Degradation::MissingReference {
-                        kind: format!("parameter targeted by motion {:?}", m.name),
-                        name: c.target.clone(),
-                    });
-                }
+            let parameters = m.curves.iter().filter(|c| self.motion_target(&c.target).is_none());
+            let parts = m.part_curves.iter().filter(|c| self.part_target(&c.target).is_none());
+            for (kind, c) in parameters.map(|c| ("parameter", c)).chain(parts.map(|c| ("part", c))) {
+                out.push(crate::Degradation::MissingReference {
+                    kind: format!("{kind} targeted by motion {:?}", m.name),
+                    name: c.target.clone(),
+                });
             }
         }
         out
@@ -1233,5 +1280,23 @@ mod tests {
         let mut flat = ir_with(vec![("A", vec![400.0])]);
         flat.parameters[0].maximum = flat.parameters[0].minimum;
         assert!(flat.repeating_parameters().is_empty());
+    }
+
+    #[test]
+    fn part_parents_out_of_range_cyclic_or_of_the_wrong_length_are_a_problem() {
+        let problem = |parents: &[Option<u32>]| {
+            let ir = CubismIr {
+                part_ids: vec!["a".into(), "b".into(), "c".into()],
+                part_parents: parents.to_vec(),
+                ..CubismIr::default()
+            };
+            ir.part_parent_problem().unwrap_or_default()
+        };
+        assert_eq!(problem(&[]), "");
+        assert_eq!(problem(&[Some(2), Some(2), None]), "");
+        assert!(problem(&[None, Some(3), None]).contains("parent 3 of 3"));
+        assert!(problem(&[Some(1), Some(2), Some(0)]).contains("its own ancestor"));
+        assert!(problem(&[None, Some(1), None]).contains("its own ancestor"));
+        assert!(problem(&[None]).contains("1 part parents for 3"));
     }
 }

@@ -65,12 +65,19 @@
 //!   package of a grouped model to re-import if it recorded the decoder's
 //!   warning; one written before that warning existed (format 4 or earlier, and
 //!   early format 5) cannot be told apart and gets no note.
+//! * Version 13: appends `part_parents: seq` of `opt u32`, one per part or none
+//!   at all, then one `curves: seq` per motion, in motion order, holding its
+//!   part curves (laid out as other curves, with a part id as the target). A
+//!   version 12 body is a prefix of a version 13 one. A version 12 or older
+//!   model reads with no parents and no part curves. The parents must pass
+//!   `CubismIr::part_parent_problem`.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
 //! `stepped: u8` (0 or 1). Motions are written in IR order and never sorted:
-//! the order is the order a viewer lists them in.
+//! the order is the order a viewer lists them in. A motion's part curves are
+//! not in this record; they are stored in the version 13 tail.
 //!
 //! Durations and fades must be finite and not negative (`-0.0` passes). A
 //! curve's fade is `None` to mean "use the motion's"; there is no sentinel
@@ -119,6 +126,8 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     validate_look(ir)?;
     validate_hit_areas(ir)?;
     validate_draw_groups(ir)?;
+    validate_part_parents(ir)?;
+    validate_drawable_parts(ir)?;
     write_canvas(w, &ir.canvas);
     w.seq(&ir.parameters, write_parameter);
     write_ids(w, &ir.part_ids);
@@ -163,6 +172,12 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     w.seq(&ir.hit_areas, write_hit_area);
     // Added in format version 12.
     w.seq(&ir.draw_groups, |w, g| w.seq(&g.objects, write_draw_object));
+    // Added in format version 13: the part parents, then each motion's part
+    // curves in motion order.
+    w.seq(&ir.part_parents, |w, p| w.opt(*p, |w, v| w.u32(v)));
+    for m in &ir.motions {
+        w.seq(&m.part_curves, write_curve);
+    }
     Ok(())
 }
 
@@ -180,6 +195,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         parameters: r.seq("parameter", 16, read_parameter)?,
         parameter_repeats: None,
         part_ids: read_ids(r, "part id")?,
+        part_parents: Vec::new(),
         deformer_ids: read_ids(r, "deformer id")?,
         drawable_ids: read_ids(r, "drawable id")?,
         glue_ids: read_ids(r, "glue id")?,
@@ -247,6 +263,13 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
             Ok(DrawOrderGroup { objects: r.seq("draw-order object", 5, read_draw_object)? })
         })?;
     }
+    if version >= 13 {
+        ir.part_parents = r.seq("part parent", 1, |r| r.opt(|r| r.u32()))?;
+        for m in &mut ir.motions {
+            m.part_curves = r.seq("part curve", 10, read_curve)?;
+            validate_motion(m)?;
+        }
+    }
     validate_references(&ir)?;
     validate_glues(&ir)?;
     validate_warp_opacities(&ir)?;
@@ -257,6 +280,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     validate_look(&ir)?;
     validate_hit_areas(&ir)?;
     validate_draw_groups(&ir)?;
+    validate_part_parents(&ir)?;
     Ok(ir)
 }
 
@@ -579,6 +603,13 @@ fn validate_draw_groups(ir: &CubismIr) -> Result<(), DecodeError> {
     }
 }
 
+fn validate_part_parents(ir: &CubismIr) -> Result<(), DecodeError> {
+    match ir.part_parent_problem() {
+        Some(problem) => Err(DecodeError::corrupt(format!("part parents: {problem}"))),
+        None => Ok(()),
+    }
+}
+
 fn write_draw_object(w: &mut Writer, object: &DrawOrderObject) {
     match object {
         DrawOrderObject::Drawable(i) => {
@@ -694,19 +725,25 @@ fn read_glue(r: &mut Reader<'_>) -> Result<Glue, DecodeError> {
     })
 }
 
+/// Rejects a drawable whose part does not exist, on write as well as on read.
+fn validate_drawable_parts(ir: &CubismIr) -> Result<(), DecodeError> {
+    for part in ir.drawables.iter().filter_map(|d| d.part) {
+        if part as usize >= ir.part_ids.len() {
+            return Err(DecodeError::corrupt(format!("drawable part {part} of {}", ir.part_ids.len())));
+        }
+    }
+    Ok(())
+}
+
 /// Rejects indices that point outside the table they name.
 fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
     let out_of_range = |what: &str, index: usize, len: usize| DecodeError::corrupt(format!("{what} {index} of {len}"));
+    validate_drawable_parts(ir)?;
 
     for (i, d) in ir.drawables.iter().enumerate() {
         if let Some(parent) = d.parent_deformer {
             if parent as usize >= ir.deformers.len() {
                 return Err(out_of_range("drawable parent deformer", parent as usize, ir.deformers.len()));
-            }
-        }
-        if let Some(part) = d.part {
-            if part as usize >= ir.part_ids.len() {
-                return Err(out_of_range("drawable part", part as usize, ir.part_ids.len()));
             }
         }
         if d.keyform_binding as usize >= ir.keyform_bindings.len() {
@@ -810,7 +847,7 @@ fn validate_motion(m: &Motion) -> Result<(), DecodeError> {
             )));
         }
     }
-    for c in &m.curves {
+    for c in m.curves.iter().chain(&m.part_curves) {
         for (what, value) in [("fade in", c.fade_in), ("fade out", c.fade_out)] {
             if let Some(value) = value.filter(|v| length(*v)) {
                 return Err(DecodeError::corrupt(format!(
@@ -858,6 +895,7 @@ fn read_motion(r: &mut Reader<'_>) -> Result<Motion, DecodeError> {
         fade_in: r.f32()?,
         fade_out: r.f32()?,
         curves: r.seq("motion curve", 10, read_curve)?,
+        part_curves: Vec::new(),
     };
     validate_motion(&m)?;
     Ok(m)
@@ -1339,7 +1377,7 @@ mod tests {
 
     #[test]
     fn an_implausible_motion_count_is_refused_before_allocating() {
-        let mut bytes = Package::from_cubism(model(), "test", "x").encode_model().unwrap();
+        let mut bytes = v12(&model());
         // The motion count is followed by the two empty glue tables, the empty
         // warp opacity track (a count each) and the physics flag (one byte).
         let at = bytes.len() - 17 - POST_V6_TAIL;
@@ -1449,6 +1487,7 @@ mod tests {
             good.warp_keyform_opacities.clear();
             write(&mut w, &good).unwrap();
             let mut bytes = w.into_bytes();
+            strip_v13(&mut bytes, &good);
             // Drop the repeat flag and the physics flag, then the empty opacity track before them.
             bytes.truncate(bytes.len() - POST_V6_TAIL - 2 - 4);
             let mut tail = Writer::new();
@@ -1660,6 +1699,22 @@ mod tests {
     /// then the empty 4-byte hit area and draw-order group counts.
     const POST_V6_TAIL: usize = 1 + 4 + 1 + 4 + 4;
 
+    /// Removes the version 13 tail of a model with no part parents and no part
+    /// curves: an empty parent count, then an empty curve count per motion.
+    fn strip_v13(bytes: &mut Vec<u8>, ir: &CubismIr) {
+        let at = bytes.len() - 4 - 4 * ir.motions.len();
+        assert!(bytes[at..].iter().all(|b| *b == 0), "the version 13 tail of a model with none");
+        bytes.truncate(at);
+    }
+
+    /// The model as a version 12 writer wrote it.
+    fn v12(ir: &CubismIr) -> Vec<u8> {
+        let mut bytes = encode(ir);
+        strip_v13(&mut bytes, ir);
+        bytes[4..8].copy_from_slice(&12u32.to_le_bytes());
+        bytes
+    }
+
     /// Removes the version 7, 8, 11 and 12 tails of a model with neither default nor handovers.
     fn strip_v7_tail(bytes: &mut Vec<u8>) {
         let at = bytes.len() - POST_V6_TAIL;
@@ -1690,7 +1745,7 @@ mod tests {
     #[test]
     fn the_current_writer_without_repeat_flags_is_the_version_5_layout_plus_one_zero_byte() {
         let v5 = include_bytes!("../tests/fixtures/cubism_v5.model.bin");
-        let mut now = Package::from_cubism(with_physics(), "test", "x").encode_model().unwrap();
+        let mut now = v12(&with_physics());
         strip_v7_tail(&mut now);
         assert_eq!(&now[8..now.len() - 1], &v5[8..]);
         assert_eq!(now[now.len() - 1], 0);
@@ -1746,6 +1801,7 @@ mod tests {
             let mut w = Writer::new();
             write(&mut w, &good).unwrap();
             let mut bytes = w.into_bytes();
+            strip_v13(&mut bytes, &good);
             // Drop the flag sequence (opt byte, count, two flags) and put the bad one back.
             bytes.truncate(bytes.len() - POST_V6_TAIL - (1 + 4 + 2));
             let mut tail = Writer::new();
@@ -1763,6 +1819,7 @@ mod tests {
         let mut w = Writer::new();
         write(&mut w, &ir).unwrap();
         let mut bytes = w.into_bytes();
+        strip_v13(&mut bytes, &ir);
         let n = bytes.len();
         bytes[n - POST_V6_TAIL - 2] = 2;
         let err = read(&mut Reader::new(&bytes), 6).expect_err("a flag of 2");
@@ -1826,6 +1883,7 @@ mod tests {
             good.physics = None;
             write(&mut w, &good).unwrap();
             let mut bytes = w.into_bytes();
+            strip_v13(&mut bytes, &good);
             // The physics flag and the repeat flag after it.
             bytes.truncate(bytes.len() - POST_V6_TAIL - 2);
             let mut tail = Writer::new();
@@ -1916,7 +1974,7 @@ mod tests {
         if std::env::var_os("UPDATE_GOLDEN").is_none() {
             return;
         }
-        let mut bytes = Package::from_cubism(with_physics(), "test", "x").encode_model().unwrap();
+        let mut bytes = v12(&with_physics());
         strip_v7_tail(&mut bytes);
         assert_eq!(bytes.pop(), Some(0), "the repeat-flag marker of a model with none");
         bytes[4..8].copy_from_slice(&5u32.to_le_bytes());
@@ -1957,6 +2015,7 @@ mod tests {
         let mut w = Writer::new();
         write(&mut w, &with_motions()).unwrap();
         let mut bytes = w.into_bytes();
+        strip_v13(&mut bytes, &with_motions());
         strip_v7_tail(&mut bytes);
         let mut tail = Writer::new();
         tail.opt_str(default);
@@ -1987,7 +2046,7 @@ mod tests {
     #[test]
     fn the_current_writer_without_a_default_or_handovers_is_the_version_6_layout_plus_six_zero_bytes() {
         let v6 = include_bytes!("../tests/fixtures/cubism_v6.model.bin");
-        let now = encode(&with_physics());
+        let now = v12(&with_physics());
         assert_eq!(&now[8..now.len() - POST_V6_TAIL], &v6[8..]);
         assert_eq!(&now[now.len() - POST_V6_TAIL..], &[0u8; POST_V6_TAIL]);
     }
@@ -2027,7 +2086,7 @@ mod tests {
 
     #[test]
     fn the_version_7_layout_is_the_default_then_each_handover_as_from_to_at_mix() {
-        let bytes = encode(&with_handovers());
+        let bytes = v12(&with_handovers());
         let mut tail = Writer::new();
         tail.opt_str(Some("Idle"));
         tail.u32(1);
@@ -2114,7 +2173,7 @@ mod tests {
 
     #[test]
     fn an_implausible_handover_count_is_refused_before_allocating() {
-        let mut bytes = encode(&with_handovers());
+        let mut bytes = v12(&with_handovers());
         // The count precedes one handover: two 4-byte-prefixed 4-letter names, then at and mix.
         let count_at = bytes.len() - 1 - 8 - (4 + (4 + 4) + (4 + 4) + 4 + 4);
         bytes[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -2172,7 +2231,7 @@ mod tests {
         if std::env::var_os("UPDATE_GOLDEN").is_none() {
             return;
         }
-        let mut bytes = Package::from_cubism(with_physics(), "test", "x").encode_model().unwrap();
+        let mut bytes = v12(&with_physics());
         // A version 6 writer ended after the repeat flags: no default motion, no handovers.
         strip_v7_tail(&mut bytes);
         bytes[4..8].copy_from_slice(&6u32.to_le_bytes());
@@ -2187,6 +2246,7 @@ mod tests {
         let mut w = Writer::new();
         write(&mut w, &with_handovers()).unwrap();
         let mut bytes = w.into_bytes();
+        strip_v13(&mut bytes, &with_handovers());
         assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8], "the empty hit area and group counts");
         assert_eq!(bytes.pop(), Some(0), "the absent look marker");
         let mut tail = Writer::new();
@@ -2232,7 +2292,7 @@ mod tests {
     #[test]
     fn the_current_writer_without_a_look_rig_or_hit_areas_is_the_version_7_layout_plus_nine_zero_bytes() {
         let v7 = include_bytes!("../tests/fixtures/cubism_v7.model.bin");
-        let now = encode(&with_handovers());
+        let now = v12(&with_handovers());
         assert_eq!(&now[8..now.len() - 9], &v7[8..]);
         assert_eq!(&now[now.len() - 9..], &[0u8; 9]);
     }
@@ -2262,7 +2322,7 @@ mod tests {
 
     #[test]
     fn the_version_8_layout_is_blend_damping_target_then_each_parameter_as_id_axis_factor() {
-        let bytes = encode(&with_look());
+        let bytes = v12(&with_look());
         let ir = with_look();
         let (a, b) = (ir.parameters[0].id.clone(), ir.parameters[1].id.clone());
         let mut tail = Writer::new();
@@ -2377,7 +2437,7 @@ mod tests {
         if std::env::var_os("UPDATE_GOLDEN").is_none() {
             return;
         }
-        let mut bytes = encode(&with_handovers());
+        let mut bytes = v12(&with_handovers());
         // The current writer's output minus the trailing look marker and two counts. That is what a
         // version 7 writer wrote only while later versions merely append to version 7.
         assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8]);
@@ -2391,7 +2451,7 @@ mod tests {
     /// The model's bytes with the (empty) hit area table replaced by `areas`
     /// written raw, bypassing the writer's checks.
     fn with_raw_hit_areas(areas: &[(&str, u32, u8)]) -> Vec<u8> {
-        let mut bytes = encode(&with_look());
+        let mut bytes = v12(&with_look());
         assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8], "the empty hit area and group counts");
         let mut tail = Writer::new();
         tail.seq(areas, |w, (name, drawable, precision)| {
@@ -2418,7 +2478,7 @@ mod tests {
 
     #[test]
     fn the_version_11_layout_is_each_hit_area_as_name_drawable_precision() {
-        let bytes = encode(&with_hit_areas());
+        let bytes = v12(&with_hit_areas());
         let mut tail = Writer::new();
         tail.u32(2);
         tail.str("Head");
@@ -2435,7 +2495,7 @@ mod tests {
     #[test]
     fn a_version_10_model_reads_with_no_hit_areas() {
         // The version 10 layout is the current one without the hit area table.
-        let mut bytes = encode(&with_look());
+        let mut bytes = v12(&with_look());
         assert_eq!(bytes.split_off(bytes.len() - 8), [0; 8]);
         bytes[4..8].copy_from_slice(&10u32.to_le_bytes());
         let PackageModel::Cubism(ir) = Package::decode_model(&bytes).expect("v10 must still load") else {
@@ -2506,7 +2566,7 @@ mod tests {
 
     #[test]
     fn a_version_11_model_reads_with_no_draw_groups() {
-        let mut bytes = encode(&with_look());
+        let mut bytes = v12(&with_look());
         assert_eq!(bytes.split_off(bytes.len() - 4), [0; 4], "the empty group count");
         bytes[4..8].copy_from_slice(&11u32.to_le_bytes());
         let PackageModel::Cubism(ir) = Package::decode_model(&bytes).expect("v11 must still load") else {
@@ -2525,7 +2585,7 @@ mod tests {
         assert!(err.to_string().contains("drawable 0 is in no group"), "{err}");
 
         // The last object is `drawable 0` in group 1: name drawable 1 instead.
-        let mut bytes = encode(&with_draw_groups());
+        let mut bytes = v12(&with_draw_groups());
         let at = bytes.len() - 4;
         bytes[at..].copy_from_slice(&1u32.to_le_bytes());
         let err = Package::decode_model(&bytes).expect_err("drawable 1 twice");
@@ -2562,6 +2622,89 @@ mod tests {
         }
     }
 
+    // ---- Version 13: part opacity ----
+
+    #[test]
+    fn part_parents_and_part_curves_round_trip_and_re_encode_to_identical_bytes() {
+        let ir = with_parts();
+        let first = encode(&ir);
+        let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, ir);
+        assert_eq!(encode(&back), first);
+    }
+
+    #[test]
+    fn a_version_12_model_reads_with_no_part_parents_or_part_curves() {
+        let mut bytes = v12(&with_draw_groups());
+        let PackageModel::Cubism(ir) = Package::decode_model(&bytes).expect("v12 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(ir, with_draw_groups());
+        bytes[4..8].copy_from_slice(&13u32.to_le_bytes());
+        assert!(Package::decode_model(&bytes).is_err());
+    }
+
+    #[test]
+    fn corrupt_part_tables_are_refused_by_the_writer_and_the_reader_alike() {
+        let mut ir = with_parts();
+        ir.part_parents = vec![Some(1), Some(0)];
+        let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("a cycle");
+        assert!(err.to_string().contains("its own ancestor"), "{err}");
+        let mut ir = with_parts();
+        ir.motions[0].part_curves[0].keys[0].value = f32::NAN;
+        let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("not finite");
+        assert!(err.to_string().contains("not finite"), "{err}");
+
+        let mut ir = with_parts();
+        ir.drawables[0].part = Some(9);
+        let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("no such part");
+        assert!(err.to_string().contains("drawable part 9 of"), "{err}");
+
+        // Replace the tail of `with_draw_groups()` (no parts stated) by one that
+        // names a parent out of range, then by a non-finite part key.
+        let ir = with_draw_groups();
+        let tail = |parents: &[Option<u32>], value: f32| {
+            let mut bytes = encode(&ir);
+            strip_v13(&mut bytes, &ir);
+            let mut w = Writer::new();
+            w.seq(parents, |w, p| w.opt(*p, |w, v| w.u32(v)));
+            let curve = MotionCurve { target: "Part01".into(), keys: vec![key(0.0, value)], ..MotionCurve::default() };
+            w.seq(std::slice::from_ref(&curve), write_curve);
+            for _ in 1..ir.motions.len() {
+                w.u32(0);
+            }
+            bytes.extend(w.into_bytes());
+            Package::decode_model(&bytes)
+        };
+        assert!(tail(&[None], 0.0).is_ok());
+        let err = tail(&[Some(9)], 0.0).expect_err("out of range");
+        assert!(err.to_string().contains("parent 9 of 1"), "{err}");
+        let err = tail(&[None], f32::NAN).expect_err("not finite");
+        assert!(err.to_string().contains("not finite"), "{err}");
+    }
+
+    #[test]
+    fn an_older_package_whose_motions_hid_parts_is_told_to_re_import() {
+        let notes = |ir: CubismIr, warning: &str, format_version: u32| {
+            let mut package = Package::from_cubism(ir, "test", "x");
+            package.manifest.format_version = format_version;
+            package.manifest.import_warnings = vec![warning.to_string()];
+            package.validate().to_string()
+        };
+        let old = "motion \"m\": 2 part-opacity curve(s) ignored (part opacity is not applied) on A, B";
+        assert!(notes(with_look(), old, 12).contains("stored part opacity"));
+        assert!(!notes(with_look(), old, crate::FORMAT_VERSION).contains("stored part opacity"));
+        assert!(!notes(with_look(), "something else", 12).contains("stored part opacity"));
+        let older = "motion \"m\": 2 binding(s) on CubismPart property 0x0123abcd ignored";
+        assert!(notes(with_look(), older, 12).contains("stored part opacity"));
+        // Fade motion data kept them as parameter curves naming parts.
+        let mut fade = with_motions();
+        fade.motions[0].curves[2].target = "Part01".into();
+        assert!(notes(fade, "something else", 12).contains("stored part opacity"));
+    }
+
     #[test]
     fn corruption_sweep_cubism_model_bin_never_panics() {
         let models = [
@@ -2573,6 +2716,7 @@ mod tests {
             ("look", with_look()),
             ("hit areas", with_hit_areas()),
             ("draw groups", with_draw_groups()),
+            ("parts", with_parts()),
         ];
         for (name, ir) in models {
             let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();

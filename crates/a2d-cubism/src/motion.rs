@@ -75,6 +75,8 @@ pub struct MotionPlayer {
     motion: usize,
     /// `(curve index, parameter index, repeats)` for every curve that resolved.
     bindings: Vec<(usize, usize, bool)>,
+    /// (part curve, part) pairs.
+    part_bindings: Vec<(usize, usize)>,
     time: f32,
     looping: bool,
     speed: f32,
@@ -94,11 +96,13 @@ impl MotionPlayer {
                 bindings.push((ci, pi, repeating.contains(&pi)));
             }
         }
+        let part_bindings =
+            m.part_curves.iter().enumerate().filter_map(|(ci, c)| Some((ci, ir.part_target(&c.target)?))).collect();
         let speed = if speed.is_finite() { speed } else { 1.0 };
         // Backwards playback starts at the end, looping or not; starting at 0 would
         // count the very first step as a finished pass.
         let start = if speed < 0.0 { m.duration.max(0.0) } else { 0.0 };
-        Some(MotionPlayer { motion, bindings, time: start, looping, speed, finished: false })
+        Some(MotionPlayer { motion, bindings, part_bindings, time: start, looping, speed, finished: false })
     }
 
     pub fn motion_index(&self) -> usize {
@@ -203,6 +207,8 @@ impl MotionPlayer {
     /// each parameter's range, or wrapped into it for a parameter that repeats
     /// (see [`CubismIr::repeating_parameters`]). Curves with no keys leave their
     /// parameter alone. A pure function of the playhead: the wrap keeps no state.
+    ///
+    /// Part opacities, clamped to 0..1, go after the parameters in `values`.
     pub fn apply(&self, ir: &CubismIr, values: &mut [f32]) {
         let Some(m) = ir.motions.get(self.motion) else { return };
         for &(ci, pi, repeats) in &self.bindings {
@@ -210,6 +216,12 @@ impl MotionPlayer {
             let Some(v) = sample(&curve.keys, self.time) else { continue };
             if let Some(slot) = values.get_mut(pi) {
                 *slot = if repeats { param.wrap(v) } else { param.clamp(v) };
+            }
+        }
+        for &(ci, part) in &self.part_bindings {
+            let Some(v) = m.part_curves.get(ci).and_then(|c| sample(&c.keys, self.time)) else { continue };
+            if let Some(slot) = values.get_mut(ir.parameters.len() + part) {
+                *slot = v.clamp(0.0, 1.0);
             }
         }
     }
