@@ -659,6 +659,9 @@ impl SkeletonPose {
     /// - A 2-bone IK at mix 0: the reference's `child.updateWorldTransform()`
     ///   drops an earlier local-mode result on the child; the early return
     ///   here keeps it.
+    /// - 2-bone IK follows the 3.8 solver. From 4.1 the reference also places the
+    ///   child at local Y zero when `stretch` is on under a uniform parent, and
+    ///   stretches the parent's Y when the constraint is `uniform`.
     /// - `skin_required` constraints are always applied (pre-existing).
     ///
     /// Two details carry over from the reference on purpose:
@@ -861,8 +864,9 @@ impl SkeletonPose {
 
         let pw = self.bones[pi].world;
         let cx = c_local.position.x;
-        // With non-uniform parent scale the child's local Y is folded away, so
-        // the solver works on the bone's own axis instead.
+        // With non-uniform parent scale the solver works on the parent's own axis
+        // and the child is placed there too: its local Y becomes zero, not only
+        // for solving. Keeping the authored Y would leave the tip off the target.
         let uniform_parent = (psx - psy).abs() <= 0.0001;
         let (cy, cwx, cwy) = if uniform_parent {
             let cy = c_local.position.y;
@@ -886,7 +890,7 @@ impl SkeletonPose {
 
         if l1 < 0.0001 {
             self.apply_ik_one(parent, target, false, stretch, false, alpha);
-            self.bones[ci].local = BoneLocal { rotation: 0.0, ..c_local };
+            self.bones[ci].local = BoneLocal { position: Vec2::new(cx, cy), rotation: 0.0, ..c_local };
             self.update_bone_world(ci);
             return;
         }
@@ -946,7 +950,7 @@ impl SkeletonPose {
         let rotation = c_local.rotation;
         let mut a2 = ((a2 + os).to_degrees() - c_local.shear.x) * s2 + os2 - rotation;
         a2 = a2d_core::math::wrap_degrees(a2);
-        self.bones[ci].local = BoneLocal { rotation: rotation + a2 * alpha, ..c_local };
+        self.bones[ci].local = BoneLocal { position: Vec2::new(cx, cy), rotation: rotation + a2 * alpha, ..c_local };
         self.update_bone_world(ci);
     }
 
@@ -2078,6 +2082,31 @@ mod tests {
         let elbow_p = positive.bones[2].world.translation();
         let elbow_n = negative.bones[2].world.translation();
         assert!((elbow_p - elbow_n).length() > 1.0, "elbows should differ: {elbow_p:?} {elbow_n:?}");
+    }
+
+    #[test]
+    fn two_bone_ik_reaches_with_an_offset_child_under_any_parent_scale() {
+        let target = Vec2::new(90.0, 70.0);
+        for scale_x in [1.0, 0.9] {
+            let mut ir = (**two_bone_ik(target, true).ir()).clone();
+            ir.bones[1].setup.scale.x = scale_x;
+            ir.bones[2].setup.position.y = 30.0;
+            let pose = SkeletonPose::new(Arc::new(ir));
+            let tip = end_effector(&pose);
+            assert!((tip - target).length() < 0.5, "scale {scale_x}: tip {tip:?} should reach {target:?}");
+        }
+    }
+
+    #[test]
+    fn two_bone_ik_puts_a_child_offset_only_sideways_on_a_non_uniform_parent() {
+        // With its Y taken as zero the child sits on the parent's origin, so
+        // there is no limb to bend and the solver leaves by its short exit.
+        let mut ir = (**two_bone_ik(Vec2::new(90.0, 70.0), true).ir()).clone();
+        ir.bones[1].setup.scale.x = 0.9;
+        ir.bones[2].setup.position = Vec2::new(0.0, 30.0);
+        let pose = SkeletonPose::new(Arc::new(ir));
+        let (parent, child) = (pose.bones[1].world.translation(), pose.bones[2].world.translation());
+        assert!((child - parent).length() < 1e-3, "child {child:?} should sit on its parent {parent:?}");
     }
 
     #[test]
