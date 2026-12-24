@@ -194,8 +194,9 @@ that writes is a package that reads.
 * The SDK's lower version bound.
 * Whether the unused translation scales and input angle scale are ever non-zero
   in the wild. They are zero in all three models, which is all that is known.
-* That the stored initial positions are always derivable from the radii; this
-  was checked on three models only.
+* In bundles, that the stored initial positions always follow from the radii was
+  checked on three models only. Loose files show they need not start at the
+  origin (section 8).
 * Three models are all that has been seen: groups with non-angle inputs on Y,
   or X/Y outputs, do not occur in them, so those branches are exercised only by
   hand-built bodies.
@@ -220,8 +221,11 @@ steps, not against the official runtime**. What is pinned, and by what:
 The assets this was built for come from an SDK generation that runs **exactly one
 step per frame with the frame's own `dt`**: no fixed-rate accumulator, no
 interpolation of inputs. That is what is implemented. The newer SDKs' frame-rate
-accumulator and output interpolation are deliberately not: no source seen carries
-a frame rate (see section 6).
+accumulator and output interpolation are not implemented. No bundle seen carries
+a frame rate (section 6), but every loose `physics3.json` examined states one
+(section 8), so for those sources per-frame stepping is a **known gap**: at a
+display rate other than the stated one they will swing differently from a
+runtime that honours it. The import reports it.
 
 ### Deliberate divergences
 
@@ -281,3 +285,34 @@ a frame rate (see section 6).
   setting we do not know. On the first model every output is curved in only 4 of 5
   motions, and the other two models (the only ones with weight below 100) were not
   checked.
+
+## 8. Loose `physics3.json`
+
+`crates/a2d-cubism/src/physics3.rs` reads the editor's JSON into the same IR as
+the bundle path. The mapping is what the Unity SDK's JSON importer
+(`Framework/Json/CubismPhysics3Json.cs`, read for understanding) does when it
+builds the serialized components of section 2:
+
+| JSON | Component field |
+|---|---|
+| `EffectiveForces.Gravity` / `Wind` | gravity / wind, unchanged |
+| input `Weight`, `Type`, `Reflect` | weight, component, inverted flag, unchanged |
+| output `VertexIndex` | particle index |
+| output `Scale` | **angle** scale only; the translation scale is zero, so an X or Y output is scaled by 0 (reported) |
+| vertex `Mobility`, `Delay`, `Acceleration`, `Radius` | unchanged; `Position` is not read |
+| `Normalization` | unchanged |
+
+**Stored positions.** In 9,554 of the 17,749 vertices of the loose files,
+`Position` is not the root-at-origin running sum of the radii: it is off by 3 to
+25 units. Every X is 0 and every link's `Position.Y` step does equal its radius,
+so the difference is the whole strand starting away from the origin. It is still
+not read, because both the Unity SDK (`CubismPhysicsSubRig.cs`, initialization)
+and the native framework (`CubismPhysics.cpp`, `Initialize`) overwrite it at
+start: root at the origin, each particle one radius further.
+
+An output reading a particle outside its chain is skipped on its own, as current
+SDKs do (section 4 drops the later ones too, matching the older SDK of the
+bundles). `Meta.Fps` is reported and not applied (section 7, Stepping): unlike
+the bundles seen, all 271 loose files examined state one (30, 60 or 120). All
+271 parse; two have one output past the end of its chain, one has no settings,
+none has a Y or X output. No playback has been compared with the official runtime.
