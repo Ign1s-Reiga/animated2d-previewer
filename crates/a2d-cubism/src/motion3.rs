@@ -66,8 +66,9 @@ struct File {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UserData {
+    /// Text in every file seen, but never used, so any other value is accepted.
     #[serde(default)]
-    value: String,
+    value: serde_json::Value,
     #[serde(rename = "Time")]
     _time: Option<IgnoredAny>,
     #[serde(flatten)]
@@ -308,7 +309,7 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     lost(ignored.other, "curve(s) with an unknown target ignored");
     lost(ignored.duplicates, "curve(s) on an already-driven parameter were replaced by a later one");
     lost(ignored.unnamed, "parameter curve(s) with no id were dropped");
-    let events = file.user_data.iter().filter(|u| !u.value.is_empty()).count();
+    let events = file.user_data.iter().filter(|u| !u.value.is_null() && u.value != "").count();
     lost(events, "user data event(s) ignored (motion events are not supported)");
     if file.user_data.len() > events {
         report.info(format!("motion {name:?}: {} user data event(s) with no value", file.user_data.len() - events));
@@ -463,10 +464,20 @@ mod tests {
     #[test]
     fn user_data_without_a_value_is_only_information() {
         let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
-            "UserData":[{"Time":0,"Value":""},{"Time":1}]}"#;
+            "UserData":[{"Time":0,"Value":""},{"Time":1},{"Time":2,"Value":null}]}"#;
         let mut report = LoadReport::new();
         parse(text, "m", &mut report).unwrap();
-        assert_eq!(report.warnings(), [Degradation::Info("motion \"m\": 2 user data event(s) with no value".into())]);
+        assert_eq!(report.warnings(), [Degradation::Info("motion \"m\": 3 user data event(s) with no value".into())]);
+    }
+
+    #[test]
+    fn an_event_value_that_is_not_text_does_not_cost_the_motion() {
+        let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
+            "UserData":[{"Time":0,"Value":5}]}"#;
+        let mut report = LoadReport::new();
+        assert_eq!(parse(text, "m", &mut report).unwrap().curves.len(), 1);
+        let line = "motion \"m\": 1 user data event(s) ignored (motion events are not supported)";
+        assert_eq!(report.warnings(), [Degradation::Note(line.into())]);
     }
 
     #[test]
@@ -489,7 +500,7 @@ mod tests {
     fn unknown_keys_are_reported_once_per_place_and_known_ones_stay_quiet() {
         let curve = |id: &str| format!(r#"{{"Target":"Parameter","Id":"{id}","Segments":[0,1],"Odd":1}}"#);
         let text = format!(
-            r#"{{"Version":3,"Extra":{{}},"Meta":{{"Duration":1,"Fps":30,"TotalUserDataSize":0,"Odd":[1]}},
+            r#"{{"Version":3,"Extra":{{}},"More":0,"Meta":{{"Duration":1,"Fps":30,"TotalUserDataSize":0,"Odd":[1]}},
             "Curves":[{},{}],"UserData":[{{"Time":0,"Value":"","Odd":null}}]}}"#,
             curve("A"),
             curve("B")
@@ -501,7 +512,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "motion \"m\": ignored unknown key `Extra`",
+                "motion \"m\": ignored unknown keys `Extra`, `More`",
                 "motion \"m\" Curves: ignored unknown key `Odd`",
                 "motion \"m\" Meta: ignored unknown key `Odd`",
                 "motion \"m\" UserData: ignored unknown key `Odd`",

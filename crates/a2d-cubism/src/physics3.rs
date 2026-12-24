@@ -461,21 +461,27 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_reported_once_per_place() {
-        let text = FILE.replace(r#""Reflect""#, r#""Odd":1,"Reflect""#).replacen(
-            r#""VertexCount":2,"#,
-            r#""VertexCount":2,"Odd":1,"#,
-            1,
-        );
-        let (_, report) = parsed(&text);
+        // One in every object; those of `PhysicsDictionary` and a vertex's
+        // `Position` are ignored whole, so theirs stay quiet.
+        let (_, report) = parsed(&FILE.replace("{\"", "{\"Odd\":1,\""));
         let lines: Vec<String> = report.warnings().iter().map(|w| w.to_string()).collect();
-        assert_eq!(
-            lines,
-            [
-                "physics Input: ignored unknown key `Odd`",
-                "physics Meta: ignored unknown key `Odd`",
-                "physics Output: ignored unknown key `Odd`",
-            ]
-        );
+        let places = [
+            "",
+            " Destination",
+            " EffectiveForces",
+            " Gravity",
+            " Input",
+            " Meta",
+            " Normalization",
+            " Normalization.Angle",
+            " Normalization.Position",
+            " Output",
+            " PhysicsSettings",
+            " Source",
+            " Vertices",
+            " Wind",
+        ];
+        assert_eq!(lines, places.map(|p| format!("physics{p}: ignored unknown key `Odd`")));
     }
 
     #[test]

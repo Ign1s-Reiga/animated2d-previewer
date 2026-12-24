@@ -194,9 +194,8 @@ that writes is a package that reads.
 * The SDK's lower version bound.
 * Whether the unused translation scales and input angle scale are ever non-zero
   in the wild. They are zero in all three models, which is all that is known.
-* In bundles, that the stored initial positions always follow from the radii was
-  checked on three models only. Loose files show they need not start at the
-  origin (section 8).
+* That the stored initial positions are always derivable from the radii was
+  checked on three bundles; every loose file examined agrees (section 8).
 * Three models are all that has been seen: groups with non-angle inputs on Y,
   or X/Y outputs, do not occur in them, so those branches are exercised only by
   hand-built bodies.
@@ -302,13 +301,12 @@ builds the serialized components of section 2:
 | vertex `Mobility`, `Delay`, `Acceleration`, `Radius` | unchanged; `Position` is not read |
 | `Normalization` | unchanged |
 
-**Stored positions.** In 9,554 of the 17,749 vertices of the loose files,
-`Position` is not the root-at-origin running sum of the radii: it is off by 3 to
-25 units. Every X is 0 and every link's `Position.Y` step does equal its radius,
-so the difference is the whole strand starting away from the origin. It is still
-not read, because both the Unity SDK (`CubismPhysicsSubRig.cs`, initialization)
-and the native framework (`CubismPhysics.cpp`, `Initialize`) overwrite it at
-start: root at the origin, each particle one radius further.
+**Stored positions.** In all 17,749 vertices of the loose files, `Position` is
+what the SDKs compute at start: root at the origin, each later particle one
+radius further. It is not read, because both the Unity SDK
+(`CubismPhysicsSubRig.cs`, initialization) and the native framework
+(`CubismPhysics.cpp`, `Initialize`) overwrite it. 1,390 of the 3,306 roots state
+a non-zero radius (3 to 25), which nothing uses, here included.
 
 An output reading a particle outside its chain is skipped on its own, as current
 SDKs do (section 4 drops the later ones too, matching the older SDK of the
