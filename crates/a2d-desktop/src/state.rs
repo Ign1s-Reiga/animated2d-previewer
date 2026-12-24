@@ -25,10 +25,9 @@ pub struct ModelEntry {
     pub default_animation: Option<String>,
     /// Whether `package` can be opened again from a bare path on the next start.
     ///
-    /// False for a model the caller decoded itself (a raw bundle, or a package
-    /// only an importer-aware caller can build): its path is not something the
-    /// viewer's own package loader understands, so remembering it would only
-    /// produce a load failure on every later start.
+    /// False for a model the caller built from something its package opener
+    /// cannot read (a raw bundle): remembering it would only produce a load
+    /// failure on every later start.
     pub reopenable: bool,
 }
 

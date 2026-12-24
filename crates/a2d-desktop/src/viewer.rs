@@ -2,8 +2,9 @@
 //!
 //! This is the glue between the package format, the runtime and the renderer,
 //! and it is shared: the window uses it to draw a frame, and the CLI uses the
-//! same type to export frames offscreen. One loader means the headless path and
-//! the on-screen path cannot disagree about what a package looks like.
+//! same type to export frames offscreen. The host opens packages for both with
+//! one function, so the headless path and the on-screen path cannot disagree
+//! about what a package looks like.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,11 +34,15 @@ pub enum ViewerError {
     NoModels,
 }
 
+/// Starts every note that repeats what the importer recorded in a package, which
+/// is how [`Viewer::load_all`] tells those from a problem found while loading.
+pub const RECORDED_AT_IMPORT: &str = "recorded at import: ";
+
 /// One package, decoded and ready to play.
 pub struct LoadedModel {
     pub package_path: PathBuf,
-    /// Whether `package_path` can be read back by [`LoadedModel::load`], which
-    /// decides whether the config may remember it.
+    /// Whether `package_path` can be read back by the host's package opener,
+    /// which decides whether the config may remember it.
     reopenable: bool,
     /// Any runtime family, behind the shared interface (spec §5). The viewer
     /// deliberately cannot name a concrete model type: knowing which family it
@@ -126,25 +131,14 @@ impl std::fmt::Debug for LoadedModel {
 }
 
 impl LoadedModel {
-    /// Whether [`LoadedModel::load`] can open a package of this model type.
-    ///
-    /// The one place that knows, so the config can tell a remembered package
-    /// that will never open from one that merely failed this time.
-    pub fn can_open(model_type: a2d_pack::ModelType) -> bool {
-        matches!(model_type, a2d_pack::ModelType::Spine)
-    }
-
-    /// Reads and decodes a package.
-    pub fn load(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
-        let package = Package::read_from(path)?;
-        for warning in &package.manifest.recorded_at_import() {
-            report.note(format!("recorded at import: {warning}"));
-        }
+    /// Decodes a Spine package already read from `path`. What was recorded at
+    /// import is the caller's to note.
+    pub fn from_package(path: &Path, package: &Package, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
         let ir = package
             .model
             .as_spine()
             .cloned()
-            .ok_or_else(|| DecodeError::UnsupportedFormat("only Spine packages can be shown yet".into()))?;
+            .ok_or_else(|| DecodeError::UnsupportedFormat("this loader reads Spine packages only".into()))?;
         let ir = Arc::new(ir);
 
         // Pages are decoded in atlas order, and a page whose file is missing
@@ -217,8 +211,8 @@ impl LoadedModel {
         let idle = IdleDirector::from_animations(model.animations(), seed);
         let mut model = model;
         let framing = frame_of(model.as_mut());
-        // Not remembered: the caller built this from something `load` cannot
-        // read back from the path (a raw bundle, a Cubism package).
+        // Not remembered unless the caller says the path can be opened again
+        // (see `reopenable`): it may have built this from a raw bundle.
         LoadedModel {
             package_path: absolute_path(path),
             model,
@@ -232,6 +226,13 @@ impl LoadedModel {
             cyclic_pick: false,
             reopenable: false,
         }
+    }
+
+    /// Marks a caller-built model as one whose package the host's opener can
+    /// read back, so the config may remember it.
+    pub fn reopenable(mut self) -> LoadedModel {
+        self.reopenable = true;
+        self
     }
 
     /// The selector entry describing this model.
@@ -441,12 +442,40 @@ impl Viewer {
     /// Loads every package that can be loaded, reporting the ones that cannot.
     ///
     /// A package that fails is skipped rather than aborting the whole viewer:
-    /// one broken character should not stop the others from opening.
-    pub fn load_all(paths: &[PathBuf], report: &mut LoadReport) -> Vec<LoadedModel> {
+    /// one broken character should not stop the others from opening. What
+    /// `open` returns was just opened from its path, so it is reopenable.
+    ///
+    /// Notes are reported in full for the packages in `named`, the ones the
+    /// user asked for. For any other, what was recorded at import is counted in
+    /// one line, and a problem found while loading is shown with its path.
+    pub fn load_all(
+        paths: &[PathBuf],
+        named: &[PathBuf],
+        open: &dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
+        report: &mut LoadReport,
+    ) -> Vec<LoadedModel> {
         let mut loaded = Vec::new();
         for path in paths {
-            match LoadedModel::load(path, report) {
-                Ok(model) => loaded.push(model),
+            let mut own = LoadReport::new();
+            let opened = open(path, &mut own);
+            if named.contains(path) {
+                report.absorb(own);
+            } else {
+                let (recorded, found): (Vec<_>, Vec<_>) =
+                    own.warnings().iter().map(ToString::to_string).partition(|n| n.starts_with(RECORDED_AT_IMPORT));
+                for note in found {
+                    report.note(format!("{}: {note}", path.display()));
+                }
+                if !recorded.is_empty() {
+                    report.note(format!(
+                        "{}: {} note(s) recorded at import not shown; open that package to see them",
+                        path.display(),
+                        recorded.len()
+                    ));
+                }
+            }
+            match opened {
+                Ok(model) => loaded.push(model.reopenable()),
                 Err(e) => report.note(format!("{} could not be loaded: {e}", path.display())),
             }
         }
@@ -1584,19 +1613,66 @@ mod tests {
         assert_eq!(framing.max, Vec2::new(1.0, 2.0));
     }
 
+    fn open_spine(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
+        LoadedModel::from_package(path, &Package::read_from(path)?, report)
+    }
+
     #[test]
     fn loading_a_missing_package_reports_rather_than_panicking() {
         let mut report = LoadReport::new();
-        let err = LoadedModel::load(Path::new("no/such.a2dpack"), &mut report).unwrap_err();
+        let err = open_spine(Path::new("no/such.a2dpack"), &mut report).unwrap_err();
         assert!(matches!(err, ViewerError::Decode(_)), "{err}");
+    }
+
+    #[test]
+    fn an_unnamed_packages_import_notes_are_counted_and_its_problems_shown() {
+        let open = |path: &Path, report: &mut LoadReport| {
+            let name = path.to_string_lossy().into_owned();
+            if name != "clean" {
+                report.note(format!("{RECORDED_AT_IMPORT}{name} first"));
+                report.note(format!("{RECORDED_AT_IMPORT}{name} second"));
+                report.note("bad texture");
+            }
+            if name == "broken" {
+                return Err(ViewerError::NoModels);
+            }
+            Ok(loaded(scripted(vec![info("idle", None)]).0))
+        };
+        let paths = ["named", "other", "clean", "broken"].map(PathBuf::from);
+        let mut report = LoadReport::new();
+        Viewer::load_all(&paths, &paths[..1], &open, &mut report);
+        let lines: Vec<_> = report.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "recorded at import: named first",
+                "recorded at import: named second",
+                "bad texture",
+                "other: bad texture",
+                "other: 2 note(s) recorded at import not shown; open that package to see them",
+                "broken: bad texture",
+                "broken: 2 note(s) recorded at import not shown; open that package to see them",
+                "broken could not be loaded: no models were loaded",
+            ]
+        );
     }
 
     #[test]
     fn loading_a_set_skips_what_cannot_load_and_says_so() {
         let mut report = LoadReport::new();
-        let loaded = Viewer::load_all(&[PathBuf::from("no/such.a2dpack")], &mut report);
+        let loaded = Viewer::load_all(&[PathBuf::from("no/such.a2dpack")], &[], &open_spine, &mut report);
         assert!(loaded.is_empty());
         assert!(report.to_string().contains("could not be loaded"), "{report}");
+    }
+
+    #[test]
+    fn a_caller_built_model_is_remembered_only_when_marked_reopenable() {
+        let built = || loaded(scripted(vec![info("idle", None)]).0);
+        for (model, remembered) in [(built(), 0), (built().reopenable(), 1)] {
+            let mut config = crate::Config::default();
+            crate::ViewerState::from_config(&config, vec![model.entry()]).write_into(&mut config);
+            assert_eq!(config.models.len(), remembered, "{:?}", config.models);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! That split is what keeps the interesting behaviour testable on a machine
 //! with no display.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -124,19 +124,15 @@ impl RunSummary {
 
 /// Runs the viewer until the user quits.
 ///
-/// The config supplies the remembered window placement and selection.
-pub fn run(options: RunOptions, report: &mut LoadReport) -> Result<RunSummary, ViewerError> {
-    run_with(options, Vec::new(), report)
-}
-
-/// Runs the viewer, showing models the caller decoded itself as well.
-///
-/// The importers sit above this crate in the dependency order (spec §3), so a
-/// model that only an importer can produce is built by the caller and handed
-/// over ready to show. The viewer never learns where it came from.
+/// The config supplies the remembered window placement and selection. The
+/// decoders and importers sit above this crate in the dependency order (spec
+/// §3), so the caller supplies `open`, which loads every package named or
+/// remembered, and may hand over `preloaded` models it built itself. The viewer
+/// never learns where a model came from.
 pub fn run_with(
     options: RunOptions,
     preloaded: Vec<LoadedModel>,
+    open: &dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
     report: &mut LoadReport,
 ) -> Result<RunSummary, ViewerError> {
     let (mut config, config_report) = Config::load();
@@ -157,7 +153,8 @@ pub fn run_with(
 
     // Packages named on the command line come first, but remembered ones are
     // kept so the selector still lists everything the user has opened before.
-    let mut paths: Vec<_> = options.packages.iter().map(|p| absolute_path(p)).collect();
+    let named: Vec<_> = options.packages.iter().map(|p| absolute_path(p)).collect();
+    let mut paths = named.clone();
     // What the caller named is what they want to see, not whichever model
     // the config last had active.
     let preferred = preloaded.first().map(|m| m.package_path.clone()).or_else(|| paths.first().cloned());
@@ -167,13 +164,12 @@ pub fn run_with(
         }
     }
 
-    // A preloaded model already covers its own path. Without this the viewer
-    // would try to read it again as a package the moment the config remembered
-    // it, and report a failure for a model that is on screen.
+    // A preloaded model already covers its own path. Without this a remembered
+    // package would be read again and listed twice.
     paths.retain(|path| !preloaded.iter().any(|m| m.package_path == *path));
 
     let mut models = preloaded;
-    models.extend(Viewer::load_all(&paths, report));
+    models.extend(Viewer::load_all(&paths, &named, open, report));
     if models.is_empty() {
         return Err(ViewerError::NoModels);
     }
