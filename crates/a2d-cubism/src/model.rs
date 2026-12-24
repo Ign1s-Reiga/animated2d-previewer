@@ -1648,6 +1648,7 @@ mod tests {
         Physics {
             gravity: (0.0, -1.0),
             wind: (0.0, 0.0),
+            fps: None,
             groups: vec![PhysicsGroup {
                 inputs: vec![PhysicsInput {
                     source: input.into(),
@@ -1794,6 +1795,22 @@ mod tests {
         let moving = value(&m, "ParamEyeLOpen");
         m.update(Duration::ZERO).expect("update");
         assert_eq!(value(&m, "ParamEyeLOpen"), moving);
+    }
+
+    #[test]
+    fn pose_at_with_a_physics_frame_rate_is_a_function_of_the_timestamp_alone() {
+        let motions = vec![sweep("S", "ParamAngleX", 40.0), hold_both("H", 0.9)];
+        let physics = || Physics { fps: Some(30.0), ..rig("ParamAngleX", "ParamEyeLOpen", 100.0) };
+        let mut fresh = with_physics(motions.clone(), physics());
+        fresh.pose_at("S", 1.01).expect("known");
+
+        let mut used = with_physics(motions, physics());
+        used.play_animation("H", PlayOptions::looping()).expect("known");
+        // Leaves part of a step on the clock and values in the input cache.
+        frames(&mut used, 123);
+        used.pose_at("S", 1.01).expect("known");
+        assert_eq!(used.values, fresh.values);
+        assert!(value(&fresh, "ParamEyeLOpen") > 0.0);
     }
 
     #[test]

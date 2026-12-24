@@ -134,8 +134,9 @@ fn physics_summary(physics: Option<&a2d_core::ir::cubism::Physics>) -> String {
         None => "none".to_string(),
         Some(p) => {
             let sum = |f: fn(&a2d_core::ir::cubism::PhysicsGroup) -> usize| p.groups.iter().map(f).sum::<usize>();
+            let rate = p.fps.map(|fps| format!(", {fps} steps/s")).unwrap_or_default();
             format!(
-                "{} groups, {} inputs, {} outputs, {} particles",
+                "{} groups, {} inputs, {} outputs, {} particles{rate}",
                 p.groups.len(),
                 sum(|g| g.inputs.len()),
                 sum(|g| g.outputs.len()),
@@ -1472,6 +1473,8 @@ mod tests {
         };
         let physics = Physics { groups: vec![group.clone(), group], ..Physics::default() };
         assert_eq!(physics_summary(Some(&physics)), "2 groups, 6 inputs, 4 outputs, 8 particles");
+        let physics = Physics { fps: Some(30.0), ..physics };
+        assert_eq!(physics_summary(Some(&physics)), "2 groups, 6 inputs, 4 outputs, 8 particles, 30 steps/s");
     }
 
     #[test]

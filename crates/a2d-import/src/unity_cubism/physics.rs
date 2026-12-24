@@ -190,7 +190,8 @@ fn component(raw: i32) -> Option<PhysicsComponent> {
 ///
 /// `None` when nothing usable is left.
 pub(super) fn to_physics(raw: &RawRig, report: &mut LoadReport) -> Option<Physics> {
-    let mut physics = Physics { gravity: raw.gravity, wind: raw.wind, groups: Vec::new() };
+    // The serialized layout read here has no rate field.
+    let mut physics = Physics { gravity: raw.gravity, wind: raw.wind, fps: None, groups: Vec::new() };
     if !physics.forces_finite() {
         report.note(format!(
             "physics: gravity {:?} or wind {:?} is not finite; physics is not recovered",

@@ -168,6 +168,7 @@ pub fn with_physics() -> CubismIr {
     ir.physics = Some(Physics {
         gravity: (0.0, -1.0),
         wind: (0.25, -0.5),
+        fps: None,
         groups: vec![
             PhysicsGroup {
                 inputs: vec![
