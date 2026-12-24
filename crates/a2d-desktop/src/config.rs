@@ -282,21 +282,29 @@ impl Config {
 
     /// Loads from `path`, falling back to defaults when it does not exist.
     ///
-    /// A missing config is the normal first-run case, not an error. A *corrupt*
-    /// one is reported and the defaults are used, because refusing to start
-    /// would leave the user with no way to fix it from inside the app.
+    /// A missing config is the normal first-run case, not an error. One that
+    /// cannot be read or understood is reported and the defaults are used,
+    /// because refusing to start would leave the user with no way to fix it from
+    /// inside the app. The next save replaces the file, so a copy is kept.
     pub fn load_from(path: &Path) -> (Config, LoadReport) {
         let mut report = LoadReport::new();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return (Config::default(), report);
+        let parsed = match std::fs::read_to_string(path) {
+            Ok(text) => Config::from_json(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), report),
+            Err(e) => Err(e.to_string()),
         };
-        match Config::from_json(&text) {
+        match parsed {
             Ok((config, load_report)) => {
                 report.absorb(load_report);
                 (config, report)
             }
             Err(e) => {
-                report.note(format!("{} could not be read ({e}); using defaults", path.display()));
+                let backup = path.with_extension("json.bak");
+                let kept = match std::fs::copy(path, &backup) {
+                    Ok(_) => format!("the old file is kept as {}", backup.display()),
+                    Err(e) => format!("the old file could not be copied ({e})"),
+                };
+                report.note(format!("{} could not be read ({e}); using defaults; {kept}", path.display()));
                 (Config::default(), report)
             }
         }
@@ -684,16 +692,22 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_falls_back_to_defaults_and_says_so() {
+    fn an_unusable_file_falls_back_to_defaults_says_so_and_keeps_a_copy() {
         let dir = std::env::temp_dir().join(format!("a2d-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("corrupt.json");
-        std::fs::write(&path, "{ this is not json").unwrap();
+        let path = dir.join("config.json");
+        // Broken JSON, and a file that is not UTF-8 at all.
+        for bytes in [b"{ this is not json".as_slice(), b"\xff\xfe{\0}\0"] {
+            std::fs::write(&path, bytes).unwrap();
+            let (config, report) = Config::load_from(&path);
+            assert_eq!(config, Config::default());
+            assert!(report.to_string().contains("using defaults"), "{report}");
 
-        let (config, report) = Config::load_from(&path);
-        assert_eq!(config, Config::default());
-        assert!(report.to_string().contains("using defaults"), "{report}");
-        let _ = std::fs::remove_file(&path);
+            // Quitting replaces the file; what the user had must survive that.
+            config.save_to(&path).unwrap();
+            assert_eq!(std::fs::read(dir.join("config.json.bak")).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
