@@ -235,7 +235,7 @@ COMMANDS:
 
 OPTIONS:
     --game <name>    importer to use: generic, spine_bytes, unity_cubism,
-                     unity_spine
+                     unity_spine, cubism_files
                      (default: guessed from the assets present)
     -o, --output     destination package directory for `import`, or a directory
                      to write rendered PNG frames into for `preview`
@@ -444,7 +444,7 @@ mod tests {
         for command in ["inspect", "import", "validate", "preview"] {
             assert!(HELP.contains(command), "help should mention {command}");
         }
-        for game in ["generic", "spine_bytes", "unity_cubism", "unity_spine"] {
+        for game in ["generic", "spine_bytes", "unity_cubism", "unity_spine", "cubism_files"] {
             assert!(HELP.contains(game), "help should mention {game}");
         }
     }

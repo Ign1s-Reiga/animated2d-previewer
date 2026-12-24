@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+mod cubism;
+pub mod cubism_files;
 pub mod detect;
 pub mod games;
 pub mod generic;
@@ -17,6 +19,7 @@ pub mod unity_spine;
 #[cfg(test)]
 mod test_fixtures;
 
+pub use cubism_files::{import_cubism_files, CubismFiles, CubismFilesPage};
 pub use detect::{classify, AssetKind};
 pub use generic::{normalize_asset_stem, SpineSourceSet};
 pub use unity_cubism::{

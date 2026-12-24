@@ -1730,6 +1730,610 @@ fn read_floats(bytes: &[u8], sections: &[u32], index: usize, count: u32, what: &
     Ok(out)
 }
 
+/// A synthetic MOC3, for this crate's tests and the importers' (`testing` feature).
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use super::*;
+
+    /// Builds a MOC3 with the section layout this parser expects.
+    ///
+    /// Laid out by hand from the module docs, so a disagreement between the two
+    /// shows up as a parse failure. It proves internal consistency only — the
+    /// layout itself is validated by the real-asset test.
+    pub struct Builder {
+        parts: Vec<&'static str>,
+        pub(super) drawables: Vec<&'static str>,
+        pub(super) parameters: Vec<(&'static str, f32, f32, f32)>,
+        deformers: Vec<&'static str>,
+        warp_divisions: (u32, u32),
+        version: u8,
+        /// Opacity of each drawable keyform, or none to omit the section the
+        /// way an older model does.
+        opacities: Option<Vec<f32>>,
+        masked: bool,
+        /// Parent deformer of each drawable; `u32::MAX` means the model root.
+        drawable_parents: Option<Vec<u32>>,
+        /// Constant angle of the rotation deformer, which its keyforms are
+        /// measured from.
+        rotation_base_angle: f32,
+        /// Drives every element from two parameters rather than one, so the
+        /// keyform grid has an axis order to get right.
+        two_axis: bool,
+        /// Whether one glue joins the first two drawables.
+        glue: bool,
+        /// Intensity of each glue keyform, in keyform order.
+        glue_intensities: Vec<f32>,
+        /// Angle of each rotation keyform, or none for all zero.
+        rotation_angles: Option<Vec<f32>>,
+        /// Opacity of each warp keyform, or none for all one.
+        warp_opacities: Option<Vec<f32>>,
+        /// Leaves the warp opacity section out, as a layout without it would.
+        omit_warp_opacity: bool,
+        /// Opacity of each rotation keyform, or none for all one.
+        rotation_opacities: Option<Vec<f32>>,
+        /// Vertex count of each drawable, or none for three each. A count of
+        /// zero gives an empty placeholder mesh with no indices.
+        vertex_counts: Option<Vec<usize>>,
+        /// Draw order of each drawable keyform, in keyform order, or none for
+        /// the resting value of 510.
+        draw_orders: Option<Vec<f32>>,
+        /// The draw-order group objects as (kind, index, self index), or none
+        /// for one art mesh per drawable in the rotated default sequence.
+        objects: Option<Vec<(u32, u32, u32)>>,
+        /// The draw-order groups as (begin, count), or none for one group
+        /// spanning every object.
+        groups: Option<Vec<(u32, u32)>>,
+        /// Leaves the group sections 81 to 86 and 88 out.
+        omit_groups: bool,
+        /// Leaves the drawable draw-order section out.
+        omit_draw_order_track: bool,
+        /// Parameters whose repeat flag is written as non-zero.
+        repeating: Vec<usize>,
+        /// Leaves the parameter repeat section out.
+        omit_repeats: bool,
+        /// What a flagged slot holds; 1 unless a test wants it refused.
+        repeat_value: u32,
+    }
+
+    impl Default for Builder {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Builder {
+        pub fn new() -> Self {
+            Builder {
+                parts: vec!["Part01", "Part02"],
+                drawables: vec!["ArtMesh1"],
+                parameters: vec![("ParamAngleX", -30.0, 30.0, 0.0), ("ParamEyeLOpen", 0.0, 1.2, 1.0)],
+                deformers: vec!["Rotation1", "Warp1"],
+                warp_divisions: (1, 1),
+                version: 2,
+                opacities: None,
+                masked: false,
+                drawable_parents: None,
+                rotation_base_angle: 0.0,
+                two_axis: false,
+                glue: false,
+                glue_intensities: vec![1.0; 3],
+                rotation_angles: None,
+                warp_opacities: None,
+                omit_warp_opacity: false,
+                rotation_opacities: None,
+                vertex_counts: None,
+                draw_orders: None,
+                objects: None,
+                groups: None,
+                omit_groups: false,
+                omit_draw_order_track: false,
+                repeating: Vec::new(),
+                omit_repeats: false,
+                repeat_value: 1,
+            }
+        }
+
+        /// Flags these parameters (by index) as repeating in section 54.
+        pub fn repeating(mut self, parameters: &[usize]) -> Self {
+            self.repeating = parameters.to_vec();
+            self
+        }
+
+        /// Writes `value` instead of 1 into the flagged slots, to test refusal.
+        pub fn repeat_flag_value(mut self, value: u32) -> Self {
+            self.repeat_value = value;
+            self
+        }
+
+        /// Writes no parameter repeat section at all.
+        pub fn without_repeat_flags(mut self) -> Self {
+            self.omit_repeats = true;
+            self
+        }
+
+        /// Sets the draw order of every drawable keyform, in keyform order.
+        /// Each drawable has three keyforms, keyed at -30, 0 and 30 on the
+        /// first parameter (six with `two_axis`).
+        pub fn draw_orders(mut self, values: &[f32]) -> Self {
+            self.draw_orders = Some(values.to_vec());
+            self
+        }
+
+        /// Sets the draw-order object list as drawable indices, every object an
+        /// art mesh with no self index, in one group spanning all of them.
+        pub fn tie_order(mut self, list: &[u32]) -> Self {
+            self.objects = Some(list.iter().map(|i| (0, *i, u32::MAX)).collect());
+            self
+        }
+
+        /// Sets the draw-order objects and groups outright.
+        pub fn group_shape(mut self, objects: &[(u32, u32, u32)], groups: &[(u32, u32)]) -> Self {
+            self.objects = Some(objects.to_vec());
+            self.groups = Some(groups.to_vec());
+            self
+        }
+
+        /// Writes only the object list, as a layout without the group sections.
+        pub fn without_groups(mut self) -> Self {
+            self.omit_groups = true;
+            self
+        }
+
+        /// Sets each drawable's vertex count; zero makes it an empty mesh.
+        pub fn vertex_counts(mut self, counts: &[usize]) -> Self {
+            self.vertex_counts = Some(counts.to_vec());
+            self
+        }
+
+        /// Gives every warp keyform an opacity, in keyform order. Without it
+        /// the section is written with every value one.
+        pub fn warp_opacities(mut self, values: &[f32]) -> Self {
+            self.warp_opacities = Some(values.to_vec());
+            self
+        }
+
+        /// Writes no drawable draw-order section at all.
+        pub fn without_draw_order_track(mut self) -> Self {
+            self.omit_draw_order_track = true;
+            self
+        }
+
+        /// Writes no warp opacity section at all.
+        pub fn without_warp_opacity(mut self) -> Self {
+            self.omit_warp_opacity = true;
+            self
+        }
+
+        /// Gives every rotation keyform an opacity, in keyform order.
+        pub fn rotation_opacities(mut self, values: &[f32]) -> Self {
+            self.rotation_opacities = Some(values.to_vec());
+            self
+        }
+
+        /// Adds one glue joining the first two drawables, with the given
+        /// intensity per keyform of the three-key axis.
+        ///
+        /// It stitches vertex 1 of the first drawable to vertex 1 of the
+        /// second with weights 0.25 and 0.75, and vertex 2 to vertex 2 with
+        /// 0.5 and 0.5.
+        pub fn glued(mut self, intensities: &[f32]) -> Self {
+            self.glue = true;
+            self.glue_intensities = intensities.to_vec();
+            self.drawables = ["ArtMesh1", "ArtMesh2"].to_vec();
+            self
+        }
+
+        /// Sets each rotation keyform's angle, in degrees, in keyform order.
+        pub fn rotation_angles(mut self, angles: &[f32]) -> Self {
+            self.rotation_angles = Some(angles.to_vec());
+            self
+        }
+
+        /// Gives the rotation deformer a constant angle to measure from.
+        pub fn rotation_base_angle(mut self, degrees: f32) -> Self {
+            self.rotation_base_angle = degrees;
+            self
+        }
+
+        /// Drives every element from a two-key axis and a three-key one, in
+        /// that order, so a wrong stride lands on a different keyform.
+        pub fn two_axis(mut self) -> Self {
+            self.two_axis = true;
+            self
+        }
+
+        /// Clips every drawable after the first to the first, and gives them
+        /// multiply blending, so the mask and flag tables are exercised.
+        pub fn masked(mut self) -> Self {
+            self.masked = true;
+            self.drawables = vec!["ArtMesh1", "ArtMesh2"];
+            self
+        }
+
+        /// Several drawables, for tests about the order they are painted in.
+        pub fn drawables(mut self, count: usize) -> Self {
+            self.drawables = ["ArtMesh1", "ArtMesh2", "ArtMesh3", "ArtMesh4"][..count.min(4)].to_vec();
+            self
+        }
+
+        /// Gives every drawable keyform an opacity, in keyform order.
+        pub fn opacities(mut self, values: &[f32]) -> Self {
+            self.opacities = Some(values.to_vec());
+            self
+        }
+
+        /// Sets each drawable's parent deformer, `u32::MAX` meaning none.
+        pub fn drawable_parents(mut self, parents: &[u32]) -> Self {
+            self.drawable_parents = Some(parents.to_vec());
+            self
+        }
+
+        /// A non-square grid, for tests where rows and columns must differ.
+        pub fn warp_divisions(mut self, rows: u32, columns: u32) -> Self {
+            self.warp_divisions = (rows, columns);
+            self
+        }
+
+        pub fn build(&self) -> Vec<u8> {
+            const SECTIONS: usize = 101;
+            let table_bytes = SECTIONS * 4;
+            let mut body: Vec<u8> = Vec::new();
+            let base = 0x40 + table_bytes;
+            let mut offsets = vec![0u32; SECTIONS];
+
+            let place = |body: &mut Vec<u8>, data: &[u8]| -> u32 {
+                let at = base + body.len();
+                body.extend_from_slice(data);
+                at as u32
+            };
+
+            // Counts.
+            let mut counts = [0u32; 32];
+            counts[count::PARTS] = self.parts.len() as u32;
+            counts[count::DRAWABLES] = self.drawables.len() as u32;
+            counts[count::PARAMETERS] = self.parameters.len() as u32;
+            counts[count::GLUES] = u32::from(self.glue);
+            // Reserved now, filled in at the end: the geometry below decides
+            // several of these.
+            let counts_at = body.len();
+            offsets[section::COUNTS] = place(&mut body, &[0u8; 128]);
+
+            // Canvas: origin at the centre, as a real model has it.
+            let canvas: Vec<u8> = [3792.0f32, 1784.0, 3138.5, 3568.0, 6277.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .chain(std::iter::repeat_n(0u8, 44))
+                .collect();
+            offsets[section::CANVAS] = place(&mut body, &canvas);
+
+            let ids = |names: &[&str]| -> Vec<u8> {
+                let mut out = Vec::with_capacity(names.len() * ID_LEN);
+                for name in names {
+                    let mut slot = [0u8; ID_LEN];
+                    slot[..name.len()].copy_from_slice(name.as_bytes());
+                    out.extend_from_slice(&slot);
+                }
+                out
+            };
+            offsets[section::PART_IDS] = place(&mut body, &ids(&self.parts));
+            offsets[section::DEFORMER_IDS] = place(&mut body, &ids(&self.deformers));
+            offsets[section::DRAWABLE_IDS] = place(&mut body, &ids(&self.drawables));
+
+            let names: Vec<&str> = self.parameters.iter().map(|p| p.0).collect();
+            offsets[section::PARAMETER_IDS] = place(&mut body, &ids(&names));
+            let floats = |pick: fn(&(&'static str, f32, f32, f32)) -> f32, p: &[(&'static str, f32, f32, f32)]| {
+                p.iter().flat_map(|e| pick(e).to_le_bytes()).collect::<Vec<u8>>()
+            };
+            offsets[section::PARAMETER_MINIMUMS] = place(&mut body, &floats(|e| e.1, &self.parameters));
+            offsets[section::PARAMETER_MAXIMUMS] = place(&mut body, &floats(|e| e.2, &self.parameters));
+            offsets[section::PARAMETER_DEFAULTS] = place(&mut body, &floats(|e| e.3, &self.parameters));
+
+            if !self.omit_repeats {
+                let flags: Vec<u8> = (0..self.parameters.len())
+                    .flat_map(|i| if self.repeating.contains(&i) { self.repeat_value } else { 0 }.to_le_bytes())
+                    .collect();
+                offsets[section::PARAMETER_REPEATS] = place(&mut body, &flags);
+            }
+
+            // Geometry: one triangle per drawable, so the offsets and totals
+            // have something to be checked against.
+            let d = self.drawables.len();
+            let verts: Vec<usize> = self.vertex_counts.clone().unwrap_or_else(|| vec![3; d]);
+            assert_eq!(verts.len(), d, "one vertex count per drawable");
+            // A mesh with vertices is one triangle (its first three); one
+            // without has nothing to index.
+            let idxs: Vec<usize> = verts.iter().map(|v| if *v >= 3 { 3 } else { 0 }).collect();
+            let u32_array = |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            offsets[section::DRAWABLE_VERTEX_COUNTS] =
+                place(&mut body, &u32_array(&verts.iter().map(|v| *v as u32).collect::<Vec<_>>()));
+            let mut voff = Vec::new();
+            let mut ioff = Vec::new();
+            let (mut vat, mut iat) = (0u32, 0u32);
+            for i in 0..d {
+                voff.push(vat);
+                ioff.push(iat);
+                vat += verts[i] as u32 * 2;
+                iat += idxs[i] as u32;
+            }
+            offsets[section::DRAWABLE_VERTEX_OFFSETS] = place(&mut body, &u32_array(&voff));
+            offsets[section::DRAWABLE_INDEX_OFFSETS] = place(&mut body, &u32_array(&ioff));
+            offsets[section::DRAWABLE_INDEX_COUNTS] =
+                place(&mut body, &u32_array(&idxs.iter().map(|v| *v as u32).collect::<Vec<_>>()));
+
+            // Each drawable is given its own `u`, so a mesh that comes out of
+            // the emitter says which drawable it came from -- which is what
+            // lets a test pin the paint *order* rather than only the count.
+            // Vertices past the third repeat the last corner.
+            let uvs: Vec<u8> = (0..d)
+                .flat_map(|i| {
+                    let tag = i as f32 * 0.125;
+                    let corners = [(tag, 0.0), (tag + 1.0, 0.0), (tag, 1.0)];
+                    (0..verts[i]).flat_map(move |v| {
+                        let (u, w) = corners[v.min(2)];
+                        [u, w]
+                    })
+                })
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            offsets[section::VERTEX_UVS] = place(&mut body, &uvs);
+            let indices: Vec<u8> =
+                (0..d).flat_map(|i| (0..idxs[i] as u16).collect::<Vec<_>>()).flat_map(|v| v.to_le_bytes()).collect();
+            offsets[section::VERTEX_INDICES] = place(&mut body, &indices);
+
+            // --- bindings -------------------------------------------------
+            // One parameter binding on the first parameter, keyed at three
+            // values, so every element has a three-keyform grid to blend over.
+            //
+            // The two-axis fixture puts a *two*-key axis first and a
+            // three-key one second. The lengths differ on purpose: with equal
+            // axes the two stride rules are transposes of each other and no
+            // test could tell them apart.
+            let axes: Vec<Vec<f32>> =
+                if self.two_axis { vec![vec![-30.0, 30.0], vec![0.0, 0.6, 1.2]] } else { vec![vec![-30.0, 0.0, 30.0]] };
+            let param_bindings = axes.len();
+            let all_keys: Vec<f32> = axes.iter().flatten().copied().collect();
+            // Per parameter: the range of bindings it drives. Parameter `i`
+            // drives axis `i`; any parameter past that is marked absent.
+            let mut owner_begin = vec![u32::MAX; self.parameters.len()];
+            let mut owner_count = vec![0u32; self.parameters.len()];
+            for (i, slot) in owner_begin.iter_mut().enumerate().take(param_bindings) {
+                *slot = i as u32;
+                owner_count[i] = 1;
+            }
+            offsets[section::PARAMETER_BINDING_BEGIN] = place(&mut body, &u32_array(&owner_begin));
+            offsets[section::PARAMETER_BINDING_COUNT] = place(&mut body, &u32_array(&owner_count));
+
+            let mut key_begin = Vec::with_capacity(param_bindings);
+            let mut at_key = 0u32;
+            for axis in &axes {
+                key_begin.push(at_key);
+                at_key += axis.len() as u32;
+            }
+            offsets[section::PARAMETER_KEY_BEGIN] = place(&mut body, &u32_array(&key_begin));
+            let key_count: Vec<u32> = axes.iter().map(|a| a.len() as u32).collect();
+            offsets[section::PARAMETER_KEY_COUNT] = place(&mut body, &u32_array(&key_count));
+            let key_bytes: Vec<u8> = all_keys.iter().flat_map(|v| v.to_le_bytes()).collect();
+            offsets[section::PARAMETER_KEYS] = place(&mut body, &key_bytes);
+
+            // One keyform binding naming those parameter bindings, in order.
+            offsets[section::KEYFORM_BINDING_BEGIN] = place(&mut body, &u32_array(&[0]));
+            offsets[section::KEYFORM_BINDING_COUNT] = place(&mut body, &u32_array(&[param_bindings as u32]));
+            let refs: Vec<u32> = (0..param_bindings as u32).collect();
+            offsets[section::PARAMETER_BINDING_REFS] = place(&mut body, &u32_array(&refs));
+
+            let per_element: usize = axes.iter().map(|a| a.len()).product();
+
+            // --- drawables ------------------------------------------------
+            let d_begin: Vec<u32> = (0..d).map(|i| (i * per_element) as u32).collect();
+            // A rotation rather than a reversal: a reversal is its own
+            // inverse, so reading this table the wrong way round would be
+            // invisible against one.
+            let sequence: Vec<u32> = (0..d as u32).map(|k| (k + 1) % d as u32).collect();
+            let objects: Vec<(u32, u32, u32)> =
+                self.objects.clone().unwrap_or_else(|| sequence.iter().map(|i| (0, *i, u32::MAX)).collect());
+            let groups: Vec<(u32, u32)> = self.groups.clone().unwrap_or_else(|| vec![(0, objects.len() as u32)]);
+            counts[count::DRAW_GROUPS] = groups.len() as u32;
+            counts[count::DRAW_OBJECTS] = objects.len() as u32;
+            // Written even when empty, so the section is located either way.
+            let list: Vec<u32> = objects.iter().map(|o| o.1).collect();
+            offsets[section::DRAW_OBJECT_INDEX] = place(&mut body, &u32_array(&list));
+            if !self.omit_groups {
+                let begins: Vec<u32> = groups.iter().map(|g| g.0).collect();
+                let sizes: Vec<u32> = groups.iter().map(|g| g.1).collect();
+                offsets[section::DRAW_GROUP_OBJECT_BEGIN] = place(&mut body, &u32_array(&begins));
+                offsets[section::DRAW_GROUP_OBJECT_COUNT] = place(&mut body, &u32_array(&sizes));
+                offsets[section::DRAW_GROUP_TOTAL_OBJECT_COUNT] = place(&mut body, &u32_array(&sizes));
+                offsets[section::DRAW_GROUP_MAX_DRAW_ORDER] = place(&mut body, &u32_array(&vec![1000; groups.len()]));
+                offsets[section::DRAW_GROUP_MIN_DRAW_ORDER] = place(&mut body, &u32_array(&vec![0; groups.len()]));
+                let kinds: Vec<u32> = objects.iter().map(|o| o.0).collect();
+                let selves: Vec<u32> = objects.iter().map(|o| o.2).collect();
+                offsets[section::DRAW_OBJECT_TYPE] = place(&mut body, &u32_array(&kinds));
+                offsets[section::DRAW_OBJECT_SELF_INDEX] = place(&mut body, &u32_array(&selves));
+            }
+            offsets[section::DRAWABLE_KEYFORM_BINDING] = place(&mut body, &u32_array(&vec![0u32; d]));
+            offsets[section::DRAWABLE_KEYFORM_BEGIN] = place(&mut body, &u32_array(&d_begin));
+            offsets[section::DRAWABLE_KEYFORM_COUNT] = place(&mut body, &u32_array(&vec![per_element as u32; d]));
+
+            if self.masked {
+                // Drawable 0 masks every later one, so begin/count close: the
+                // first contributes nothing, each of the rest one entry.
+                let begin: Vec<u32> = (0..d).map(|i| i.saturating_sub(1) as u32).collect();
+                let count: Vec<u32> = (0..d).map(|i| u32::from(i > 0)).collect();
+                offsets[section::DRAWABLE_MASK_BEGIN] = place(&mut body, &u32_array(&begin));
+                offsets[section::DRAWABLE_MASK_COUNT] = place(&mut body, &u32_array(&count));
+                offsets[section::DRAWABLE_MASKS] = place(&mut body, &u32_array(&vec![0u32; d - 1]));
+                counts[count::DRAWABLE_MASKS] = d as u32 - 1;
+                // Multiply blending plus double sided, as a real model writes it.
+                let mut flags = vec![6u8; d];
+                flags.resize(d.max(1), 6);
+                offsets[section::DRAWABLE_FLAGS] = place(&mut body, &flags);
+            }
+
+            // --- deformers ------------------------------------------------
+            // A rotation deformer at the root with a warp hanging off it, and
+            // the drawables hanging off the warp.
+            let warps = 1usize;
+            let rotations = 1usize;
+            let (div_a, div_b) = self.warp_divisions;
+            let grid_points = (div_a + 1) * (div_b + 1);
+
+            offsets[section::WARP_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
+            offsets[section::WARP_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
+            offsets[section::WARP_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
+            offsets[section::WARP_GRID_POINTS] = place(&mut body, &u32_array(&[grid_points]));
+            offsets[section::WARP_DIVISIONS_A] = place(&mut body, &u32_array(&[div_a]));
+            offsets[section::WARP_DIVISIONS_B] = place(&mut body, &u32_array(&[div_b]));
+
+            offsets[section::ROTATION_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
+            offsets[section::ROTATION_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
+            offsets[section::ROTATION_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
+            let f_array = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            let mut rotation_opacity = vec![1.0f32; per_element];
+            for (slot, v) in rotation_opacity.iter_mut().zip(self.rotation_opacities.iter().flatten()) {
+                *slot = *v;
+            }
+            offsets[section::ROTATION_KEYFORM_OPACITY] = place(&mut body, &f_array(&rotation_opacity));
+            let mut warp_opacity = vec![1.0f32; warps * per_element];
+            for (slot, v) in warp_opacity.iter_mut().zip(self.warp_opacities.iter().flatten()) {
+                *slot = *v;
+            }
+            if !self.omit_warp_opacity {
+                offsets[section::WARP_KEYFORM_OPACITY] = place(&mut body, &f_array(&warp_opacity));
+            }
+            let angles = self.rotation_angles.clone().unwrap_or_else(|| vec![0.0; per_element]);
+            offsets[section::ROTATION_KEYFORM_ANGLE] = place(&mut body, &f_array(&angles));
+            offsets[section::ROTATION_KEYFORM_ORIGIN_X] = place(&mut body, &f_array(&vec![0.0; per_element]));
+            offsets[section::ROTATION_KEYFORM_ORIGIN_Y] = place(&mut body, &f_array(&vec![0.0; per_element]));
+            offsets[section::ROTATION_KEYFORM_SCALE] = place(&mut body, &f_array(&vec![1.0; per_element]));
+            // One base angle per rotation deformer, which its keyforms are
+            // measured from.
+            offsets[section::ROTATION_BASE_ANGLE] = place(&mut body, &f_array(&[self.rotation_base_angle]));
+
+            // Deformer 0 is the rotation at the root, deformer 1 the warp.
+            offsets[section::DEFORMER_PARENT] = place(&mut body, &u32_array(&[u32::MAX, 0]));
+            offsets[section::DEFORMER_TYPE] = place(&mut body, &u32_array(&[1, 0]));
+            offsets[section::DEFORMER_INDEX_IN_TYPE] = place(&mut body, &u32_array(&[0, 0]));
+            // Drawables hang off the warp, which is deformer 1.
+            let parents = self.drawable_parents.clone().unwrap_or_else(|| vec![1u32; d]);
+            offsets[section::DRAWABLE_PARENT_DEFORMERS] = place(&mut body, &u32_array(&parents));
+
+            // --- the keyform pool ------------------------------------------
+            let warp_stride = padded_points(grid_points) as usize * 2;
+            let warp_keyforms = warps * per_element;
+            let draw_keyforms = d * per_element;
+            let warp_floats = warp_stride * warp_keyforms;
+            let draw_floats: usize = verts.iter().map(|v| padded_points(*v as u32) as usize * 2 * per_element).sum();
+
+            let warp_kf_offsets: Vec<u32> = (0..warp_keyforms).map(|k| (k * warp_stride) as u32).collect();
+            offsets[section::KEYFORM_POSITION_OFFSETS] = place(&mut body, &u32_array(&warp_kf_offsets));
+
+            let mut pool = vec![0.0f32; warp_floats + draw_floats];
+            // The grid is a regular lattice spanning 10 across by 20 down that
+            // doubles across the three keys, so a blend between them is visible
+            // in the result. With the default 1x1 divisions it is the quad
+            // (0,0)-(10,0)-(0,20)-(10,20).
+            //
+            // Stored row-major with `div_b + 1` points to a row, the
+            // orientation established in the module docs.
+            for k in 0..warp_keyforms {
+                let scale = [0.5f32, 1.0, 2.0][k % 3];
+                for pt in 0..grid_points as usize {
+                    let column = (pt % (div_b as usize + 1)) as f32;
+                    let row = (pt / (div_b as usize + 1)) as f32;
+                    pool[k * warp_stride + pt * 2] = column * 10.0 / div_b as f32 * scale;
+                    pool[k * warp_stride + pt * 2 + 1] = row * 20.0 / div_a as f32 * scale;
+                }
+            }
+            // Drawable vertices sit in the warp's unit square. In the two-axis
+            // fixture each keyform of a drawable is a different size, so a
+            // test can name which one a pose selected -- which is the whole
+            // point of that fixture.
+            let mut at = warp_floats;
+            for &count in &verts {
+                let stride = padded_points(count as u32) as usize * 2;
+                for k in 0..per_element {
+                    let reach = if self.two_axis { k as f32 + 1.0 } else { 1.0 };
+                    let corners = [0.0, 0.0, reach, 0.0, 0.0, reach];
+                    for v in 0..count {
+                        let c = v.min(2);
+                        pool[at + v * 2] = corners[c * 2];
+                        pool[at + v * 2 + 1] = corners[c * 2 + 1];
+                    }
+                    at += stride;
+                }
+            }
+            let pool_bytes: Vec<u8> = pool.iter().flat_map(|v| v.to_le_bytes()).collect();
+            offsets[section::KEYFORM_POSITIONS] = place(&mut body, &pool_bytes);
+
+            if self.opacities.is_some() || self.draw_orders.is_some() {
+                let mut opacity = vec![1.0f32; d * per_element];
+                for (slot, v) in opacity.iter_mut().zip(self.opacities.iter().flatten()) {
+                    *slot = *v;
+                }
+                let bytes: Vec<u8> = opacity.iter().flat_map(|v| v.to_le_bytes()).collect();
+                offsets[section::DRAWABLE_KEYFORM_OPACITY] = place(&mut body, &bytes);
+            }
+            if !self.omit_draw_order_track {
+                let mut order = vec![510.0f32; d * per_element];
+                for (slot, v) in order.iter_mut().zip(self.draw_orders.iter().flatten()) {
+                    *slot = *v;
+                }
+                let orders: Vec<u8> = order.iter().flat_map(|v| v.to_le_bytes()).collect();
+                offsets[section::DRAWABLE_KEYFORM_DRAW_ORDER] = place(&mut body, &orders);
+            }
+
+            if self.glue {
+                offsets[section::GLUE_IDS] = place(&mut body, &ids(&["Glue1"]));
+                offsets[section::GLUE_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
+                offsets[section::GLUE_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
+                offsets[section::GLUE_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
+                offsets[section::GLUE_MESH_A] = place(&mut body, &u32_array(&[0]));
+                offsets[section::GLUE_MESH_B] = place(&mut body, &u32_array(&[1]));
+                offsets[section::GLUE_PAIR_BEGIN] = place(&mut body, &u32_array(&[0]));
+                // Two pairs, so four entries: A then B for each.
+                offsets[section::GLUE_PAIR_COUNT] = place(&mut body, &u32_array(&[4]));
+                offsets[section::GLUE_WEIGHTS] = place(&mut body, &f_array(&[0.25, 0.75, 0.5, 0.5]));
+                let vertices: Vec<u8> = [1u16, 1, 2, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+                offsets[section::GLUE_VERTICES] = place(&mut body, &vertices);
+                offsets[section::GLUE_INTENSITIES] = place(&mut body, &f_array(&self.glue_intensities));
+                counts[count::GLUE_PAIR_ENTRIES] = 4;
+                counts[count::GLUE_KEYFORMS] = self.glue_intensities.len() as u32;
+            }
+
+            counts[count::DEFORMERS] = (warps + rotations) as u32;
+            counts[count::WARP_DEFORMERS] = warps as u32;
+            counts[count::ROTATION_DEFORMERS] = rotations as u32;
+            counts[count::WARP_KEYFORMS] = warp_keyforms as u32;
+            counts[count::ROTATION_KEYFORMS] = (rotations * per_element) as u32;
+            counts[count::DRAWABLE_KEYFORMS] = draw_keyforms as u32;
+            counts[count::KEYFORM_POSITION_FLOATS] = (warp_floats + draw_floats) as u32;
+            counts[count::PARAMETER_BINDINGS] = param_bindings as u32;
+            counts[count::PARAMETER_KEYS] = all_keys.len() as u32;
+            counts[count::KEYFORM_BINDINGS] = 1;
+            counts[count::PARAMETER_BINDING_REFS] = param_bindings as u32;
+            counts[count::UV_FLOATS] = (verts.iter().sum::<usize>() * 2) as u32;
+            counts[count::INDICES] = idxs.iter().sum::<usize>() as u32;
+
+            let counts_bytes: Vec<u8> = counts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            body[counts_at..counts_at + counts_bytes.len()].copy_from_slice(&counts_bytes);
+
+            let mut out = Vec::new();
+            out.extend_from_slice(b"MOC3");
+            out.push(self.version);
+            out.push(0); // little-endian
+            out.extend_from_slice(&[0u8; 58]);
+            // The first entry marks where the table ends, so it must lead.
+            offsets[0] = offsets[section::COUNTS];
+            debug_assert_eq!(offsets[0] as usize, base);
+            for value in &offsets {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&body);
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2171,597 +2775,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Builds a MOC3 with the section layout this parser expects.
-    ///
-    /// Laid out by hand from the module docs, so a disagreement between the two
-    /// shows up as a parse failure. It proves internal consistency only — the
-    /// layout itself is validated by the real-asset test.
-    pub(crate) struct Builder {
-        parts: Vec<&'static str>,
-        drawables: Vec<&'static str>,
-        parameters: Vec<(&'static str, f32, f32, f32)>,
-        deformers: Vec<&'static str>,
-        warp_divisions: (u32, u32),
-        version: u8,
-        /// Opacity of each drawable keyform, or none to omit the section the
-        /// way an older model does.
-        opacities: Option<Vec<f32>>,
-        masked: bool,
-        /// Parent deformer of each drawable; `u32::MAX` means the model root.
-        drawable_parents: Option<Vec<u32>>,
-        /// Constant angle of the rotation deformer, which its keyforms are
-        /// measured from.
-        rotation_base_angle: f32,
-        /// Drives every element from two parameters rather than one, so the
-        /// keyform grid has an axis order to get right.
-        two_axis: bool,
-        /// Whether one glue joins the first two drawables.
-        glue: bool,
-        /// Intensity of each glue keyform, in keyform order.
-        glue_intensities: Vec<f32>,
-        /// Angle of each rotation keyform, or none for all zero.
-        rotation_angles: Option<Vec<f32>>,
-        /// Opacity of each warp keyform, or none for all one.
-        warp_opacities: Option<Vec<f32>>,
-        /// Leaves the warp opacity section out, as a layout without it would.
-        omit_warp_opacity: bool,
-        /// Opacity of each rotation keyform, or none for all one.
-        rotation_opacities: Option<Vec<f32>>,
-        /// Vertex count of each drawable, or none for three each. A count of
-        /// zero gives an empty placeholder mesh with no indices.
-        vertex_counts: Option<Vec<usize>>,
-        /// Draw order of each drawable keyform, in keyform order, or none for
-        /// the resting value of 510.
-        draw_orders: Option<Vec<f32>>,
-        /// The draw-order group objects as (kind, index, self index), or none
-        /// for one art mesh per drawable in the rotated default sequence.
-        objects: Option<Vec<(u32, u32, u32)>>,
-        /// The draw-order groups as (begin, count), or none for one group
-        /// spanning every object.
-        groups: Option<Vec<(u32, u32)>>,
-        /// Leaves the group sections 81 to 86 and 88 out.
-        omit_groups: bool,
-        /// Leaves the drawable draw-order section out.
-        omit_draw_order_track: bool,
-        /// Parameters whose repeat flag is written as non-zero.
-        repeating: Vec<usize>,
-        /// Leaves the parameter repeat section out.
-        omit_repeats: bool,
-        /// What a flagged slot holds; 1 unless a test wants it refused.
-        repeat_value: u32,
-    }
-
-    impl Builder {
-        pub(crate) fn new() -> Self {
-            Builder {
-                parts: vec!["Part01", "Part02"],
-                drawables: vec!["ArtMesh1"],
-                parameters: vec![("ParamAngleX", -30.0, 30.0, 0.0), ("ParamEyeLOpen", 0.0, 1.2, 1.0)],
-                deformers: vec!["Rotation1", "Warp1"],
-                warp_divisions: (1, 1),
-                version: 2,
-                opacities: None,
-                masked: false,
-                drawable_parents: None,
-                rotation_base_angle: 0.0,
-                two_axis: false,
-                glue: false,
-                glue_intensities: vec![1.0; 3],
-                rotation_angles: None,
-                warp_opacities: None,
-                omit_warp_opacity: false,
-                rotation_opacities: None,
-                vertex_counts: None,
-                draw_orders: None,
-                objects: None,
-                groups: None,
-                omit_groups: false,
-                omit_draw_order_track: false,
-                repeating: Vec::new(),
-                omit_repeats: false,
-                repeat_value: 1,
-            }
-        }
-
-        /// Flags these parameters (by index) as repeating in section 54.
-        pub(crate) fn repeating(mut self, parameters: &[usize]) -> Self {
-            self.repeating = parameters.to_vec();
-            self
-        }
-
-        /// Writes `value` instead of 1 into the flagged slots, to test refusal.
-        pub(crate) fn repeat_flag_value(mut self, value: u32) -> Self {
-            self.repeat_value = value;
-            self
-        }
-
-        /// Writes no parameter repeat section at all.
-        pub(crate) fn without_repeat_flags(mut self) -> Self {
-            self.omit_repeats = true;
-            self
-        }
-
-        /// Sets the draw order of every drawable keyform, in keyform order.
-        /// Each drawable has three keyforms, keyed at -30, 0 and 30 on the
-        /// first parameter (six with `two_axis`).
-        pub(crate) fn draw_orders(mut self, values: &[f32]) -> Self {
-            self.draw_orders = Some(values.to_vec());
-            self
-        }
-
-        /// Sets the draw-order object list as drawable indices, every object an
-        /// art mesh with no self index, in one group spanning all of them.
-        pub(crate) fn tie_order(mut self, list: &[u32]) -> Self {
-            self.objects = Some(list.iter().map(|i| (0, *i, u32::MAX)).collect());
-            self
-        }
-
-        /// Sets the draw-order objects and groups outright.
-        pub(crate) fn group_shape(mut self, objects: &[(u32, u32, u32)], groups: &[(u32, u32)]) -> Self {
-            self.objects = Some(objects.to_vec());
-            self.groups = Some(groups.to_vec());
-            self
-        }
-
-        /// Writes only the object list, as a layout without the group sections.
-        pub(crate) fn without_groups(mut self) -> Self {
-            self.omit_groups = true;
-            self
-        }
-
-        /// Sets each drawable's vertex count; zero makes it an empty mesh.
-        pub(crate) fn vertex_counts(mut self, counts: &[usize]) -> Self {
-            self.vertex_counts = Some(counts.to_vec());
-            self
-        }
-
-        /// Gives every warp keyform an opacity, in keyform order. Without it
-        /// the section is written with every value one.
-        pub(crate) fn warp_opacities(mut self, values: &[f32]) -> Self {
-            self.warp_opacities = Some(values.to_vec());
-            self
-        }
-
-        /// Writes no drawable draw-order section at all.
-        pub(crate) fn without_draw_order_track(mut self) -> Self {
-            self.omit_draw_order_track = true;
-            self
-        }
-
-        /// Writes no warp opacity section at all.
-        pub(crate) fn without_warp_opacity(mut self) -> Self {
-            self.omit_warp_opacity = true;
-            self
-        }
-
-        /// Gives every rotation keyform an opacity, in keyform order.
-        pub(crate) fn rotation_opacities(mut self, values: &[f32]) -> Self {
-            self.rotation_opacities = Some(values.to_vec());
-            self
-        }
-
-        /// Adds one glue joining the first two drawables, with the given
-        /// intensity per keyform of the three-key axis.
-        ///
-        /// It stitches vertex 1 of the first drawable to vertex 1 of the
-        /// second with weights 0.25 and 0.75, and vertex 2 to vertex 2 with
-        /// 0.5 and 0.5.
-        pub(crate) fn glued(mut self, intensities: &[f32]) -> Self {
-            self.glue = true;
-            self.glue_intensities = intensities.to_vec();
-            self.drawables = ["ArtMesh1", "ArtMesh2"].to_vec();
-            self
-        }
-
-        /// Sets each rotation keyform's angle, in degrees, in keyform order.
-        pub(crate) fn rotation_angles(mut self, angles: &[f32]) -> Self {
-            self.rotation_angles = Some(angles.to_vec());
-            self
-        }
-
-        /// Gives the rotation deformer a constant angle to measure from.
-        pub(crate) fn rotation_base_angle(mut self, degrees: f32) -> Self {
-            self.rotation_base_angle = degrees;
-            self
-        }
-
-        /// Drives every element from a two-key axis and a three-key one, in
-        /// that order, so a wrong stride lands on a different keyform.
-        pub(crate) fn two_axis(mut self) -> Self {
-            self.two_axis = true;
-            self
-        }
-
-        /// Clips every drawable after the first to the first, and gives them
-        /// multiply blending, so the mask and flag tables are exercised.
-        pub(crate) fn masked(mut self) -> Self {
-            self.masked = true;
-            self.drawables = vec!["ArtMesh1", "ArtMesh2"];
-            self
-        }
-
-        /// Several drawables, for tests about the order they are painted in.
-        pub(crate) fn drawables(mut self, count: usize) -> Self {
-            self.drawables = ["ArtMesh1", "ArtMesh2", "ArtMesh3", "ArtMesh4"][..count.min(4)].to_vec();
-            self
-        }
-
-        /// Gives every drawable keyform an opacity, in keyform order.
-        pub(crate) fn opacities(mut self, values: &[f32]) -> Self {
-            self.opacities = Some(values.to_vec());
-            self
-        }
-
-        /// Sets each drawable's parent deformer, `u32::MAX` meaning none.
-        pub(crate) fn drawable_parents(mut self, parents: &[u32]) -> Self {
-            self.drawable_parents = Some(parents.to_vec());
-            self
-        }
-
-        /// A non-square grid, for tests where rows and columns must differ.
-        pub(crate) fn warp_divisions(mut self, rows: u32, columns: u32) -> Self {
-            self.warp_divisions = (rows, columns);
-            self
-        }
-
-        pub(crate) fn build(&self) -> Vec<u8> {
-            const SECTIONS: usize = 101;
-            let table_bytes = SECTIONS * 4;
-            let mut body: Vec<u8> = Vec::new();
-            let base = 0x40 + table_bytes;
-            let mut offsets = vec![0u32; SECTIONS];
-
-            let place = |body: &mut Vec<u8>, data: &[u8]| -> u32 {
-                let at = base + body.len();
-                body.extend_from_slice(data);
-                at as u32
-            };
-
-            // Counts.
-            let mut counts = [0u32; 32];
-            counts[count::PARTS] = self.parts.len() as u32;
-            counts[count::DRAWABLES] = self.drawables.len() as u32;
-            counts[count::PARAMETERS] = self.parameters.len() as u32;
-            counts[count::GLUES] = u32::from(self.glue);
-            // Reserved now, filled in at the end: the geometry below decides
-            // several of these.
-            let counts_at = body.len();
-            offsets[section::COUNTS] = place(&mut body, &[0u8; 128]);
-
-            // Canvas: origin at the centre, as a real model has it.
-            let canvas: Vec<u8> = [3792.0f32, 1784.0, 3138.5, 3568.0, 6277.0]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .chain(std::iter::repeat_n(0u8, 44))
-                .collect();
-            offsets[section::CANVAS] = place(&mut body, &canvas);
-
-            let ids = |names: &[&str]| -> Vec<u8> {
-                let mut out = Vec::with_capacity(names.len() * ID_LEN);
-                for name in names {
-                    let mut slot = [0u8; ID_LEN];
-                    slot[..name.len()].copy_from_slice(name.as_bytes());
-                    out.extend_from_slice(&slot);
-                }
-                out
-            };
-            offsets[section::PART_IDS] = place(&mut body, &ids(&self.parts));
-            offsets[section::DEFORMER_IDS] = place(&mut body, &ids(&self.deformers));
-            offsets[section::DRAWABLE_IDS] = place(&mut body, &ids(&self.drawables));
-
-            let names: Vec<&str> = self.parameters.iter().map(|p| p.0).collect();
-            offsets[section::PARAMETER_IDS] = place(&mut body, &ids(&names));
-            let floats = |pick: fn(&(&'static str, f32, f32, f32)) -> f32, p: &[(&'static str, f32, f32, f32)]| {
-                p.iter().flat_map(|e| pick(e).to_le_bytes()).collect::<Vec<u8>>()
-            };
-            offsets[section::PARAMETER_MINIMUMS] = place(&mut body, &floats(|e| e.1, &self.parameters));
-            offsets[section::PARAMETER_MAXIMUMS] = place(&mut body, &floats(|e| e.2, &self.parameters));
-            offsets[section::PARAMETER_DEFAULTS] = place(&mut body, &floats(|e| e.3, &self.parameters));
-
-            if !self.omit_repeats {
-                let flags: Vec<u8> = (0..self.parameters.len())
-                    .flat_map(|i| if self.repeating.contains(&i) { self.repeat_value } else { 0 }.to_le_bytes())
-                    .collect();
-                offsets[section::PARAMETER_REPEATS] = place(&mut body, &flags);
-            }
-
-            // Geometry: one triangle per drawable, so the offsets and totals
-            // have something to be checked against.
-            let d = self.drawables.len();
-            let verts: Vec<usize> = self.vertex_counts.clone().unwrap_or_else(|| vec![3; d]);
-            assert_eq!(verts.len(), d, "one vertex count per drawable");
-            // A mesh with vertices is one triangle (its first three); one
-            // without has nothing to index.
-            let idxs: Vec<usize> = verts.iter().map(|v| if *v >= 3 { 3 } else { 0 }).collect();
-            let u32_array = |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-            offsets[section::DRAWABLE_VERTEX_COUNTS] =
-                place(&mut body, &u32_array(&verts.iter().map(|v| *v as u32).collect::<Vec<_>>()));
-            let mut voff = Vec::new();
-            let mut ioff = Vec::new();
-            let (mut vat, mut iat) = (0u32, 0u32);
-            for i in 0..d {
-                voff.push(vat);
-                ioff.push(iat);
-                vat += verts[i] as u32 * 2;
-                iat += idxs[i] as u32;
-            }
-            offsets[section::DRAWABLE_VERTEX_OFFSETS] = place(&mut body, &u32_array(&voff));
-            offsets[section::DRAWABLE_INDEX_OFFSETS] = place(&mut body, &u32_array(&ioff));
-            offsets[section::DRAWABLE_INDEX_COUNTS] =
-                place(&mut body, &u32_array(&idxs.iter().map(|v| *v as u32).collect::<Vec<_>>()));
-
-            // Each drawable is given its own `u`, so a mesh that comes out of
-            // the emitter says which drawable it came from -- which is what
-            // lets a test pin the paint *order* rather than only the count.
-            // Vertices past the third repeat the last corner.
-            let uvs: Vec<u8> = (0..d)
-                .flat_map(|i| {
-                    let tag = i as f32 * 0.125;
-                    let corners = [(tag, 0.0), (tag + 1.0, 0.0), (tag, 1.0)];
-                    (0..verts[i]).flat_map(move |v| {
-                        let (u, w) = corners[v.min(2)];
-                        [u, w]
-                    })
-                })
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            offsets[section::VERTEX_UVS] = place(&mut body, &uvs);
-            let indices: Vec<u8> =
-                (0..d).flat_map(|i| (0..idxs[i] as u16).collect::<Vec<_>>()).flat_map(|v| v.to_le_bytes()).collect();
-            offsets[section::VERTEX_INDICES] = place(&mut body, &indices);
-
-            // --- bindings -------------------------------------------------
-            // One parameter binding on the first parameter, keyed at three
-            // values, so every element has a three-keyform grid to blend over.
-            //
-            // The two-axis fixture puts a *two*-key axis first and a
-            // three-key one second. The lengths differ on purpose: with equal
-            // axes the two stride rules are transposes of each other and no
-            // test could tell them apart.
-            let axes: Vec<Vec<f32>> =
-                if self.two_axis { vec![vec![-30.0, 30.0], vec![0.0, 0.6, 1.2]] } else { vec![vec![-30.0, 0.0, 30.0]] };
-            let param_bindings = axes.len();
-            let all_keys: Vec<f32> = axes.iter().flatten().copied().collect();
-            // Per parameter: the range of bindings it drives. Parameter `i`
-            // drives axis `i`; any parameter past that is marked absent.
-            let mut owner_begin = vec![u32::MAX; self.parameters.len()];
-            let mut owner_count = vec![0u32; self.parameters.len()];
-            for (i, slot) in owner_begin.iter_mut().enumerate().take(param_bindings) {
-                *slot = i as u32;
-                owner_count[i] = 1;
-            }
-            offsets[section::PARAMETER_BINDING_BEGIN] = place(&mut body, &u32_array(&owner_begin));
-            offsets[section::PARAMETER_BINDING_COUNT] = place(&mut body, &u32_array(&owner_count));
-
-            let mut key_begin = Vec::with_capacity(param_bindings);
-            let mut at_key = 0u32;
-            for axis in &axes {
-                key_begin.push(at_key);
-                at_key += axis.len() as u32;
-            }
-            offsets[section::PARAMETER_KEY_BEGIN] = place(&mut body, &u32_array(&key_begin));
-            let key_count: Vec<u32> = axes.iter().map(|a| a.len() as u32).collect();
-            offsets[section::PARAMETER_KEY_COUNT] = place(&mut body, &u32_array(&key_count));
-            let key_bytes: Vec<u8> = all_keys.iter().flat_map(|v| v.to_le_bytes()).collect();
-            offsets[section::PARAMETER_KEYS] = place(&mut body, &key_bytes);
-
-            // One keyform binding naming those parameter bindings, in order.
-            offsets[section::KEYFORM_BINDING_BEGIN] = place(&mut body, &u32_array(&[0]));
-            offsets[section::KEYFORM_BINDING_COUNT] = place(&mut body, &u32_array(&[param_bindings as u32]));
-            let refs: Vec<u32> = (0..param_bindings as u32).collect();
-            offsets[section::PARAMETER_BINDING_REFS] = place(&mut body, &u32_array(&refs));
-
-            let per_element: usize = axes.iter().map(|a| a.len()).product();
-
-            // --- drawables ------------------------------------------------
-            let d_begin: Vec<u32> = (0..d).map(|i| (i * per_element) as u32).collect();
-            // A rotation rather than a reversal: a reversal is its own
-            // inverse, so reading this table the wrong way round would be
-            // invisible against one.
-            let sequence: Vec<u32> = (0..d as u32).map(|k| (k + 1) % d as u32).collect();
-            let objects: Vec<(u32, u32, u32)> =
-                self.objects.clone().unwrap_or_else(|| sequence.iter().map(|i| (0, *i, u32::MAX)).collect());
-            let groups: Vec<(u32, u32)> = self.groups.clone().unwrap_or_else(|| vec![(0, objects.len() as u32)]);
-            counts[count::DRAW_GROUPS] = groups.len() as u32;
-            counts[count::DRAW_OBJECTS] = objects.len() as u32;
-            // Written even when empty, so the section is located either way.
-            let list: Vec<u32> = objects.iter().map(|o| o.1).collect();
-            offsets[section::DRAW_OBJECT_INDEX] = place(&mut body, &u32_array(&list));
-            if !self.omit_groups {
-                let begins: Vec<u32> = groups.iter().map(|g| g.0).collect();
-                let sizes: Vec<u32> = groups.iter().map(|g| g.1).collect();
-                offsets[section::DRAW_GROUP_OBJECT_BEGIN] = place(&mut body, &u32_array(&begins));
-                offsets[section::DRAW_GROUP_OBJECT_COUNT] = place(&mut body, &u32_array(&sizes));
-                offsets[section::DRAW_GROUP_TOTAL_OBJECT_COUNT] = place(&mut body, &u32_array(&sizes));
-                offsets[section::DRAW_GROUP_MAX_DRAW_ORDER] = place(&mut body, &u32_array(&vec![1000; groups.len()]));
-                offsets[section::DRAW_GROUP_MIN_DRAW_ORDER] = place(&mut body, &u32_array(&vec![0; groups.len()]));
-                let kinds: Vec<u32> = objects.iter().map(|o| o.0).collect();
-                let selves: Vec<u32> = objects.iter().map(|o| o.2).collect();
-                offsets[section::DRAW_OBJECT_TYPE] = place(&mut body, &u32_array(&kinds));
-                offsets[section::DRAW_OBJECT_SELF_INDEX] = place(&mut body, &u32_array(&selves));
-            }
-            offsets[section::DRAWABLE_KEYFORM_BINDING] = place(&mut body, &u32_array(&vec![0u32; d]));
-            offsets[section::DRAWABLE_KEYFORM_BEGIN] = place(&mut body, &u32_array(&d_begin));
-            offsets[section::DRAWABLE_KEYFORM_COUNT] = place(&mut body, &u32_array(&vec![per_element as u32; d]));
-
-            if self.masked {
-                // Drawable 0 masks every later one, so begin/count close: the
-                // first contributes nothing, each of the rest one entry.
-                let begin: Vec<u32> = (0..d).map(|i| i.saturating_sub(1) as u32).collect();
-                let count: Vec<u32> = (0..d).map(|i| u32::from(i > 0)).collect();
-                offsets[section::DRAWABLE_MASK_BEGIN] = place(&mut body, &u32_array(&begin));
-                offsets[section::DRAWABLE_MASK_COUNT] = place(&mut body, &u32_array(&count));
-                offsets[section::DRAWABLE_MASKS] = place(&mut body, &u32_array(&vec![0u32; d - 1]));
-                counts[count::DRAWABLE_MASKS] = d as u32 - 1;
-                // Multiply blending plus double sided, as a real model writes it.
-                let mut flags = vec![6u8; d];
-                flags.resize(d.max(1), 6);
-                offsets[section::DRAWABLE_FLAGS] = place(&mut body, &flags);
-            }
-
-            // --- deformers ------------------------------------------------
-            // A rotation deformer at the root with a warp hanging off it, and
-            // the drawables hanging off the warp.
-            let warps = 1usize;
-            let rotations = 1usize;
-            let (div_a, div_b) = self.warp_divisions;
-            let grid_points = (div_a + 1) * (div_b + 1);
-
-            offsets[section::WARP_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
-            offsets[section::WARP_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
-            offsets[section::WARP_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
-            offsets[section::WARP_GRID_POINTS] = place(&mut body, &u32_array(&[grid_points]));
-            offsets[section::WARP_DIVISIONS_A] = place(&mut body, &u32_array(&[div_a]));
-            offsets[section::WARP_DIVISIONS_B] = place(&mut body, &u32_array(&[div_b]));
-
-            offsets[section::ROTATION_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
-            offsets[section::ROTATION_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
-            offsets[section::ROTATION_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
-            let f_array = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-            let mut rotation_opacity = vec![1.0f32; per_element];
-            for (slot, v) in rotation_opacity.iter_mut().zip(self.rotation_opacities.iter().flatten()) {
-                *slot = *v;
-            }
-            offsets[section::ROTATION_KEYFORM_OPACITY] = place(&mut body, &f_array(&rotation_opacity));
-            let mut warp_opacity = vec![1.0f32; warps * per_element];
-            for (slot, v) in warp_opacity.iter_mut().zip(self.warp_opacities.iter().flatten()) {
-                *slot = *v;
-            }
-            if !self.omit_warp_opacity {
-                offsets[section::WARP_KEYFORM_OPACITY] = place(&mut body, &f_array(&warp_opacity));
-            }
-            let angles = self.rotation_angles.clone().unwrap_or_else(|| vec![0.0; per_element]);
-            offsets[section::ROTATION_KEYFORM_ANGLE] = place(&mut body, &f_array(&angles));
-            offsets[section::ROTATION_KEYFORM_ORIGIN_X] = place(&mut body, &f_array(&vec![0.0; per_element]));
-            offsets[section::ROTATION_KEYFORM_ORIGIN_Y] = place(&mut body, &f_array(&vec![0.0; per_element]));
-            offsets[section::ROTATION_KEYFORM_SCALE] = place(&mut body, &f_array(&vec![1.0; per_element]));
-            // One base angle per rotation deformer, which its keyforms are
-            // measured from.
-            offsets[section::ROTATION_BASE_ANGLE] = place(&mut body, &f_array(&[self.rotation_base_angle]));
-
-            // Deformer 0 is the rotation at the root, deformer 1 the warp.
-            offsets[section::DEFORMER_PARENT] = place(&mut body, &u32_array(&[u32::MAX, 0]));
-            offsets[section::DEFORMER_TYPE] = place(&mut body, &u32_array(&[1, 0]));
-            offsets[section::DEFORMER_INDEX_IN_TYPE] = place(&mut body, &u32_array(&[0, 0]));
-            // Drawables hang off the warp, which is deformer 1.
-            let parents = self.drawable_parents.clone().unwrap_or_else(|| vec![1u32; d]);
-            offsets[section::DRAWABLE_PARENT_DEFORMERS] = place(&mut body, &u32_array(&parents));
-
-            // --- the keyform pool ------------------------------------------
-            let warp_stride = padded_points(grid_points) as usize * 2;
-            let warp_keyforms = warps * per_element;
-            let draw_keyforms = d * per_element;
-            let warp_floats = warp_stride * warp_keyforms;
-            let draw_floats: usize = verts.iter().map(|v| padded_points(*v as u32) as usize * 2 * per_element).sum();
-
-            let warp_kf_offsets: Vec<u32> = (0..warp_keyforms).map(|k| (k * warp_stride) as u32).collect();
-            offsets[section::KEYFORM_POSITION_OFFSETS] = place(&mut body, &u32_array(&warp_kf_offsets));
-
-            let mut pool = vec![0.0f32; warp_floats + draw_floats];
-            // The grid is a regular lattice spanning 10 across by 20 down that
-            // doubles across the three keys, so a blend between them is visible
-            // in the result. With the default 1x1 divisions it is the quad
-            // (0,0)-(10,0)-(0,20)-(10,20).
-            //
-            // Stored row-major with `div_b + 1` points to a row, the
-            // orientation established in the module docs.
-            for k in 0..warp_keyforms {
-                let scale = [0.5f32, 1.0, 2.0][k % 3];
-                for pt in 0..grid_points as usize {
-                    let column = (pt % (div_b as usize + 1)) as f32;
-                    let row = (pt / (div_b as usize + 1)) as f32;
-                    pool[k * warp_stride + pt * 2] = column * 10.0 / div_b as f32 * scale;
-                    pool[k * warp_stride + pt * 2 + 1] = row * 20.0 / div_a as f32 * scale;
-                }
-            }
-            // Drawable vertices sit in the warp's unit square. In the two-axis
-            // fixture each keyform of a drawable is a different size, so a
-            // test can name which one a pose selected -- which is the whole
-            // point of that fixture.
-            let mut at = warp_floats;
-            for &count in &verts {
-                let stride = padded_points(count as u32) as usize * 2;
-                for k in 0..per_element {
-                    let reach = if self.two_axis { k as f32 + 1.0 } else { 1.0 };
-                    let corners = [0.0, 0.0, reach, 0.0, 0.0, reach];
-                    for v in 0..count {
-                        let c = v.min(2);
-                        pool[at + v * 2] = corners[c * 2];
-                        pool[at + v * 2 + 1] = corners[c * 2 + 1];
-                    }
-                    at += stride;
-                }
-            }
-            let pool_bytes: Vec<u8> = pool.iter().flat_map(|v| v.to_le_bytes()).collect();
-            offsets[section::KEYFORM_POSITIONS] = place(&mut body, &pool_bytes);
-
-            if self.opacities.is_some() || self.draw_orders.is_some() {
-                let mut opacity = vec![1.0f32; d * per_element];
-                for (slot, v) in opacity.iter_mut().zip(self.opacities.iter().flatten()) {
-                    *slot = *v;
-                }
-                let bytes: Vec<u8> = opacity.iter().flat_map(|v| v.to_le_bytes()).collect();
-                offsets[section::DRAWABLE_KEYFORM_OPACITY] = place(&mut body, &bytes);
-            }
-            if !self.omit_draw_order_track {
-                let mut order = vec![510.0f32; d * per_element];
-                for (slot, v) in order.iter_mut().zip(self.draw_orders.iter().flatten()) {
-                    *slot = *v;
-                }
-                let orders: Vec<u8> = order.iter().flat_map(|v| v.to_le_bytes()).collect();
-                offsets[section::DRAWABLE_KEYFORM_DRAW_ORDER] = place(&mut body, &orders);
-            }
-
-            if self.glue {
-                offsets[section::GLUE_IDS] = place(&mut body, &ids(&["Glue1"]));
-                offsets[section::GLUE_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
-                offsets[section::GLUE_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
-                offsets[section::GLUE_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
-                offsets[section::GLUE_MESH_A] = place(&mut body, &u32_array(&[0]));
-                offsets[section::GLUE_MESH_B] = place(&mut body, &u32_array(&[1]));
-                offsets[section::GLUE_PAIR_BEGIN] = place(&mut body, &u32_array(&[0]));
-                // Two pairs, so four entries: A then B for each.
-                offsets[section::GLUE_PAIR_COUNT] = place(&mut body, &u32_array(&[4]));
-                offsets[section::GLUE_WEIGHTS] = place(&mut body, &f_array(&[0.25, 0.75, 0.5, 0.5]));
-                let vertices: Vec<u8> = [1u16, 1, 2, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
-                offsets[section::GLUE_VERTICES] = place(&mut body, &vertices);
-                offsets[section::GLUE_INTENSITIES] = place(&mut body, &f_array(&self.glue_intensities));
-                counts[count::GLUE_PAIR_ENTRIES] = 4;
-                counts[count::GLUE_KEYFORMS] = self.glue_intensities.len() as u32;
-            }
-
-            counts[count::DEFORMERS] = (warps + rotations) as u32;
-            counts[count::WARP_DEFORMERS] = warps as u32;
-            counts[count::ROTATION_DEFORMERS] = rotations as u32;
-            counts[count::WARP_KEYFORMS] = warp_keyforms as u32;
-            counts[count::ROTATION_KEYFORMS] = (rotations * per_element) as u32;
-            counts[count::DRAWABLE_KEYFORMS] = draw_keyforms as u32;
-            counts[count::KEYFORM_POSITION_FLOATS] = (warp_floats + draw_floats) as u32;
-            counts[count::PARAMETER_BINDINGS] = param_bindings as u32;
-            counts[count::PARAMETER_KEYS] = all_keys.len() as u32;
-            counts[count::KEYFORM_BINDINGS] = 1;
-            counts[count::PARAMETER_BINDING_REFS] = param_bindings as u32;
-            counts[count::UV_FLOATS] = (verts.iter().sum::<usize>() * 2) as u32;
-            counts[count::INDICES] = idxs.iter().sum::<usize>() as u32;
-
-            let counts_bytes: Vec<u8> = counts.iter().flat_map(|v| v.to_le_bytes()).collect();
-            body[counts_at..counts_at + counts_bytes.len()].copy_from_slice(&counts_bytes);
-
-            let mut out = Vec::new();
-            out.extend_from_slice(b"MOC3");
-            out.push(self.version);
-            out.push(0); // little-endian
-            out.extend_from_slice(&[0u8; 58]);
-            // The first entry marks where the table ends, so it must lead.
-            offsets[0] = offsets[section::COUNTS];
-            debug_assert_eq!(offsets[0] as usize, base);
-            for value in &offsets {
-                out.extend_from_slice(&value.to_le_bytes());
-            }
-            out.extend_from_slice(&body);
-            out
-        }
-    }
+    pub(crate) use super::testing::Builder;
 
     #[test]
     fn a_model_round_trips_its_identifiers_and_ranges() {

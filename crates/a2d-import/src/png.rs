@@ -26,6 +26,23 @@ pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8], label: &str) -> R
     Ok(out)
 }
 
+/// The size of a PNG the viewer can decode, proven by decoding it; a package
+/// stores the bytes unchanged. The bytes are untrusted, so the size is capped
+/// before anything is allocated for it.
+pub(crate) fn check_png(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const LARGEST: u32 = 16384;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().map_err(|e| format!("not a readable PNG: {e}"))?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if width > LARGEST || height > LARGEST {
+        return Err(format!("it is {width}x{height}, above the {LARGEST} limit"));
+    }
+    let size = reader.output_buffer_size().ok_or("its decoded size overflows")?;
+    reader.next_frame(&mut vec![0; size]).map_err(|e| format!("not a readable PNG: {e}"))?;
+    Ok((width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

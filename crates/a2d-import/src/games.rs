@@ -16,6 +16,7 @@ use a2d_core::{DecodeError, LoadReport};
 use a2d_pack::Package;
 use a2d_unity::Bundle;
 
+use crate::cubism_files;
 use crate::detect::{classify, AssetKind};
 use crate::generic;
 
@@ -30,6 +31,8 @@ pub enum Importer {
     UnityCubism,
     /// Spine rigs packed inside Unity AssetBundles; standing models only.
     UnitySpine,
+    /// Loose Cubism folders: a `.model3.json` and the files it lists.
+    CubismFiles,
 }
 
 impl Importer {
@@ -39,6 +42,7 @@ impl Importer {
             Importer::SpineBytes => "spine_bytes",
             Importer::UnityCubism => "unity_cubism",
             Importer::UnitySpine => "unity_spine",
+            Importer::CubismFiles => "cubism_files",
         }
     }
 
@@ -48,12 +52,13 @@ impl Importer {
             "spine_bytes" | "spine-bytes" => Importer::SpineBytes,
             "unity_cubism" | "unity-cubism" => Importer::UnityCubism,
             "unity_spine" | "unity-spine" => Importer::UnitySpine,
+            "cubism_files" | "cubism-files" => Importer::CubismFiles,
             _ => return None,
         })
     }
 
-    pub fn all() -> [Importer; 4] {
-        [Importer::Generic, Importer::SpineBytes, Importer::UnityCubism, Importer::UnitySpine]
+    pub fn all() -> [Importer; 5] {
+        [Importer::Generic, Importer::SpineBytes, Importer::UnityCubism, Importer::UnitySpine, Importer::CubismFiles]
     }
 }
 
@@ -61,18 +66,22 @@ impl Importer {
 ///
 /// Only used to pick a default; `inspect` and `import` both accept an explicit
 /// choice, and an unclear guess falls back to [`Importer::Generic`] rather than
-/// asserting a source.
-pub fn guess_importer(path: &Path) -> Importer {
+/// asserting a source. A folder that holds both a `.model3.json` and Spine files
+/// is an error naming both importers.
+pub fn guess_importer(path: &Path) -> Result<Importer, DecodeError> {
     // A file identifies itself. Reading the directory it happens to sit in
     // does not, and costs far more than it sounds: a sample folder holds
     // thousands of assets, and opening the head of 256 of them to identify one
     // file took over five minutes on a real one -- long enough to read as a
     // hang rather than as slowness.
     if path.is_file() {
-        return guess_from_file(path);
+        return Ok(if cubism_files::claims_file(path) { Importer::CubismFiles } else { guess_from_file(path) });
+    }
+    if cubism_files::claims_dir(path)? {
+        return Ok(Importer::CubismFiles);
     }
     let dir = path.to_path_buf();
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Importer::Generic };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(Importer::Generic) };
 
     let mut has_unity = false;
     let mut has_doubled_suffix = false;
@@ -90,13 +99,13 @@ pub fn guess_importer(path: &Path) -> Importer {
         }
     }
 
-    match (has_doubled_suffix, has_unity) {
+    Ok(match (has_doubled_suffix, has_unity) {
         (true, _) => Importer::SpineBytes,
         // A Unity bundle could hold either shape, so the importer is not
         // guessed from that alone.
         (false, true) => Importer::Generic,
         (false, false) => Importer::Generic,
-    }
+    })
 }
 
 /// Guesses the importer for a single file, from that file alone.
@@ -193,6 +202,10 @@ pub fn discover(importer: Importer, path: &Path) -> Result<Vec<generic::SpineSou
         // a distinct choice because it labels the package's `sourceGame` and is
         // where any future layout quirk belongs.
         Importer::Generic | Importer::SpineBytes => generic::discover(path),
+        Importer::CubismFiles => Err(DecodeError::Reconstruction {
+            game: importer.as_str().to_string(),
+            message: "a Cubism folder holds no Spine file set; import it with `import_cubism_files`".to_string(),
+        }),
         Importer::UnitySpine | Importer::UnityCubism => Err(DecodeError::Reconstruction {
             game: importer.as_str().to_string(),
             message: "a Unity bundle holds objects, not loose files, so it has no file set to discover; \
@@ -227,7 +240,7 @@ pub fn import_bundle_file(importer: Importer, path: &Path) -> Result<(Package, L
     let package = match importer {
         Importer::UnityCubism => crate::import_bundle(&bytes, &mut report)?,
         Importer::UnitySpine => crate::import_spine_bundle(&bytes, &mut report)?,
-        Importer::Generic | Importer::SpineBytes => {
+        Importer::Generic | Importer::SpineBytes | Importer::CubismFiles => {
             return Err(DecodeError::UnsupportedFormat(format!(
                 "the {} importer reads loose files, not Unity bundles",
                 importer.as_str()
@@ -269,9 +282,13 @@ mod tests {
         let target = dir.join("character.json");
         std::fs::write(&target, b"{}").expect("target");
 
-        assert_eq!(guess_importer(&target), Importer::Generic, "the decoy beside it must not decide this file");
+        assert_eq!(
+            guess_importer(&target).expect("guess"),
+            Importer::Generic,
+            "the decoy beside it must not decide this file"
+        );
         // The same directory, asked as a directory, may still consult it.
-        assert_eq!(guess_importer(&dir), Importer::SpineBytes);
+        assert_eq!(guess_importer(&dir).expect("guess"), Importer::SpineBytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -280,7 +297,7 @@ mod tests {
         let dir = dir_with_a_decoy("suffix");
         let target = dir.join("hero.skel.bytes");
         std::fs::write(&target, b"not a real skeleton").expect("target");
-        assert_eq!(guess_importer(&target), Importer::SpineBytes);
+        assert_eq!(guess_importer(&target).expect("guess"), Importer::SpineBytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -289,7 +306,7 @@ mod tests {
         let dir = dir_with_a_decoy("plain");
         let target = dir.join("notes.txt");
         std::fs::write(&target, b"nothing to see").expect("target");
-        assert_eq!(guess_importer(&target), Importer::Generic);
+        assert_eq!(guess_importer(&target).expect("guess"), Importer::Generic);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -330,7 +347,11 @@ mod tests {
         assert_eq!(identify_bundle(&bytes).expect("identify"), Importer::UnitySpine);
 
         let path = bundle_file("spine", &bytes);
-        assert_eq!(guess_importer(&path), Importer::Generic, "a bundle is identified only by `identify_bundle`");
+        assert_eq!(
+            guess_importer(&path).expect("guess"),
+            Importer::Generic,
+            "a bundle is identified only by `identify_bundle`"
+        );
         let (package, _) = import_bundle_file(Importer::UnitySpine, &path).expect("import");
         assert_eq!(package.manifest.source_game, "unity_spine");
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
@@ -411,6 +432,6 @@ mod tests {
 
     #[test]
     fn guessing_on_a_missing_directory_falls_back_to_generic() {
-        assert_eq!(guess_importer(Path::new("no/such/place")), Importer::Generic);
+        assert_eq!(guess_importer(Path::new("no/such/place")).expect("guess"), Importer::Generic);
     }
 }

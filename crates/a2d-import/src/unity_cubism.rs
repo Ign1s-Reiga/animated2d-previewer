@@ -44,6 +44,7 @@ use a2d_pack::manifest::TextureEntry as PackTextureEntry;
 use a2d_pack::package::TextureFile;
 use a2d_pack::Package;
 
+use crate::cubism::{decode_moc, dedupe_names, motion_stem, record_warnings};
 use crate::png::encode_png;
 use a2d_unity::{
     animator_controller_pptr, animator_hierarchy_paths, behaviour_body, behaviour_owner_id, behaviour_owner_name,
@@ -295,7 +296,7 @@ fn motion3_path(file: &SerializedFile, info: &ObjectInfo) -> Option<String> {
 /// The lower-cased file stem of a motion source path, which is what a clip is
 /// matched on: `Assets/x/Hero_idle.motion3.json` is `hero_idle`.
 fn source_stem(path: &str) -> String {
-    fade_motion::motion_stem(path, "").to_ascii_lowercase()
+    motion_stem(path, "").to_ascii_lowercase()
 }
 
 /// Whether a source path names a given clip: an exact, case-insensitive match
@@ -333,17 +334,7 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
         message: "the bundle holds no CubismMoc, so there is no model to reconstruct".into(),
     })?;
 
-    let parsed = a2d_cubism::Moc3::parse(&moc.bytes)?;
-    let source_format = format!("cubism-moc3-v{}", parsed.version);
-    if !parsed.is_verified_version() {
-        report.warn(Degradation::Note(format!(
-            "{source_format} is newer than any layout checked against a real model; it is read on the same layout rather than refused"
-        )));
-    }
-    for note in &parsed.notes {
-        report.warn(Degradation::Note(note.clone()));
-    }
-    let mut model: a2d_core::ir::cubism::CubismIr = parsed.into();
+    let (mut model, source_format) = decode_moc(&moc.bytes, report)?;
     // Already checked against this model's parameters while inspecting (a rig
     // naming one the model lacks would make the package writer refuse the
     // whole model); what is left is usable.
@@ -364,26 +355,10 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
     model.motions = set.motions;
     model.default_motion = recovered.default_motion;
     model.handovers = recovered.handovers;
-    // Curves aimed at ids the model lacks (model-level opacity, say) are kept
-    // and playback skips them; saying so here keeps that visible at import.
-    for degradation in model.unresolved_motion_targets() {
-        report.warn(degradation);
-    }
-    // A parameter the motions suggest should repeat but the source does not
-    // mark (or, with no stored flags, one inferred to repeat); say so.
-    for degradation in model.repeat_degradations() {
-        report.warn(degradation);
-    }
-    // Recovered once, while inspecting, so its notes are not reported twice.
-    model.physics = physics;
-    for degradation in model.unresolved_physics_targets() {
-        report.warn(degradation);
-    }
-
-    let mut package = Package::from_cubism(model, moc.name.clone(), source_format);
-    // Informational only: the importer is the last layer allowed to know this,
-    // and nothing downstream branches on it (spec §2).
-    package.manifest.source_game = crate::games::Importer::UnityCubism.as_str().to_string();
+    // Physics was recovered once, while inspecting, so its notes are not
+    // reported twice.
+    let importer = crate::games::Importer::UnityCubism;
+    let mut package = crate::cubism::package(model, physics, moc.name.clone(), source_format, importer, report);
 
     // Texture pages. Unity stores these block-compressed, so they are decoded
     // and re-encoded as PNG: a package holds pages the viewer can read without
@@ -405,27 +380,6 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
 
     record_warnings(&mut package, report);
     Ok(package)
-}
-
-/// Copies the import report into the manifest, so `preview` and `validate`
-/// can show it after the bundle is gone. Notes and other degradations are kept
-/// apart; see [`crate::generic::record_report`].
-///
-/// Unresolved motion and physics targets and repeat notes are left out: they are re-derived
-/// from the IR every time the package is opened and validated, so persisting
-/// them as well would print each one twice. Order is the report's insertion order, which is
-/// deterministic for a given bundle.
-fn record_warnings(package: &mut Package, report: &LoadReport) {
-    let rederived = match &package.model {
-        a2d_pack::PackageModel::Cubism(ir) => {
-            let mut all = ir.unresolved_motion_targets();
-            all.extend(ir.unresolved_physics_targets());
-            all.extend(ir.repeat_degradations());
-            all
-        }
-        _ => Vec::new(),
-    };
-    crate::generic::record_report(package, report.warnings().iter().filter(|w| !rederived.contains(w)));
 }
 
 /// The default motion and handovers of a bundle, found without assembling a
@@ -704,7 +658,7 @@ fn merge_motions(
     all.extend(from_clips.into_iter().map(|(id, m)| (Some(id), m)));
     all.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     let mut names: Vec<String> = all.iter().map(|(_, m)| m.name.clone()).collect();
-    fade_motion::dedupe_names(&mut names, report);
+    dedupe_names(&mut names, report);
     let mut by_clip = HashMap::new();
     for ((id, mut motion), name) in all.into_iter().zip(names) {
         motion.name = name.clone();
@@ -862,7 +816,7 @@ fn motions_from_bodies<'a>(
         let result = body.and_then(|(body, name)| Ok((name, fade_motion::decode(&body)?)));
         match result {
             Ok((behaviour_name, fade)) => {
-                let stem = fade_motion::motion_stem(&fade.motion_name, &behaviour_name);
+                let stem = motion_stem(&fade.motion_name, &behaviour_name);
                 decoded.push((stem, fade));
             }
             Err(error) => report.note(format!("motion {label:?} was not recovered: {error}")),
@@ -871,7 +825,7 @@ fn motions_from_bodies<'a>(
     decoded.sort_by(|a, b| (&a.0, &a.1.motion_name).cmp(&(&b.0, &b.1.motion_name)));
 
     let mut names: Vec<String> = decoded.iter().map(|(stem, _)| stem.clone()).collect();
-    fade_motion::dedupe_names(&mut names, report);
+    dedupe_names(&mut names, report);
 
     let mut motions: Vec<Motion> =
         decoded.iter().zip(names).map(|((_, fade), name)| fade_motion::to_motion(fade, name, report)).collect();
