@@ -672,7 +672,9 @@ deformer's part is irrelevant.
 *Unverified*: values between 0 and 1, how a crossfade between two variants
 looks (both are partly transparent), part curves recovered from a real
 `AnimationClip` or fade motion (only synthetic data), and any comparison with
-the official runtime.
+the official runtime. The part visible and enabled flags (sections 7 and 8) are
+neither read nor reported; they are 1 for all 49 parts of the one model with
+part curves.
 
 On the six bundled models examined, no clip binds a `CubismPart` property (zero
 part-opacity bindings in 30 clips), every `CubismPart` component in the prefabs

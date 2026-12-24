@@ -677,10 +677,7 @@ fn recover_motions(
             .and_then(|object| behaviour_body(file, object));
         (label, body)
     });
-    let (mut motions, covered) = motions_from_bodies(items, report);
-    for motion in &mut motions {
-        fade_motion::split_part_curves(motion, model);
-    }
+    let (mut motions, covered) = motions_from_bodies(items, model, report);
     let from_clips = clip_motions(file, inventory, &covered, report);
     let by_clip = merge_motions(&mut motions, from_clips, report);
     let fade_covered = inventory
@@ -859,6 +856,7 @@ fn clip_motions(
 /// from being read.
 fn motions_from_bodies<'a>(
     items: impl IntoIterator<Item = (String, Result<(Reader<'a>, String), DecodeError>)>,
+    model: &CubismIr,
     report: &mut LoadReport,
 ) -> (Vec<Motion>, HashSet<String>) {
     let mut decoded = Vec::new();
@@ -879,6 +877,9 @@ fn motions_from_bodies<'a>(
 
     let mut motions: Vec<Motion> =
         decoded.iter().zip(names).map(|((_, fade), name)| fade_motion::to_motion(fade, name, report)).collect();
+    for motion in &mut motions {
+        fade_motion::split_part_curves(motion, model);
+    }
     motions.sort_by(|a, b| a.name.cmp(&b.name));
     // Only motions that actually decoded cover a clip, so a clip whose fade
     // data is unreadable falls back to its own curves.
@@ -1044,6 +1045,20 @@ mod tests {
     }
 
     #[test]
+    fn a_part_curve_in_fade_data_is_moved_to_the_part_curves() {
+        use super::fade_motion::tests::{body, sample};
+        use a2d_unity::Endian;
+
+        // The sample keys `ParamA` and `ParamAngleX`; here the first is a part.
+        let bytes = body(&sample(), true);
+        let items = vec![("hero".to_string(), Ok((Reader::new(&bytes, Endian::Little), "hero".to_string())))];
+        let model = CubismIr { part_ids: vec!["ParamA".into()], ..CubismIr::default() };
+        let (motions, _) = motions_from_bodies(items, &model, &mut LoadReport::new());
+        assert_eq!(motions[0].part_curves.iter().map(|c| c.target.as_str()).collect::<Vec<_>>(), ["ParamA"]);
+        assert_eq!(motions[0].curves.iter().map(|c| c.target.as_str()).collect::<Vec<_>>(), ["ParamAngleX"]);
+    }
+
+    #[test]
     fn clips_are_covered_by_decoded_fade_data_only_by_exact_stem_and_the_merge_is_deterministic() {
         use super::fade_motion::tests::{body, sample};
         use a2d_unity::Endian;
@@ -1062,7 +1077,7 @@ mod tests {
             ("broken".to_string(), Ok((rd(&junk), "broken".to_string()))),
         ];
         let mut report = LoadReport::new();
-        let (mut motions, covered) = motions_from_bodies(items, &mut report);
+        let (mut motions, covered) = motions_from_bodies(items, &CubismIr::default(), &mut report);
         assert_eq!(motions.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Hero", "Idle_02"]);
 
         // `idle` is a substring of `idle_02` but is not covered by it.

@@ -62,7 +62,7 @@
 //! A constant curve becomes one key at time zero. A dense curve becomes linear
 //! keys, **on an unverified layout** (no real clip had one); that is reported.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
 use a2d_core::{DecodeError, Degradation, LoadReport};
@@ -90,8 +90,8 @@ const SEGMENT_TOLERANCE: f32 = 1e-3;
 #[derive(Debug, Clone, Default)]
 pub(super) struct NameTable {
     by_hash: HashMap<u32, String>,
-    /// Part paths back to their ids.
-    parts: HashMap<u32, String>,
+    /// Part paths back to their ids: more than one where hashes collide.
+    parts: HashMap<u32, Vec<String>>,
     /// The hash of every path under the model's `Animator`, when the whole
     /// hierarchy could be read. `None` means it could not, and then nothing is
     /// claimed about a binding that matches no parameter.
@@ -109,11 +109,15 @@ impl NameTable {
         Ok(table)
     }
 
-    /// Adds part ids, which part-opacity bindings are matched against. A
-    /// collision only costs a name, so the first id wins.
+    /// Adds part ids, which part-opacity bindings are matched against. Two ids
+    /// with one hash are both kept, and a curve on that hash is dropped rather
+    /// than hide the wrong part.
     pub(super) fn with_parts<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> NameTable {
         for id in ids {
-            self.parts.entry(crc32_str(&format!("Parts/{id}"))).or_insert_with(|| id.to_string());
+            let sharing = self.parts.entry(crc32_str(&format!("Parts/{id}"))).or_default();
+            if !sharing.iter().any(|s| s == id) {
+                sharing.push(id.to_string());
+            }
         }
         self
     }
@@ -184,6 +188,8 @@ enum Target {
     ModelOpacity,
     /// A part's opacity; the id when the path names a part of this model.
     PartOpacity(Option<String>),
+    /// A part's opacity whose path hash several part ids (carried) share.
+    AmbiguousPart(Vec<String>),
     EyeBlink,
     LipSync,
     /// Anything else, described by script class and property hash.
@@ -209,8 +215,12 @@ fn classify(
             None => Target::Unresolved,
         },
         Some(RENDER_CONTROLLER_CLASS) if binding.attribute == opacity_hash => Target::ModelOpacity,
-        Some(PART_CLASS) if binding.attribute == opacity_hash => {
-            Target::PartOpacity(names.parts.get(&binding.path).cloned())
+        Some(PART_CLASS) if binding.attribute == opacity_hash && plain_flags => {
+            match names.parts.get(&binding.path).map(Vec::as_slice) {
+                Some([id]) => Target::PartOpacity(Some(id.clone())),
+                Some(sharing) => Target::AmbiguousPart(sharing.to_vec()),
+                None => Target::PartOpacity(None),
+            }
         }
         Some(EYE_BLINK_CLASS) if binding.attribute == eye_hash => Target::EyeBlink,
         Some(MOUTH_CLASS) if binding.attribute == mouth_hash => Target::LipSync,
@@ -229,6 +239,9 @@ struct Tally {
     /// is constant at the default from one that animates.
     opacity: Vec<usize>,
     unnamed_parts: usize,
+    ambiguous_parts: usize,
+    /// The ids those curves could have meant.
+    sharing_parts: BTreeSet<String>,
     eye_blink: usize,
     lip_sync: usize,
     other: BTreeMap<String, usize>,
@@ -414,6 +427,10 @@ pub(super) fn to_motion(
             Target::AbsentFromPrefab(hash) => tally.absent.push(hash),
             Target::ModelOpacity => tally.opacity.push(index),
             Target::PartOpacity(None) => tally.unnamed_parts += 1,
+            Target::AmbiguousPart(sharing) => {
+                tally.ambiguous_parts += 1;
+                tally.sharing_parts.extend(sharing);
+            }
             Target::EyeBlink => tally.eye_blink += 1,
             Target::LipSync => tally.lip_sync += 1,
             Target::Other(what) => *tally.other.entry(what).or_insert(0) += 1,
@@ -446,6 +463,12 @@ pub(super) fn to_motion(
     lost(&mut losses, tally.non_finite, "curve(s) held a non-finite value and were dropped");
     lost(&mut losses, tally.no_keys, "curve(s) had no keys and were dropped");
     lost(&mut losses, tally.unnamed_parts, "part-opacity curve(s) on a part not named in this bundle were dropped");
+    let sharing: Vec<&str> = tally.sharing_parts.iter().map(String::as_str).collect();
+    lost(
+        &mut losses,
+        tally.ambiguous_parts,
+        &format!("part-opacity curve(s) dropped: parts {} share a path hash", sharing.join(", ")),
+    );
     lost(&mut losses, tally.duplicates, "extra curve(s) on an already-driven parameter or part were dropped");
     if tally.unresolved > 0 {
         losses.push(Degradation::MissingReference {
@@ -1031,6 +1054,49 @@ mod tests {
         assert!(text.contains("1 eye-blink curve(s) ignored"), "{text}");
         assert!(text.contains("1 lip-sync curve(s) ignored"), "{text}");
         assert!(!text.contains("property 0x"), "none falls into the generic bucket: {text}");
+    }
+
+    #[test]
+    fn parts_whose_paths_hash_alike_get_no_curve_and_are_named() {
+        assert_eq!(crc32_str("Parts/PartvEJRBh"), crc32_str("Parts/PartItLxBa"));
+        let names = NameTable::new(["ParamA"]).expect("ids").with_parts(["PartvEJRBh", "PartItLxBa"]);
+        let c = clip(
+            vec![vec![sk(0.0, [0.0; 3], 0.0)], vec![sk(0.0, [0.0; 3], 1.0)]],
+            vec![],
+            vec![binding("Parts/PartvEJRBh", SCRIPT_PART, "Opacity"), param("ParamA")],
+        );
+        let (motion, report) = convert_with(&c, &names);
+        assert!(motion.expect("the parameter curve").part_curves.is_empty());
+        let text = report.to_string();
+        assert!(text.contains("1 part-opacity curve(s) dropped: parts PartItLxBa, PartvEJRBh share"), "{text}");
+    }
+
+    #[test]
+    fn a_part_binding_with_a_curve_flag_set_is_not_an_opacity_curve() {
+        let mut flagged = binding("Parts/PartArm", SCRIPT_PART, "Opacity");
+        flagged.is_int_curve = 1;
+        let c = clip(
+            vec![vec![sk(0.0, [0.0; 3], 0.0)], vec![sk(0.0, [0.0; 3], 1.0)]],
+            vec![],
+            vec![flagged, param("ParamA")],
+        );
+        let (m, report) = convert(&c);
+        assert!(m.part_curves.is_empty());
+        assert!(report.to_string().contains("CubismPart property"), "{report}");
+    }
+
+    #[test]
+    fn a_clip_of_only_part_curves_is_a_motion_and_a_repeated_part_keeps_its_first() {
+        let c = clip(
+            vec![vec![sk(0.0, [0.0; 3], 0.0)], vec![sk(0.0, [0.0; 3], 1.0)]],
+            vec![],
+            vec![binding("Parts/PartArm", SCRIPT_PART, "Opacity"), binding("Parts/PartArm", SCRIPT_PART, "Opacity")],
+        );
+        let (m, report) = convert(&c);
+        assert!(m.curves.is_empty());
+        let parts: Vec<(&str, f32)> = m.part_curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
+        assert_eq!(parts, [("PartArm", 0.0)]);
+        assert!(report.to_string().contains("1 extra curve(s) on an already-driven"), "{report}");
     }
 
     #[test]

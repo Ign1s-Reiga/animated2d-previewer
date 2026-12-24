@@ -65,12 +65,19 @@
 //!   package of a grouped model to re-import if it recorded the decoder's
 //!   warning; one written before that warning existed (format 4 or earlier, and
 //!   early format 5) cannot be told apart and gets no note.
+//! * Version 13: appends `part_parents: seq` of `opt u32`, one per part or none
+//!   at all, then one `curves: seq` per motion, in motion order, holding its
+//!   part curves (laid out as other curves, with a part id as the target). A
+//!   version 12 body is a prefix of a version 13 one. A version 12 or older
+//!   model reads with no parents and no part curves. The parents must pass
+//!   `CubismIr::part_parent_problem`.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
 //! `stepped: u8` (0 or 1). Motions are written in IR order and never sorted:
-//! the order is the order a viewer lists them in.
+//! the order is the order a viewer lists them in. A motion's part curves are
+//! not in this record; they are stored in the version 13 tail.
 //!
 //! Durations and fades must be finite and not negative (`-0.0` passes). A
 //! curve's fade is `None` to mean "use the motion's"; there is no sentinel
@@ -120,6 +127,7 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     validate_hit_areas(ir)?;
     validate_draw_groups(ir)?;
     validate_part_parents(ir)?;
+    validate_drawable_parts(ir)?;
     write_canvas(w, &ir.canvas);
     w.seq(&ir.parameters, write_parameter);
     write_ids(w, &ir.part_ids);
@@ -717,19 +725,25 @@ fn read_glue(r: &mut Reader<'_>) -> Result<Glue, DecodeError> {
     })
 }
 
+/// Rejects a drawable whose part does not exist, on write as well as on read.
+fn validate_drawable_parts(ir: &CubismIr) -> Result<(), DecodeError> {
+    for part in ir.drawables.iter().filter_map(|d| d.part) {
+        if part as usize >= ir.part_ids.len() {
+            return Err(DecodeError::corrupt(format!("drawable part {part} of {}", ir.part_ids.len())));
+        }
+    }
+    Ok(())
+}
+
 /// Rejects indices that point outside the table they name.
 fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
     let out_of_range = |what: &str, index: usize, len: usize| DecodeError::corrupt(format!("{what} {index} of {len}"));
+    validate_drawable_parts(ir)?;
 
     for (i, d) in ir.drawables.iter().enumerate() {
         if let Some(parent) = d.parent_deformer {
             if parent as usize >= ir.deformers.len() {
                 return Err(out_of_range("drawable parent deformer", parent as usize, ir.deformers.len()));
-            }
-        }
-        if let Some(part) = d.part {
-            if part as usize >= ir.part_ids.len() {
-                return Err(out_of_range("drawable part", part as usize, ir.part_ids.len()));
             }
         }
         if d.keyform_binding as usize >= ir.keyform_bindings.len() {
@@ -2643,6 +2657,11 @@ mod tests {
         let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("not finite");
         assert!(err.to_string().contains("not finite"), "{err}");
 
+        let mut ir = with_parts();
+        ir.drawables[0].part = Some(9);
+        let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("no such part");
+        assert!(err.to_string().contains("drawable part 9 of"), "{err}");
+
         // Replace the tail of `with_draw_groups()` (no parts stated) by one that
         // names a parent out of range, then by a non-finite part key.
         let ir = with_draw_groups();
@@ -2678,6 +2697,8 @@ mod tests {
         assert!(notes(with_look(), old, 12).contains("stored part opacity"));
         assert!(!notes(with_look(), old, crate::FORMAT_VERSION).contains("stored part opacity"));
         assert!(!notes(with_look(), "something else", 12).contains("stored part opacity"));
+        let older = "motion \"m\": 2 binding(s) on CubismPart property 0x0123abcd ignored";
+        assert!(notes(with_look(), older, 12).contains("stored part opacity"));
         // Fade motion data kept them as parameter curves naming parts.
         let mut fade = with_motions();
         fade.motions[0].curves[2].target = "Part01".into();

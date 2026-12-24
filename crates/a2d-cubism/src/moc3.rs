@@ -437,7 +437,7 @@ impl Moc3 {
 
         let parameter_bindings = read_parameter_bindings(bytes, &sections, &counts)?;
         let keyform_bindings = read_keyform_bindings(bytes, &sections, &parameter_bindings)?;
-        let drawables = read_drawables(bytes, &sections, &counts, &drawable_ids)?;
+        let drawables = read_drawables(bytes, &sections, &counts, &drawable_ids, &mut notes)?;
         let warp_deformers = read_warp_deformers(bytes, &sections, &counts, &deformer_ids)?;
         let (mut rotation_deformers, rotation_keyforms) = read_rotation_deformers(bytes, &sections, &counts)?;
         let deformers = read_deformers(bytes, &sections, &counts, &deformer_ids)?;
@@ -683,6 +683,9 @@ fn read_canvas(bytes: &[u8], sections: &[u32]) -> Result<Canvas, DecodeError> {
 /// How the note for an unusable part parent table starts.
 const NO_PART_PARENTS: &str = "part parents could not be read, so a part's opacity does not reach the parts inside it";
 
+/// How the note for an unusable drawable part table starts.
+const NO_DRAWABLE_PARTS: &str = "drawable parts could not be read, so no part's opacity reaches a mesh";
+
 /// Reads section 9. An absent or short table is reported and reads as none.
 fn read_part_parents(bytes: &[u8], sections: &[u32], parts: usize, notes: &mut Vec<String>) -> Vec<Option<u32>> {
     if parts == 0 {
@@ -750,6 +753,7 @@ fn read_drawables(
     sections: &[u32],
     counts: &Counts,
     ids: &[String],
+    notes: &mut Vec<String>,
 ) -> Result<Vec<Drawable>, DecodeError> {
     let n = counts.drawables as usize;
     if n == 0 {
@@ -769,11 +773,34 @@ fn read_drawables(
     let index_offsets = u32s(section::DRAWABLE_INDEX_OFFSETS, "drawable index offset")?;
     let index_counts = u32s(section::DRAWABLE_INDEX_COUNTS, "drawable index count")?;
 
+    // The only link from a part's opacity to a mesh, so losing it is reported.
+    let mut part: Vec<Option<u32>> = Vec::new();
+    if counts.parts > 0 {
+        match u32s(section::DRAWABLE_PART, "drawable part") {
+            Ok(owners) => {
+                let mut outside = 0usize;
+                part = owners
+                    .into_iter()
+                    .map(|p| {
+                        outside += usize::from(p != u32::MAX && p >= counts.parts);
+                        (p < counts.parts).then_some(p)
+                    })
+                    .collect();
+                if outside > 0 {
+                    notes.push(format!(
+                        "{outside} drawable(s) name a part outside the {} there are, so no part's opacity reaches them",
+                        counts.parts
+                    ));
+                }
+            }
+            Err(e) => notes.push(format!("{NO_DRAWABLE_PARTS}: {e}")),
+        }
+    }
+
     // Sections a model may predate: read where present, absent otherwise. A
     // missing one leaves every drawable unmasked, normally blended and on page
     // zero -- which is exactly how they were treated before these were read.
     let optional = |index: usize, what: &str| -> Vec<u32> { u32s(index, what).unwrap_or_default() };
-    let part = optional(section::DRAWABLE_PART, "drawable part");
     let texture = optional(section::DRAWABLE_TEXTURE, "drawable texture");
     let mask_begin = optional(section::DRAWABLE_MASK_BEGIN, "drawable mask begin");
     let mask_count = optional(section::DRAWABLE_MASK_COUNT, "drawable mask count");
@@ -906,7 +933,7 @@ fn read_drawables(
                 mask_list.get(begin..begin + mask_count[i] as usize).map(<[u32]>::to_vec).unwrap_or_default()
             },
             flags: flags.get(i).copied().unwrap_or(0),
-            part: part.get(i).copied().filter(|p| (*p as usize) < usize::MAX && *p != u32::MAX),
+            part: part.get(i).copied().flatten(),
             texture: texture.get(i).copied().unwrap_or(0),
         });
     }
@@ -1875,6 +1902,7 @@ pub mod testing {
         part_parents: Option<Vec<u32>>,
         /// Leaves the part parent section out.
         omit_part_parents: bool,
+        omit_drawable_parts: bool,
         /// Part of each drawable, or none to leave the section out.
         drawable_parts: Option<Vec<u32>>,
         /// Leaves the group sections 81 to 86 and 88 out.
@@ -1922,6 +1950,7 @@ pub mod testing {
                 part_draw_orders: None,
                 part_parents: None,
                 omit_part_parents: false,
+                omit_drawable_parts: false,
                 drawable_parts: None,
                 omit_groups: false,
                 omit_draw_order_track: false,
@@ -1993,6 +2022,12 @@ pub mod testing {
         /// Sets each drawable's part, `u32::MAX` meaning none.
         pub fn drawable_parts(mut self, parts: &[u32]) -> Self {
             self.drawable_parts = Some(parts.to_vec());
+            self
+        }
+
+        /// Writes no drawable part section at all.
+        pub fn without_drawable_parts(mut self) -> Self {
+            self.omit_drawable_parts = true;
             self
         }
 
@@ -2279,8 +2314,9 @@ pub mod testing {
                 let parents = self.part_parents.clone().unwrap_or_else(|| vec![u32::MAX; parts]);
                 offsets[section::PART_PARENTS] = place(&mut body, &u32_array(&parents));
             }
-            if let Some(owners) = &self.drawable_parts {
-                offsets[section::DRAWABLE_PART] = place(&mut body, &u32_array(owners));
+            if !self.omit_drawable_parts {
+                let owners = self.drawable_parts.clone().unwrap_or_else(|| vec![u32::MAX; self.drawables.len()]);
+                offsets[section::DRAWABLE_PART] = place(&mut body, &u32_array(&owners));
             }
             counts[count::PART_KEYFORMS] = (parts * per_element) as u32;
             let part_begin: Vec<u32> = (0..parts).map(|i| (i * per_element) as u32).collect();
@@ -2498,6 +2534,39 @@ pub(crate) mod tests {
             assert!(moc.part_parents.is_empty(), "{why}");
             assert!(moc.notes.iter().any(|n| n.starts_with(NO_PART_PARENTS) && n.contains(why)), "{:?}", moc.notes);
         }
+    }
+
+    #[test]
+    fn drawable_parts_are_read_and_an_unusable_table_or_index_is_reported_once() {
+        let owned = Builder::new().drawables(3).drawable_parts(&[1, u32::MAX, 0]).build();
+        let moc = Moc3::parse(&owned).expect("fixture");
+        assert_eq!(moc.drawables.iter().map(|d| d.part).collect::<Vec<_>>(), [Some(1), None, Some(0)]);
+        assert!(moc.notes.is_empty(), "{:?}", moc.notes);
+
+        let outside = Builder::new().drawables(3).drawable_parts(&[9, 2, 1]).build();
+        let moc = Moc3::parse(&outside).expect("still loads");
+        assert_eq!(moc.drawables.iter().map(|d| d.part).collect::<Vec<_>>(), [None, None, Some(1)]);
+        assert_eq!(moc.notes.len(), 1, "{:?}", moc.notes);
+        assert!(moc.notes[0].starts_with("2 drawable(s) name a part outside the 2"), "{:?}", moc.notes);
+
+        // Absent, then a table that starts too near the end of the file.
+        let absent = Builder::new().drawables(3).without_drawable_parts().build();
+        let mut short = owned.clone();
+        let at = (short.len() as u32 - 4).to_le_bytes();
+        short[0x40 + 39 * 4..0x40 + 39 * 4 + 4].copy_from_slice(&at);
+        for bytes in [absent, short] {
+            let moc = Moc3::parse(&bytes).expect("still loads");
+            assert!(moc.drawables.iter().all(|d| d.part.is_none()));
+            assert_eq!(moc.notes.len(), 1, "{:?}", moc.notes);
+            assert!(moc.notes[0].starts_with(NO_DRAWABLE_PARTS), "{:?}", moc.notes);
+        }
+    }
+
+    // The fixture builder writes through these constants, so only a literal can
+    // catch one of them moving.
+    #[test]
+    fn the_part_sections_are_where_the_format_puts_them() {
+        assert_eq!((section::PART_PARENTS, section::DRAWABLE_PART), (9, 39));
     }
 
     #[test]

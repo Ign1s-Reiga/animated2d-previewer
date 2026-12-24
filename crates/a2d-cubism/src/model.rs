@@ -2877,6 +2877,22 @@ mod tests {
     }
 
     #[test]
+    fn with_nothing_else_driving_a_part_still_returns_to_one_after_its_motion() {
+        // Parameters the synthetic idle does not know, so only the part is off rest.
+        let bytes = crate::moc3::tests::Builder::new().drawable_parts(&[1]).build();
+        let mut ir: CubismIr = Moc3::parse(&bytes).expect("should parse").into();
+        for (i, p) in ir.parameters.iter_mut().enumerate() {
+            p.id = format!("ParamOther{i}");
+        }
+        ir.motions = vec![part_hold("A", 0.0)];
+        let mut m = GenericCubismModel::load(ir, "test");
+        assert!(m.idle.is_empty());
+        m.play_animation("A", PlayOptions::once()).expect("known");
+        steps(&mut m, 12, Duration::from_millis(100));
+        assert_eq!(shown(&m), 1.0);
+    }
+
+    #[test]
     fn a_part_the_next_motion_does_not_key_returns_to_one_at_once_or_over_the_fade() {
         let other = || Motion { name: "B".into(), duration: 1.0, ..Motion::default() };
         let mut m = with_part_motions(vec![part_hold("A", 0.0), other()]);

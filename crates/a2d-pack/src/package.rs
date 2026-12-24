@@ -332,7 +332,11 @@ impl Package {
         // curves that name parts.
         if self.manifest.format_version < 13 {
             if let PackageModel::Cubism(ir) = &self.model {
-                let recorded = self.manifest.import_warnings.iter().any(|w| w.contains("part opacity is not applied"));
+                // Both phrases are frozen wording from old manifests. The recorded
+                // line stays in the report because it names the parts.
+                let recorded = self.manifest.import_warnings.iter().any(|w| {
+                    w.contains("part opacity is not applied") || w.contains("binding(s) on CubismPart property")
+                });
                 let stored = ir.motions.iter().flat_map(|m| &m.curves);
                 let mut stored = stored.filter(|c| ir.motion_target(&c.target).is_none());
                 if recorded || stored.any(|c| ir.part_target(&c.target).is_some()) {
