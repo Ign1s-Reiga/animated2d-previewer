@@ -591,7 +591,8 @@ re-importing clears it.
 animated2d preview <package>
 ```
 
-Open the package in the desktop viewer directly.
+Open the package in the desktop viewer directly. Without a package, reopen the character the
+viewer last showed.
 
 ---
 

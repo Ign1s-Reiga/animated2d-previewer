@@ -13,10 +13,25 @@ use std::path::PathBuf;
 /// to derive.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    Inspect { input: PathBuf, game: Option<String> },
-    Import { input: PathBuf, output: PathBuf, game: Option<String> },
-    Validate { package: PathBuf },
-    Preview { package: PathBuf, out: Option<PathBuf>, exit_after: Option<f32>, hidden: bool, game: Option<String> },
+    Inspect {
+        input: PathBuf,
+        game: Option<String>,
+    },
+    Import {
+        input: PathBuf,
+        output: PathBuf,
+        game: Option<String>,
+    },
+    Validate {
+        package: PathBuf,
+    },
+    Preview {
+        package: Option<PathBuf>,
+        out: Option<PathBuf>,
+        exit_after: Option<f32>,
+        hidden: bool,
+        game: Option<String>,
+    },
     Help,
     Version,
 }
@@ -80,9 +95,12 @@ where
         }
         "preview" => {
             let split = split_flags(rest)?;
+            // Without a path the viewer reopens its last character. Rendering
+            // frames and choosing an importer are about one given input.
+            let reopen = split.positional.is_empty() && split.output.is_none() && split.game.is_none();
             // `-o` names a directory to write the rendered frames into.
             Ok(Command::Preview {
-                package: one_path(split.positional, "preview <package>")?,
+                package: if reopen { None } else { Some(one_path(split.positional, "preview <package>")?) },
                 out: split.output,
                 exit_after: split.exit_after,
                 hidden: split.hidden,
@@ -211,6 +229,7 @@ COMMANDS:
     validate <package.a2dpack>              check a package for missing or unsupported data
     preview  <package.a2dpack> [-o <dir>]   open the viewer, or render frames to <dir>
                                             (--game applies to a Unity bundle)
+    preview                                 reopen the character the viewer last showed
     help                                    show this text
     version                                 show the version
 
@@ -306,7 +325,13 @@ mod tests {
         assert_eq!(parse_ok(&["validate", "p.a2dpack"]), Command::Validate { package: "p.a2dpack".into() });
         assert_eq!(
             parse_ok(&["preview", "p.a2dpack"]),
-            Command::Preview { package: "p.a2dpack".into(), out: None, exit_after: None, hidden: false, game: None }
+            Command::Preview {
+                package: Some("p.a2dpack".into()),
+                out: None,
+                exit_after: None,
+                hidden: false,
+                game: None
+            }
         );
         assert!(parse(["validate", "p", "--game", "unity_spine"]).is_err());
         // `preview` takes --game for a bundle, where detection can be overridden.
@@ -321,7 +346,7 @@ mod tests {
         assert_eq!(
             parse_ok(&["preview", "p.a2dpack", "-o", "frames"]),
             Command::Preview {
-                package: "p.a2dpack".into(),
+                package: Some("p.a2dpack".into()),
                 out: Some("frames".into()),
                 exit_after: None,
                 hidden: false,
@@ -331,9 +356,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_without_a_path_reopens_but_not_with_flags_about_an_input() {
+        assert_eq!(
+            parse_ok(&["preview", "--hidden"]),
+            Command::Preview { package: None, out: None, exit_after: None, hidden: true, game: None }
+        );
+        for flags in [["-o", "frames"], ["--game", "unity_spine"]] {
+            let e = parse(["preview"].into_iter().chain(flags)).unwrap_err();
+            assert!(e.to_string().contains("missing path"), "{e}");
+        }
+    }
+
+    #[test]
     fn preview_takes_a_scripted_exit_deadline() {
         let expected =
-            Command::Preview { package: "p".into(), out: None, exit_after: Some(2.5), hidden: false, game: None };
+            Command::Preview { package: Some("p".into()), out: None, exit_after: Some(2.5), hidden: false, game: None };
         assert_eq!(parse_ok(&["preview", "p", "--exit-after", "2.5"]), expected);
         assert_eq!(parse_ok(&["preview", "p", "--exit-after=2.5"]), expected);
     }
@@ -341,7 +378,7 @@ mod tests {
     #[test]
     fn preview_takes_a_hidden_flag() {
         let expected =
-            Command::Preview { package: "p".into(), out: None, exit_after: Some(1.0), hidden: true, game: None };
+            Command::Preview { package: Some("p".into()), out: None, exit_after: Some(1.0), hidden: true, game: None };
         assert_eq!(parse_ok(&["preview", "p", "--exit-after", "1", "--hidden"]), expected);
         assert_eq!(parse_ok(&["preview", "--hidden", "p", "--exit-after=1"]), expected);
     }

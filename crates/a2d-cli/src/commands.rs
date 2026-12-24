@@ -775,7 +775,7 @@ pub fn preview(
 
     match frames_dir {
         Some(dir) => export_frames(out, package_dir, dir),
-        None => open_viewer(out, package_dir, flags),
+        None => open_viewer(out, Some(package_dir), flags),
     }
 }
 
@@ -789,8 +789,16 @@ fn print_controls(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "  the tray menu has all of these except moving, scaling and mirroring.")
 }
 
-fn open_viewer(out: &mut dyn std::io::Write, package_dir: &Path, flags: ViewerFlags) -> Result<(), CliError> {
-    writeln!(out, "Opening {} in the desktop viewer.", package_dir.display())?;
+/// Opens the viewer on a package, or without one on the character it last showed.
+pub fn open_viewer(
+    out: &mut dyn std::io::Write,
+    package_dir: Option<&Path>,
+    flags: ViewerFlags,
+) -> Result<(), CliError> {
+    match package_dir {
+        Some(dir) => writeln!(out, "Opening {} in the desktop viewer.", dir.display())?,
+        None => writeln!(out, "Reopening the last character in the desktop viewer.")?,
+    }
     print_controls(out)?;
     if let Some(after) = flags.exit_after {
         writeln!(out, "  quitting automatically after {:.1}s.", after.as_secs_f32())?;
@@ -799,12 +807,16 @@ fn open_viewer(out: &mut dyn std::io::Write, package_dir: &Path, flags: ViewerFl
 
     let mut report = LoadReport::new();
     let options = a2d_desktop::RunOptions {
-        packages: vec![package_dir.to_path_buf()],
+        packages: package_dir.map(Path::to_path_buf).into_iter().collect(),
         exit_after: flags.exit_after,
         hidden: flags.hidden,
     };
     let result = a2d_desktop::run_with(options, Vec::new(), &open_package, &mut report);
-    print_report(out, &report)?;
+    if package_dir.is_none() && report.is_empty() && matches!(result, Err(ViewerError::NoModels)) {
+        writeln!(out, "No character is remembered yet. Open one with: animated2d preview <package>")?;
+    } else {
+        print_report(out, &report)?;
+    }
 
     let summary = result?;
     // Frames presented is the one observable proof that the window really drew,

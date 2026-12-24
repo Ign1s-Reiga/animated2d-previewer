@@ -63,6 +63,9 @@ pub enum Action {
 pub struct ViewerState {
     models: Vec<ModelEntry>,
     active: usize,
+    /// The model the config had active did not load, so another stands in for
+    /// it until the user picks one.
+    stand_in: bool,
     /// Each model's own settings by index, apart from the live fields below,
     /// which are the active model's. No key means the defaults.
     settings: BTreeMap<usize, ModelConfig>,
@@ -87,6 +90,7 @@ impl Default for ViewerState {
         ViewerState {
             models: Vec::new(),
             active: 0,
+            stand_in: false,
             settings: BTreeMap::new(),
             animation: 0,
             shown: None,
@@ -136,8 +140,11 @@ impl ViewerState {
             .filter(|p| state.models.iter().any(|m| m.package == *p))
             .map(std::path::Path::to_path_buf)
             .or_else(|| config.active_model().map(|m| m.package.clone()));
-        if let Some(at) = wanted.as_ref().and_then(|w| state.models.iter().position(|m| m.package == *w)) {
-            state.active = at;
+        if let Some(wanted) = wanted {
+            match state.models.iter().position(|m| m.package == wanted) {
+                Some(at) => state.active = at,
+                None => state.stand_in = true,
+            }
         }
         state.settings = state
             .models
@@ -195,8 +202,9 @@ impl ViewerState {
     /// Folds the current state back into a config for saving.
     ///
     /// Every reopenable model's settings are written. Entries for models that
-    /// did not load are left as they are, and `config.active` moves only when
-    /// the active model is one that can be remembered.
+    /// did not load are left as they are. `config.active` moves only when the
+    /// active model can be remembered and is not standing in for one that did
+    /// not load, which may be back next time.
     pub fn write_into(&self, config: &mut Config) {
         config.window.always_on_top = self.always_on_top;
         config.window.click_through = self.click_through;
@@ -211,7 +219,7 @@ impl ViewerState {
             if let Some(entry) = entry {
                 config.models[at] = entry;
             }
-            if i == self.active {
+            if i == self.active && !self.stand_in {
                 active = at;
             }
         }
@@ -220,6 +228,12 @@ impl ViewerState {
 
     pub fn models(&self) -> &[ModelEntry] {
         &self.models
+    }
+
+    /// Whether the active model is shown only because the remembered one did not
+    /// load.
+    pub fn is_stand_in(&self) -> bool {
+        self.stand_in
     }
 
     pub fn active_index(&self) -> usize {
@@ -320,6 +334,7 @@ impl ViewerState {
             self.settings.insert(self.active, current);
         }
         self.active = index;
+        self.stand_in = false;
         self.apply_settings();
         self.dirty = true;
         true
@@ -1073,6 +1088,24 @@ mod tests {
         assert_eq!(live(&s), (2.0, Vec2::new(20.0, -2.0), true, Some("wave")));
         s.write_into(&mut config);
         assert_eq!(config.models, before);
+    }
+
+    #[test]
+    fn a_stand_in_does_not_replace_the_remembered_model_until_the_user_switches() {
+        let mut config = Config {
+            models: ["villain", "hero", "away"].map(|n| settled(n, "idle", 1.0)).to_vec(),
+            active: 2,
+            ..Default::default()
+        };
+        let mut s = ViewerState::from_config(&config, state().models);
+        assert!(s.is_stand_in());
+        s.write_into(&mut config);
+        assert_eq!(config.active, 2, "the model that did not load may be back next time");
+
+        s.next_model();
+        assert!(!s.is_stand_in());
+        s.write_into(&mut config);
+        assert_eq!(config.active, 0, "a model the user picked is the one to remember");
     }
 
     #[test]
