@@ -1057,7 +1057,8 @@ mod tests {
             part: None,
             texture,
         };
-        let ir = CubismIr { drawables: vec![drawable(0), drawable(1), drawable(7)], ..CubismIr::default() };
+        let ir =
+            CubismIr { drawables: vec![drawable(0), drawable(1), drawable(2), drawable(7)], ..CubismIr::default() };
         let page = |file: &str| TextureEntry { file: file.into(), size: None, premultiplied_alpha: false };
         // The first page's file is missing, so the found files hold one entry.
         let found = [TextureFile { file: "b.png".into(), bytes: vec![] }];
@@ -1071,7 +1072,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(pages, ["a.png", "page 7"]);
+        assert_eq!(pages, ["a.png", "page 2", "page 7"]);
     }
 
     #[test]

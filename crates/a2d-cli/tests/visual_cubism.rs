@@ -461,6 +461,7 @@ fn a_missing_first_page_leaves_the_second_in_its_slot() {
     for (with_motion, label) in [(true, "lost-motion"), (false, "lost-rest")] {
         let (frames, text) = export_pages(two_page_package(1, with_motion), &["texture_00.png"], label);
         assert!(frames.iter().all(|f| *f == [MAGENTA, YELLOW]), "{frames:?}\n{text}");
+        assert_eq!(text.matches("a placeholder is drawn instead").count(), 1, "one page, one note: {text}");
     }
 }
 
@@ -480,8 +481,7 @@ fn a_page_index_beyond_the_list_is_reported_and_drawn_with_the_placeholder() {
 #[test]
 fn switching_models_replaces_the_pages_and_the_placeholder() {
     let Some(gpu) = gpu() else { return };
-    let loaded = |b_page: u32| {
-        let package = two_page_package(b_page, true);
+    let loaded = |package: a2d_pack::Package| {
         let ir = package.model.as_cubism().cloned().expect("fixture is a Cubism model");
         let pages = package
             .textures
@@ -496,10 +496,16 @@ fn switching_models_replaces_the_pages_and_the_placeholder() {
     };
     let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
     let viewport = Viewport::new(SIZE, SIZE);
-    let mut viewer = a2d_desktop::Viewer::new(gpu.clone(), vec![loaded(1), loaded(9)]).expect("viewer");
+    // One blue page, so B's page 1 is the placeholder and nothing green may survive the switch.
+    let mut one_page = two_page_package(1, true);
+    one_page.textures.truncate(1);
+    one_page.textures[0].bytes =
+        a2d_render::encode_png(&Rgba8Image::solid(4, 4, BLUE)).expect("the page should encode");
+    let models = vec![loaded(two_page_package(1, true)), loaded(one_page)];
+    let mut viewer = a2d_desktop::Viewer::new(gpu.clone(), models).expect("viewer");
     viewer.pose_at("idle", 0.0).expect("idle should exist");
     let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO);
-    for (model, b) in [(0, YELLOW), (1, MAGENTA), (0, YELLOW)] {
+    for (model, a, b) in [(0, GREEN, YELLOW), (1, BLUE, MAGENTA), (0, GREEN, YELLOW)] {
         viewer.set_active(model).expect("switch");
         viewer.pose_at("idle", 0.0).expect("idle should exist");
         viewer.render(target.view(), target.format(), viewport, camera, false).expect("render");
@@ -508,6 +514,6 @@ fn switching_models_replaces_the_pages_and_the_placeholder() {
             let at = ((SIZE / 2 * SIZE + x) * 4) as usize;
             image.pixels[at..at + 4].to_vec()
         };
-        assert_eq!((at(SIZE * 3 / 10), at(SIZE * 7 / 10)), (GREEN.to_vec(), b.to_vec()), "model {model}");
+        assert_eq!((at(SIZE * 3 / 10), at(SIZE * 7 / 10)), (a.to_vec(), b.to_vec()), "model {model}");
     }
 }

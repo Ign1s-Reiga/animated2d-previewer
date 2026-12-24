@@ -373,7 +373,8 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
 ///
 /// Drawables name pages by number, but a bundle stores its textures in object
 /// order. With several pages they are sorted by the number in `texture_NN`;
-/// when a name does not give one, object order is kept and reported.
+/// when the names do not count from 0 without a gap, object order is kept and
+/// reported.
 fn add_pages(
     package: &mut Package,
     mut textures: Vec<a2d_unity::Texture>,
@@ -385,17 +386,26 @@ fn add_pages(
             digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<u32>().ok()).flatten()
         };
         let numbers: Option<std::collections::HashSet<u32>> = textures.iter().map(|t| number(&t.name)).collect();
-        // Two names with one number settle nothing either.
-        if numbers.is_some_and(|n| n.len() == textures.len()) {
+        // All different and all below the count: exactly 0, 1, 2 and so on. With a
+        // gap, a page would land in a slot other than its own number.
+        if numbers.is_some_and(|n| n.len() == textures.len() && n.iter().all(|i| (*i as usize) < textures.len())) {
             textures.sort_by_key(|t| number(&t.name));
         } else {
             report.warn(Degradation::Note(
-                "the texture names do not number the pages; they are kept in bundle order, which is unconfirmed".into(),
+                "the texture names do not number the pages from 0 without a gap; \
+                 they are kept in bundle order, which is unconfirmed"
+                    .into(),
             ));
         }
     }
-    for (index, texture) in textures.into_iter().enumerate() {
-        let name = format!("{}.png", sanitize(&texture.name, index));
+    let mut names: Vec<String> = textures.iter().enumerate().map(|(i, t)| sanitize(&t.name, i)).collect();
+    let distinct: std::collections::HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    if distinct.len() < names.len() {
+        // A page is looked up by its file name, so sharing one shows the wrong image.
+        names = (0..names.len()).map(|i| format!("texture_{i:02}")).collect();
+    }
+    for (texture, name) in textures.into_iter().zip(names) {
+        let name = format!("{name}.png");
         let png = encode_png(texture.width, texture.height, &texture.rgba, &name)?;
         package.manifest.textures.push(PackTextureEntry {
             file: name.clone(),
@@ -1184,9 +1194,15 @@ mod tests {
         let sorted = |files: &[&str]| files.iter().map(|f| format!("{f}.png")).collect::<Vec<_>>();
         assert_eq!(order(&["texture_01", "texture_00"]), (sorted(&["texture_00", "texture_01"]), false));
         // By number, not by text.
-        assert_eq!(order(&["texture_10", "texture_2"]), (sorted(&["texture_2", "texture_10"]), false));
+        let mixed = ["texture_02", "texture_1", "texture_0"];
+        assert_eq!(order(&mixed), (sorted(&["texture_0", "texture_1", "texture_02"]), false));
+        // A gap or a start other than 0 would put a page in another page's slot.
+        assert_eq!(order(&["texture_02", "texture_00"]), (sorted(&["texture_02", "texture_00"]), true));
+        assert_eq!(order(&["texture_02", "texture_01"]), (sorted(&["texture_02", "texture_01"]), true));
         assert_eq!(order(&["texture_01", "body"]), (sorted(&["texture_01", "body"]), true));
         assert_eq!(order(&["texture_01", "texture_1"]), (sorted(&["texture_01", "texture_1"]), true));
+        // Names that become one file name would make every such page show the first.
+        assert_eq!(order(&["Body", "body", "x"]), (sorted(&["texture_00", "texture_01", "texture_02"]), true));
         // One page is left alone whatever it is called.
         assert_eq!(order(&["body"]), (sorted(&["body"]), false));
     }

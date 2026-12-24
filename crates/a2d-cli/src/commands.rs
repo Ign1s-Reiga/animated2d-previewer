@@ -527,20 +527,27 @@ fn cubism_pages(package: &Package, report: &mut LoadReport) -> Vec<CubismPage> {
             Some(file) => match a2d_render::decode_png(&file.bytes, &entry.file) {
                 Ok(image) => Some(image),
                 Err(e) => {
-                    report.note(format!("texture page {:?} could not be decoded: {e}", entry.file));
+                    report.note(format!(
+                        "texture page {:?} could not be decoded, so a placeholder is drawn instead: {e}",
+                        entry.file
+                    ));
                     None
                 }
             },
             None => {
-                report.note(format!("texture page {:?} is listed but missing from the package", entry.file));
+                report.note(format!(
+                    "texture page {:?} is listed but missing from the package; a placeholder is drawn instead",
+                    entry.file
+                ));
                 None
             }
         };
         pages.push((entry.file.clone(), image, entry.premultiplied_alpha));
     }
-    // An empty list is reported by the caller as a whole.
     let listed = pages.len();
-    if let Some(ir) = package.model.as_cubism().filter(|_| listed > 0) {
+    if listed == 0 {
+        report.note("the package lists no texture; a placeholder is drawn instead");
+    } else if let Some(ir) = package.model.as_cubism() {
         let beyond = ir.drawables.iter().filter(|d| d.texture as usize >= listed).count();
         if beyond > 0 {
             report.note(format!(
@@ -607,14 +614,12 @@ fn cubism_loaded(
 
     let mut pages = Vec::new();
     for (name, image, premultiplied) in cubism_pages(package, report) {
-        match &image {
-            Some(image) => summary += &format!("Texture:   {name} {}x{}\n", image.width, image.height),
-            None => report.note(format!("texture page {name:?} is unavailable; a placeholder is drawn instead")),
+        if let Some(image) = &image {
+            summary += &format!("Texture:   {name} {}x{}\n", image.width, image.height);
         }
         pages.push((name, image, premultiplied, Default::default()));
     }
     if pages.is_empty() {
-        report.note("the package lists no texture; a placeholder is drawn instead");
         pages.push(("missing".to_string(), None, false, Default::default()));
     }
 
@@ -741,13 +746,13 @@ fn render_cubism_pose(
                 renderer.textures_mut().upload(&gpu, name, image, *premultiplied, Default::default())?;
             }
             None => {
-                writeln!(out, "Texture:   none; drawing untextured")?;
+                writeln!(out, "Texture:   {name} unavailable; drawing a placeholder")?;
                 renderer.textures_mut().install_fallback(&gpu)?;
             }
         }
     }
     if pages.is_empty() {
-        writeln!(out, "Texture:   none; drawing untextured")?;
+        writeln!(out, "Texture:   none; drawing a placeholder")?;
     }
     // Last, so that it takes no page's slot and catches any index past them.
     renderer.textures_mut().install_fallback(&gpu)?;
