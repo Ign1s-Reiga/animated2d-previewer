@@ -26,6 +26,18 @@
 //! As the SDK reads them: a motion's missing or negative fade is 1 second, a
 //! curve's missing or negative fade means "use the motion's".
 //!
+//! # Mouth opening
+//!
+//! A `Model`/`LipSync` curve is combined into the curves of the mouth parameters
+//! (the `LipSync` group of the `model3.json`), as the native framework does: a
+//! parameter the motion keys gets its own curve plus this one, any other gets
+//! this one alone. Playback clamps the sum. A constant side leaves the other
+//! curve's keys as they are; otherwise the sum is exact on the merged key times.
+//! One limit, for loops, noted when a motion has it: the source runs each curve
+//! back to its start from its own last key. Where both move and do not end
+//! alike, the sum closes differently, from the earlier last key to the end of
+//! the pass.
+//!
 //! # Looping
 //!
 //! As in the native framework, a looping pass lasts `Duration + 1 / Fps` and
@@ -50,6 +62,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::json_keys::{Unknown, UnknownKeys};
+use crate::motion::sample_closing;
 
 /// The SDK's fade time when the file gives none.
 const DEFAULT_FADE: f32 = 1.0;
@@ -192,6 +205,119 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
     Ok(out)
 }
 
+/// The value of a curve that never changes.
+fn constant(keys: &[CurveKey]) -> Option<f32> {
+    let value = keys.first()?.value;
+    keys.iter().all(|k| k.value == value && k.in_slope == 0.0 && k.out_slope == 0.0).then_some(value)
+}
+
+/// The keys of the curve that [`sample`](crate::motion::sample)s as `a` plus `b` at every time. Both
+/// have at least one key. `None` if the sum overflows.
+fn add(a: &[CurveKey], b: &[CurveKey]) -> Option<Vec<CurveKey>> {
+    // A constant side adds no key times, so the loop closes as the other one does.
+    let shifted =
+        |keys: &[CurveKey], by: f32| keys.iter().map(|k| CurveKey { value: k.value + by, ..*k }).collect::<Vec<_>>();
+    let sum = match (constant(a), constant(b)) {
+        (Some(value), _) => shifted(b, value),
+        (None, Some(value)) => shifted(a, value),
+        (None, None) => merge(a, b),
+    };
+    sum.iter().all(|k| k.value.is_finite() && k.in_slope.is_finite() && k.out_slope.is_finite()).then_some(sum)
+}
+
+/// One curve between two neighbouring key times of a sum: value and slope at
+/// both ends.
+struct Span {
+    start: (f64, f64),
+    end: (f64, f64),
+    stepped: bool,
+}
+
+impl Span {
+    fn held(value: f32, stepped: bool) -> Span {
+        Span { start: (value.into(), 0.0), end: (value.into(), 0.0), stepped }
+    }
+
+    /// `keys` over `[t0, t1]`, which has none of them inside.
+    fn of(keys: &[CurveKey], t0: f32, t1: f32) -> Span {
+        let next = keys.partition_point(|k| k.time <= t0);
+        if next == 0 {
+            return Span::held(keys[0].value, false);
+        }
+        let k0 = keys[next - 1];
+        let Some(&k1) = keys.get(next) else { return Span::held(k0.value, false) };
+        if k0.stepped {
+            return Span::held(k0.value, true);
+        }
+        let at = |t: f32| {
+            // The key's own numbers at its time, so that no rounding makes a jump.
+            if t == k0.time {
+                return (k0.value.into(), k0.out_slope.into());
+            }
+            if t == k1.time {
+                return (k1.value.into(), k1.in_slope.into());
+            }
+            let span = f64::from(k1.time) - f64::from(k0.time);
+            let s = (f64::from(t) - f64::from(k0.time)) / span;
+            let (v0, v1) = (f64::from(k0.value), f64::from(k1.value));
+            let (m0, m1) = (f64::from(k0.out_slope) * span, f64::from(k1.in_slope) * span);
+            // The segment as a polynomial in `s`, which is exact for a flat one.
+            let c2 = 3.0 * (v1 - v0) - 2.0 * m0 - m1;
+            let c3 = 2.0 * (v0 - v1) + m0 + m1;
+            (v0 + s * (m0 + s * (c2 + s * c3)), (m0 + s * (2.0 * c2 + s * 3.0 * c3)) / span)
+        };
+        Span { start: at(t0), end: at(t1), stepped: false }
+    }
+
+    fn flat(&self) -> bool {
+        self.start == self.end && self.start.1 == 0.0
+    }
+}
+
+/// [`add`] for two curves that both move: a cubic cut at any time is still a
+/// cubic, so one segment between each two neighbouring key times is exact.
+fn merge(a: &[CurveKey], b: &[CurveKey]) -> Vec<CurveKey> {
+    let mut times: Vec<f32> = a.iter().chain(b).map(|k| k.time).collect();
+    times.sort_by(f32::total_cmp);
+    times.dedup();
+    let mut out = Vec::with_capacity(times.len());
+    // Value and slope as the sum arrives at the next time; `None` after a
+    // stepped key, which jumps by itself.
+    let mut arriving = Some((a[0].value + b[0].value, 0.0));
+    for (i, &time) in times.iter().enumerate() {
+        let next = times.get(i + 1).copied().unwrap_or(time);
+        let (x, y) = (Span::of(a, time, next), Span::of(b, time, next));
+        let mut key = CurveKey {
+            time,
+            value: (x.start.0 + y.start.0) as f32,
+            in_slope: arriving.map_or(0.0, |(_, slope)| slope),
+            out_slope: (x.start.1 + y.start.1) as f32,
+            stepped: false,
+        };
+        if let Some((left, _)) = arriving.filter(|(left, _)| *left != key.value) {
+            out.push(CurveKey { value: left, out_slope: 0.0, ..key });
+            key.in_slope = 0.0;
+        }
+        // Stepped, so that a loop holds here as the source does.
+        key.stepped = (x.stepped || y.stepped) && x.flat() && y.flat();
+        out.push(key);
+        arriving = (!key.stepped).then_some(((x.end.0 + y.end.0) as f32, (x.end.1 + y.end.1) as f32));
+    }
+    out
+}
+
+/// Whether a loop that ends at `end` closes `sum` as the source closes its parts
+/// `a` and `b`. What the two differ by is straight between their last keys, and
+/// from there to `end`, so one point of each stretch decides.
+fn closes_alike(sum: &[CurveKey], a: &[CurveKey], b: &[CurveKey], end: f32) -> bool {
+    let last = sum.last().map_or(end, |k| k.time);
+    [last, last + (end - last) / 2.0].into_iter().all(|t| {
+        let at = |keys: &[CurveKey]| sample_closing(keys, t, end, None).unwrap_or(0.0);
+        let (x, y) = (at(a), at(b));
+        (at(sum) - (x + y)).abs() <= 1e-4 * (1.0 + x.abs() + y.abs())
+    })
+}
+
 /// What could not be stored, counted so each kind is one line per motion.
 #[derive(Default)]
 struct Ignored {
@@ -206,10 +332,11 @@ struct Ignored {
 
 /// Decodes `text` as the motion called `name`.
 ///
-/// Only `Parameter` and `PartOpacity` curves have a place in the IR; every
+/// Only `Parameter` and `PartOpacity` curves have a place in the IR, and the
+/// mouth curve is added to the parameters in `lip_sync` (each named once); every
 /// other curve, and the user data events, are reported. A structurally wrong curve fails the whole
 /// motion, whatever it targets.
-pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, DecodeError> {
+pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadReport) -> Result<Motion, DecodeError> {
     let corrupt = |what: String| DecodeError::corrupt(format!("motion {name:?}: {what}"));
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let file: File = serde_json::from_str(text).map_err(|e| corrupt(e.to_string()))?;
@@ -246,6 +373,7 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     let mut index: HashMap<(bool, &str), (usize, u64, bool)> = HashMap::new();
     let mut ignored = Ignored::default();
     let (mut segments, mut points) = (0u64, 0u64);
+    let mut mouth: Option<Keys> = None;
     for curve in &file.curves {
         let read = keys(&curve.segments, meta.are_beziers_restricted)
             .map_err(|e| corrupt(format!("curve {:?}: {e}", curve.id)))?;
@@ -285,9 +413,37 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
                 }
             }
             ("Model", "EyeBlink") => ignored.eye_blink += 1,
-            ("Model", "LipSync") => ignored.lip_sync += 1,
+            ("Model", "LipSync") => ignored.duplicates += usize::from(mouth.replace(read).is_some()),
             _ => ignored.other += 1,
         }
+    }
+
+    // Of the mouth curve itself, counted once however many parameters take it.
+    let (mut mouth_approximate, mut mouth_closes_differently) = (0, false);
+    let mut unlike_sums = 0;
+    match mouth {
+        Some(mouth) if lip_sync.is_empty() => {
+            if constant(&mouth.keys) == Some(0.0) {
+                report.info(format!("motion {name:?}: the lip-sync curve is constant at 0, no effect"));
+            } else {
+                ignored.lip_sync += 1;
+            }
+        }
+        Some(mouth) => {
+            (mouth_approximate, mouth_closes_differently) = (mouth.approximate, mouth.closes_differently);
+            for id in lip_sync {
+                if let Some(&(at, ..)) = index.get(&(false, id.as_str())) {
+                    let own = &mut curves[at].keys;
+                    let sum = add(own, &mouth.keys)
+                        .ok_or_else(|| corrupt(format!("curve {id:?}: adding the lip-sync curve overflows")))?;
+                    unlike_sums += usize::from(!closes_alike(&sum, own, &mouth.keys, meta.duration + loop_gap));
+                    *own = sum;
+                } else {
+                    curves.push(MotionCurve { target: id.clone(), keys: mouth.keys.clone(), ..MotionCurve::default() });
+                }
+            }
+        }
+        None => {}
     }
 
     for (what, declared, read) in [
@@ -312,18 +468,24 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     }
     unknown.report(&format!("motion {name:?}"), report);
 
-    let approximate: u64 = index.values().map(|slot| slot.1).sum();
+    let approximate = mouth_approximate + index.values().map(|slot| slot.1).sum::<u64>();
     if approximate > 0 {
         report.note(format!(
             "motion {name:?}: {approximate} unrestricted Bezier segment(s) have control times off their thirds; \
              their easing is approximate"
         ));
     }
-    let closing = index.values().filter(|slot| slot.2).count();
+    let closing = index.values().filter(|slot| slot.2).count() + usize::from(mouth_closes_differently);
     if loop_gap > 0.0 && closing > 0 {
         report.note(format!(
             "motion {name:?}: {closing} curve(s) begin or end on an inverse-stepped segment; the last frame of a loop \
              differs from the source"
+        ));
+    }
+    if loop_gap > 0.0 && unlike_sums > 0 {
+        report.note(format!(
+            "motion {name:?}: the lip-sync curve and the motion's own curve on {unlike_sums} mouth parameter(s) do not \
+             end alike; a loop closes differently from the source"
         ));
     }
 
@@ -333,10 +495,10 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
         }
     };
     lost(ignored.eye_blink, "eye-blink curve(s) ignored (model-level eye opening is not applied)");
-    lost(ignored.lip_sync, "lip-sync curve(s) ignored (model-level mouth opening is not applied)");
+    lost(ignored.lip_sync, "lip-sync curve(s) ignored (the model names no usable mouth parameter)");
     lost(ignored.opacity, "model-opacity curve(s) ignored (no counterpart in the model)");
     lost(ignored.other, "curve(s) with an unknown target ignored");
-    lost(ignored.duplicates, "curve(s) on an already-driven parameter or part were replaced by a later one");
+    lost(ignored.duplicates, "curve(s) were replaced by a later one with the same target");
     lost(ignored.unnamed, "parameter or part curve(s) with no id were dropped");
     let events = file.user_data.iter().filter(|u| !u.value.is_null() && u.value != "").count();
     lost(events, "user data event(s) ignored (motion events are not supported)");
@@ -370,7 +532,8 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motion::sample;
+    use crate::motion::{sample, MotionPlayer};
+    use a2d_core::ir::cubism::{CubismIr, Parameter};
     use a2d_core::sweep::sweep_text;
     use a2d_core::Degradation;
 
@@ -387,7 +550,7 @@ mod tests {
 
     fn motion(segments: &str) -> Vec<CurveKey> {
         let text = file(RESTRICTED, &[curve("Parameter", "P", segments)]);
-        parse(&text, "m", &mut LoadReport::new()).unwrap().curves.remove(0).keys
+        parse(&text, "m", &[], &mut LoadReport::new()).unwrap().curves.remove(0).keys
     }
 
     fn check(keys: &[CurveKey], expected: &[(f32, f32)]) {
@@ -431,7 +594,7 @@ mod tests {
         let notes = |meta: &str, segments: &str| {
             let mut report = LoadReport::new();
             let text = file(meta, &[curve("Parameter", "P", segments)]);
-            let keys = parse(&text, "m", &mut report).unwrap().curves.remove(0).keys;
+            let keys = parse(&text, "m", &[], &mut report).unwrap().curves.remove(0).keys;
             assert_eq!((keys[0].out_slope, keys[1].in_slope), (1.0, 2.0));
             report.to_string()
         };
@@ -458,7 +621,7 @@ mod tests {
             curve("PartOpacity", "C", off),
         ];
         let mut report = LoadReport::new();
-        parse(&file(unrestricted, &curves), "m", &mut report).unwrap();
+        parse(&file(unrestricted, &curves), "m", &[], &mut report).unwrap();
         let all = report.to_string();
         assert!(all.contains("4 unrestricted Bezier"), "{all}");
     }
@@ -485,17 +648,17 @@ mod tests {
     fn a_later_curve_on_a_parameter_replaces_the_earlier_one() {
         let curves = [curve("Parameter", "A", "0,1"), curve("Parameter", "B", "0,9"), curve("Parameter", "A", "0,2")];
         let mut report = LoadReport::new();
-        let m = parse(&file(RESTRICTED, &curves), "m", &mut report).unwrap();
+        let m = parse(&file(RESTRICTED, &curves), "m", &[], &mut report).unwrap();
         let got: Vec<(&str, f32)> = m.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
         assert_eq!(got, [("A", 2.0), ("B", 9.0)]);
-        assert!(report.to_string().contains("1 curve(s) on an already-driven parameter"), "{report}");
+        assert!(report.to_string().contains("1 curve(s) were replaced by a later one"), "{report}");
     }
 
     #[test]
     fn a_part_curve_is_kept_apart_from_a_parameter_of_the_same_id() {
         let curves = [curve("Parameter", "A", "0,5"), curve("PartOpacity", "A", "0,1, 2,1,0")];
         let mut report = LoadReport::new();
-        let m = parse(&file(RESTRICTED, &curves), "m", &mut report).unwrap();
+        let m = parse(&file(RESTRICTED, &curves), "m", &[], &mut report).unwrap();
         assert_eq!((m.curves.len(), m.part_curves.len()), (1, 1));
         assert_eq!((m.curves[0].keys[0].value, m.part_curves[0].target.as_str()), (5.0, "A"));
         assert!(m.part_curves[0].keys[0].stepped);
@@ -507,7 +670,7 @@ mod tests {
         let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
             "UserData":[{"Time":0,"Value":""},{"Time":1},{"Time":2,"Value":null}]}"#;
         let mut report = LoadReport::new();
-        parse(text, "m", &mut report).unwrap();
+        parse(text, "m", &[], &mut report).unwrap();
         assert_eq!(report.warnings(), [Degradation::Info("motion \"m\": 3 user data event(s) with no value".into())]);
     }
 
@@ -516,7 +679,7 @@ mod tests {
         let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
             "UserData":[{"Time":0,"Value":5}]}"#;
         let mut report = LoadReport::new();
-        assert_eq!(parse(text, "m", &mut report).unwrap().curves.len(), 1);
+        assert_eq!(parse(text, "m", &[], &mut report).unwrap().curves.len(), 1);
         let line = "motion \"m\": 1 user data event(s) ignored (motion events are not supported)";
         assert_eq!(report.warnings(), [Degradation::Note(line.into())]);
     }
@@ -525,7 +688,7 @@ mod tests {
     fn opacity_that_dips_between_keys_at_one_is_not_without_effect() {
         let curves = [curve("Parameter", "A", "0,1"), curve("Model", "Opacity", "0,1, 1,1,0.2,2,0.2,3,1")];
         let mut report = LoadReport::new();
-        parse(&file(RESTRICTED, &curves), "m", &mut report).unwrap();
+        parse(&file(RESTRICTED, &curves), "m", &[], &mut report).unwrap();
         let line = "motion \"m\": 1 model-opacity curve(s) ignored (no counterpart in the model)";
         assert_eq!(report.warnings(), [Degradation::Note(line.into())]);
     }
@@ -533,7 +696,7 @@ mod tests {
     #[test]
     fn a_motion_that_drives_nothing_is_noted() {
         let mut report = LoadReport::new();
-        parse(&file(RESTRICTED, &[]), "m", &mut report).unwrap();
+        parse(&file(RESTRICTED, &[]), "m", &[], &mut report).unwrap();
         assert_eq!(report.warnings(), [Degradation::Note("motion \"m\": no curve drives a parameter".into())]);
     }
 
@@ -547,7 +710,7 @@ mod tests {
             curve("B")
         );
         let mut report = LoadReport::new();
-        parse(&text, "m", &mut report).unwrap();
+        parse(&text, "m", &[], &mut report).unwrap();
         let notes: Vec<String> =
             report.warnings().iter().filter(|w| matches!(w, Degradation::Note(_))).map(|w| w.to_string()).collect();
         assert_eq!(
@@ -566,11 +729,11 @@ mod tests {
         let text = r#"{"Version":3,"Meta":{"Duration":2.5,"FadeInTime":0.25,"FadeOutTime":-1},"Curves":[
             {"Target":"Parameter","Id":"A","FadeInTime":0.5,"FadeOutTime":0,"Segments":[0,1]},
             {"Target":"Parameter","Id":"B","FadeInTime":-1,"Segments":[0,1]}]}"#;
-        let m = parse(text, "idle", &mut LoadReport::new()).unwrap();
+        let m = parse(text, "idle", &[], &mut LoadReport::new()).unwrap();
         assert_eq!((m.name.as_str(), m.duration, m.fade_in, m.fade_out), ("idle", 2.5, 0.25, 1.0));
         assert_eq!((m.curves[0].fade_in, m.curves[0].fade_out), (Some(0.5), Some(0.0)));
         assert_eq!((m.curves[1].fade_in, m.curves[1].fade_out), (None, None));
-        let m = parse(&file(r#""FadeOutTime":0"#, &[]), "m", &mut LoadReport::new()).unwrap();
+        let m = parse(&file(r#""FadeOutTime":0"#, &[]), "m", &[], &mut LoadReport::new()).unwrap();
         assert_eq!((m.fade_in, m.fade_out), (1.0, 0.0));
     }
 
@@ -590,7 +753,7 @@ mod tests {
             (r#""Fps":"30""#, 0.0, true),
         ] {
             let mut report = LoadReport::new();
-            let m = parse(&file(meta, &[curve("Parameter", "A", "0,1")]), "m", &mut report).unwrap();
+            let m = parse(&file(meta, &[curve("Parameter", "A", "0,1")]), "m", &[], &mut report).unwrap();
             assert_eq!(m.loop_gap, gap, "{meta}");
             assert_eq!(report.to_string().contains("Meta.Fps is"), noted, "{meta}: {report}");
             assert_eq!(report.len(), usize::from(noted), "{meta}: {report}");
@@ -601,7 +764,7 @@ mod tests {
     fn a_loop_closed_differently_from_the_source_is_noted() {
         let noted = |fps: &str, segments: &str| {
             let mut report = LoadReport::new();
-            parse(&file(fps, &[curve("Parameter", "A", segments)]), "m", &mut report).unwrap();
+            parse(&file(fps, &[curve("Parameter", "A", segments)]), "m", &[], &mut report).unwrap();
             report.to_string().contains("1 curve(s) begin or end on an inverse-stepped segment")
         };
         let fps = r#""Fps":30"#;
@@ -622,7 +785,7 @@ mod tests {
             &[r#"{"Target":"Parameter","Id":"A","FadeOutTime":1e39,"Segments":[0,1]}"#.into()],
         );
         let mut report = LoadReport::new();
-        let m = parse(&text, "m", &mut report).unwrap();
+        let m = parse(&text, "m", &[], &mut report).unwrap();
         assert_eq!((m.fade_in, m.curves[0].fade_out), (1.0, None));
         assert_eq!(report.to_string().matches("non-finite").count(), 2, "{report}");
     }
@@ -646,7 +809,7 @@ mod tests {
             curves.join(",")
         );
         let mut report = LoadReport::new();
-        let m = parse(&text, "m", &mut report).unwrap();
+        let m = parse(&text, "m", &[], &mut report).unwrap();
         assert_eq!(m.curves.len(), 1);
         assert_eq!(m.curves[0].keys[0].value, 2.0, "the last curve on a parameter wins");
         let parts: Vec<&str> = m.part_curves.iter().map(|c| c.target.as_str()).collect();
@@ -658,7 +821,7 @@ mod tests {
             "1 model-opacity curve(s) ignored",
             "1 model-opacity curve(s) constant at 1",
             "1 curve(s) with an unknown target",
-            "1 curve(s) on an already-driven",
+            "1 curve(s) were replaced by a later one",
             "1 parameter or part curve(s) with no id",
             "2 user data event(s)",
             "not looping",
@@ -675,10 +838,10 @@ mod tests {
         let curves = [curve("Parameter", "A", "0,0, 1,1,0,2,0,3,0, 2,4,1")];
         let good = r#""CurveCount":1,"TotalSegmentCount":2,"TotalPointCount":5,"UserDataCount":0"#;
         let mut report = LoadReport::new();
-        parse(&file(&format!("{RESTRICTED},{good}"), &curves), "m", &mut report).unwrap();
+        parse(&file(&format!("{RESTRICTED},{good}"), &curves), "m", &[], &mut report).unwrap();
         assert!(report.is_empty(), "{report}");
         let bad = r#""CurveCount":9,"TotalSegmentCount":9,"TotalPointCount":9,"UserDataCount":9"#;
-        parse(&file(&format!("{RESTRICTED},{bad}"), &curves), "m", &mut report).unwrap();
+        parse(&file(&format!("{RESTRICTED},{bad}"), &curves), "m", &[], &mut report).unwrap();
         let all = report.to_string();
         for what in ["CurveCount says 9", "TotalSegmentCount says 9", "TotalPointCount says 9", "UserDataCount says 9"]
         {
@@ -702,11 +865,11 @@ mod tests {
             ("0,-3e38, 1,0,3e38,0,0,1,0", "overflows"),
         ] {
             let text = file(RESTRICTED, &[curve("Parameter", "P", segments)]);
-            let error = parse(&text, "m", &mut LoadReport::new()).unwrap_err().to_string();
+            let error = parse(&text, "m", &[], &mut LoadReport::new()).unwrap_err().to_string();
             assert!(error.contains(why), "{segments:?}: {error}");
             // Curves with nowhere to go are checked just the same.
             let text = file(RESTRICTED, &[curve("PartOpacity", "P", segments)]);
-            assert!(parse(&text, "m", &mut LoadReport::new()).is_err(), "{segments:?}");
+            assert!(parse(&text, "m", &[], &mut LoadReport::new()).is_err(), "{segments:?}");
         }
         for text in [
             r#"{"Version":3,"Meta":{"Duration":-1},"Curves":[]}"#,
@@ -716,14 +879,14 @@ mod tests {
             r#"{"Version":3,"Meta":{"Duration":1}}"#,
             "not json",
         ] {
-            assert!(parse(text, "m", &mut LoadReport::new()).is_err(), "{text}");
+            assert!(parse(text, "m", &[], &mut LoadReport::new()).is_err(), "{text}");
         }
     }
 
     #[test]
     fn a_byte_order_mark_and_unknown_fields_are_accepted() {
         let text = "\u{feff}{\"Version\":3,\"New\":[1],\"Meta\":{\"Duration\":1,\"Extra\":{}},\"Curves\":[]}";
-        assert!(parse(text, "m", &mut LoadReport::new()).is_ok());
+        assert!(parse(text, "m", &[], &mut LoadReport::new()).is_ok());
     }
 
     #[test]
@@ -734,8 +897,219 @@ mod tests {
         );
         sweep_text("motion3", text.as_bytes(), |b| {
             if let Ok(text) = std::str::from_utf8(b) {
-                let _ = parse(text, "m", &mut LoadReport::new());
+                let _ = parse(text, "m", &[], &mut LoadReport::new());
             }
         });
+    }
+
+    fn mouth_ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// The curves of a motion holding parameter `M` (if given) and the mouth
+    /// curve, combined into `M`.
+    fn mouthed(parameter: Option<&str>, lip: &str) -> Vec<CurveKey> {
+        let mut curves = vec![curve("Model", "LipSync", lip)];
+        curves.extend(parameter.map(|segments| curve("Parameter", "M", segments)));
+        let mut report = LoadReport::new();
+        let mut m = parse(&file(RESTRICTED, &curves), "m", &mouth_ids(&["M"]), &mut report).unwrap();
+        assert!(report.is_empty(), "{report}");
+        assert_eq!(m.curves.len(), 1);
+        assert_eq!(m.curves[0].target, "M");
+        m.curves.remove(0).keys
+    }
+
+    /// [`mouthed`], compared with the sum of the two sources all along.
+    fn summed(parameter: &str, lip: &str) -> Vec<CurveKey> {
+        let (a, b, sum) = (motion(parameter), motion(lip), mouthed(Some(parameter), lip));
+        let grid = (-32..=320).map(|i| i as f32 / 64.0);
+        let near = a.iter().chain(&b).flat_map(|k| [k.time - 1e-4, k.time, k.time + 1e-4]);
+        for t in grid.chain(near) {
+            let want = sample(&a, t).unwrap() + sample(&b, t).unwrap();
+            let got = sample(&sum, t).unwrap();
+            // Wide enough for the slope over the 1e-4 s neighbours' rounding.
+            assert!((got - want).abs() < 2e-5, "{parameter} + {lip} at {t}: {got}, expected {want}");
+        }
+        sum
+    }
+
+    #[test]
+    fn a_mouth_parameter_keyed_at_zero_takes_the_mouth_curve() {
+        let lip = "0,0, 0,1,1, 0,2,0";
+        for keyed in ["0,0", "0,0, 0,8,0", "0,0, 2,8,0"] {
+            // The other curve's keys, untouched: nothing of the constant's own.
+            assert_eq!(mouthed(Some(keyed), lip), motion(lip), "{keyed}");
+        }
+        check(&summed("0,0.25", lip), &[(0.5, 0.75), (1.0, 1.25), (1.5, 0.75), (9.0, 0.25)]);
+        // And the other way round.
+        assert_eq!(mouthed(Some(lip), "0,0"), motion(lip));
+    }
+
+    #[test]
+    fn two_moving_curves_add_on_the_merged_key_times() {
+        let sum = summed("0,0, 0,2,4", "0,1, 0,1,2, 0,4,-1");
+        check(&sum, &[(0.0, 1.0), (0.5, 2.5), (1.0, 4.0), (2.0, 5.0), (3.0, 4.0), (4.0, 3.0)]);
+        assert_eq!(sum.iter().map(|k| k.time).collect::<Vec<_>>(), [0.0, 1.0, 2.0, 4.0]);
+        // Smoothstep over [0, 1], cut at 0.5 by a ramp.
+        let sum = summed("0,0, 1,0.333,0,0.667,1,1,1", "0,0, 0,0.5,1");
+        check(&sum, &[(0.25, 0.65625), (0.5, 1.5), (0.75, 1.84375), (1.0, 2.0)]);
+        // Two eased curves, cut at each other's times.
+        summed("0,0, 1,1,3,2,-1,3,2", "0.5,1, 1,1,0,1.5,4,2,1, 1,2.5,-2,3,0,4,1");
+    }
+
+    #[test]
+    fn a_sum_with_a_stepped_side_or_a_jump_keeps_them() {
+        for (a, b) in [("0,1, 2,1,5, 0,2,7", "0,0, 0,2,4"), ("0,0, 0,2,4", "0,1, 2,1,5, 0,2,7")] {
+            check(&summed(a, b), &[(0.5, 2.0), (0.999, 2.998), (1.0, 7.0), (1.5, 9.0), (2.0, 11.0)]);
+        }
+        check(&summed("0,0, 0,1,1, 0,1,5, 0,2,6", "0,0, 0,2,4"), &[(0.5, 1.5), (1.0, 7.0), (1.5, 8.5)]);
+        // Inverse stepped, and a jump before the first key time.
+        summed("0,0, 3,1,3, 0,2,0", "0,0, 0,2,4");
+        summed("0,9, 0,0,1, 0,2,4", "0,0, 0,3,3");
+        // Both stepped: stepped keys, and no key just for a jump.
+        let sum = summed("0,1, 2,1,5, 2,3,0", "0,0, 2,2,1, 2,3,2");
+        assert_eq!(
+            sum.iter().map(|k| (k.time, k.stepped)).collect::<Vec<_>>(),
+            [(0.0, true), (1.0, true), (2.0, true), (3.0, false)]
+        );
+    }
+
+    #[test]
+    fn a_curve_starting_late_or_ending_early_is_held() {
+        let sum = summed("1,2, 0,2,4", "0,0, 0,3,3");
+        check(&sum, &[(0.5, 2.5), (1.5, 4.5), (2.5, 6.5), (3.0, 7.0)]);
+    }
+
+    #[test]
+    fn a_loop_of_a_sum_closes_as_the_two_curves_did() {
+        for (a, b) in [
+            // Constant, shorter and longer than the mouth curve.
+            ("0,1", "0,0, 0,2,4"),
+            ("0,1, 0,8,1", "0,0, 0,2,4"),
+            ("0,1, 2,8,1", "0,0, 0,2,4"),
+            // Constant beside a stepped end, which holds.
+            ("0,1", "0,0, 2,2,4"),
+            ("0,1, 0,8,1", "0,0, 2,2,4"),
+            ("0,0, 2,2,4", "0,1"),
+            // Stepped beside one that moved before, but is flat and back at its start.
+            ("0,0, 0,1,3, 0,2,0, 0,3,0", "0,1, 0,2,2, 2,3,5"),
+            ("0,1, 0,2,2, 2,3,5", "0,0, 0,1,3, 0,2,0, 0,3,0"),
+            // One ending early, but where it began.
+            ("0,0, 0,1,3, 0,2,0", "0,1, 0,8,3"),
+            // Both moving, ending together.
+            ("0,0, 0,2,4", "0,1, 0,1,3, 0,2,0"),
+            ("0,0, 2,2,4", "0,1, 2,2,0"),
+        ] {
+            let curves = [
+                curve("Parameter", "A", a),
+                curve("Parameter", "B", b),
+                curve("Parameter", "S", a),
+                curve("Model", "LipSync", b),
+            ];
+            let mut report = LoadReport::new();
+            let m = parse(&file(r#""Fps":1"#, &curves), "m", &mouth_ids(&["S"]), &mut report).unwrap();
+            assert!(!report.to_string().contains("end alike"), "{a} + {b}: {report}");
+            let parameter = |id: &str| Parameter { id: id.into(), minimum: -30.0, maximum: 30.0, default: 0.0 };
+            let ir = CubismIr {
+                parameters: ["A", "B", "S"].map(parameter).to_vec(),
+                motions: vec![m],
+                ..CubismIr::default()
+            };
+            let mut player = MotionPlayer::new(&ir, 0, true, 1.0).unwrap();
+            let mut values = [0.0; 3];
+            // One pass of 8 s and the closing second.
+            for _ in 0..36 {
+                player.advance(&ir, 0.25);
+                player.apply(&ir, &mut values);
+                let [a_value, b_value, sum] = values;
+                assert!((sum - (a_value + b_value)).abs() < 1e-4, "{a} + {b}: {values:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sum_whose_loop_closes_differently_is_noted() {
+        let noted = |fps: &str, own: &str, lip: &str| {
+            let curves = [curve("Parameter", "M", own), curve("Model", "LipSync", lip)];
+            let mut report = LoadReport::new();
+            parse(&file(fps, &curves), "m", &mouth_ids(&["M"]), &mut report).unwrap();
+            report.to_string().contains("on 1 mouth parameter(s) do not end alike")
+        };
+        for (a, b) in [
+            // One ends early; one holds while the other runs back.
+            ("0,0, 0,1,0.4", "0,0, 0,4,0.5, 0,8,0"),
+            ("0,0, 2,8,0.5", "0,0, 0,4,0.5, 0,8,0"),
+            ("0,0, 2,8,0.5", "0,0, 0,8,0.5"),
+        ] {
+            assert!(noted(r#""Fps":30"#, a, b) && noted(r#""Fps":30"#, b, a), "{a} + {b}");
+            assert!(!noted(RESTRICTED, a, b), "no gap, so nothing closes: {a} + {b}");
+        }
+    }
+
+    #[test]
+    fn every_mouth_parameter_gets_the_curve_keyed_or_not() {
+        let curves = [
+            curve("Parameter", "A", "0,1"),
+            // The later mouth curve wins.
+            curve("Model", "LipSync", "0,9"),
+            curve("Model", "LipSync", "0,0.5"),
+            r#"{"Target":"Parameter","Id":"M","FadeInTime":0.5,"Segments":[0,0.25]}"#.into(),
+        ];
+        let mut report = LoadReport::new();
+        let m = parse(&file(RESTRICTED, &curves), "m", &mouth_ids(&["M", "N"]), &mut report).unwrap();
+        let got: Vec<_> = m.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value, c.fade_in)).collect();
+        assert_eq!(got, [("A", 1.0, None), ("M", 0.75, Some(0.5)), ("N", 0.5, None)]);
+        assert_eq!(report.len(), 1, "{report}");
+        assert!(report.to_string().contains("1 curve(s) were replaced by a later one"), "{report}");
+
+        // A motion with nothing but the mouth curve drives something.
+        let mut report = LoadReport::new();
+        parse(&file(RESTRICTED, &[curve("Model", "LipSync", "0,1")]), "m", &mouth_ids(&["M"]), &mut report).unwrap();
+        assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn without_mouth_parameters_only_a_curve_that_does_something_is_noted() {
+        for (segments, noted) in [("0,0", false), ("0,0, 0,1,0", false), ("0,1", true), ("0,0, 0,1,1", true)] {
+            let curves = [curve("Parameter", "A", "0,1"), curve("Model", "LipSync", segments)];
+            let mut report = LoadReport::new();
+            let m = parse(&file(RESTRICTED, &curves), "m", &[], &mut report).unwrap();
+            assert_eq!(m.curves.len(), 1);
+            assert_eq!(report.to_string().contains("1 lip-sync"), noted, "{segments}: {report}");
+            assert_eq!(matches!(report.warnings(), [Degradation::Info(_)]), !noted, "{segments}: {report}");
+            assert_eq!(report.len(), 1, "{segments}: {report}");
+        }
+    }
+
+    #[test]
+    fn notes_about_a_curve_follow_it_into_the_sum() {
+        let inverse = "0,1, 0,1,2, 3,2,5";
+        let plain = "0,0, 0,1,1";
+        for (parameter, lip) in [(inverse, plain), (plain, inverse)] {
+            let curves = [curve("Parameter", "M", parameter), curve("Model", "LipSync", lip)];
+            let mut report = LoadReport::new();
+            parse(&file(r#""Fps":30"#, &curves), "m", &mouth_ids(&["M"]), &mut report).unwrap();
+            assert!(report.to_string().contains("1 curve(s) begin or end"), "{report}");
+        }
+        // Counted once, however many parameters take it.
+        let mut report = LoadReport::new();
+        let curves = [curve("Model", "LipSync", inverse)];
+        parse(&file(r#""Fps":30"#, &curves), "m", &mouth_ids(&["M", "N"]), &mut report).unwrap();
+        assert!(report.to_string().contains("1 curve(s) begin or end"), "{report}");
+        let off = "0,0, 1,0.5,1,2,1,3,3";
+        let mut report = LoadReport::new();
+        let curves = [curve("Model", "LipSync", off)];
+        parse(&file(r#""Loop":true"#, &curves), "m", &mouth_ids(&["M", "N"]), &mut report).unwrap();
+        assert!(report.to_string().contains("1 unrestricted Bezier"), "{report}");
+    }
+
+    #[test]
+    fn a_sum_that_overflows_is_corrupt() {
+        for (a, b) in [("0,3e38", "0,3e38"), ("0,3e38", "0,0, 0,1,3e38"), ("0,0, 0,1,3e38", "0,0, 0,1,3e38")] {
+            let curves = [curve("Parameter", "M", a), curve("Model", "LipSync", b)];
+            let error = parse(&file(RESTRICTED, &curves), "m", &mouth_ids(&["M"]), &mut LoadReport::new());
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("overflows"), "{a} + {b}: {error}");
+        }
     }
 }

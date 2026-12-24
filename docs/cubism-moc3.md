@@ -959,6 +959,21 @@ names.
   shape and the 150/300 ms lengths are the Cubism-family convention and the
   host's choice, not read from the assets (their Unity controllers specify 0.25 s
   linear transitions back to a default state); no reference runtime was compared.
+- **Mouth curves of `motion3.json` motions.** A `Model`/`LipSync` curve drives
+  the parameters of the `model3.json` group `LipSync`: a parameter the motion
+  also keys gets the two curves added, any other gets the mouth curve alone,
+  and playback clamps the sum. Established by reading the native framework for
+  understanding (nothing copied). The official Unity framework's mouth
+  controller instead multiplies by default, which would keep a mouth shut that
+  the motion keys at 0; loose files follow the native rule here. In the real
+  loose files 1,332 of 8,371 motions carry the curve, it moves in 1,175, and in
+  799 the mouth parameter itself is keyed at a constant 0. One limit, noted at
+  import: the source closes a loop from each curve's own last key, so where both
+  curves move and do not end alike the sum closes differently (16 of those real
+  motions, for one frame; a file whose curves end far apart would show it
+  longer). At most 64 parameters are taken, as in the native framework. Packages
+  made before this must be imported again. Nothing was compared with the
+  official runtime.
 - **Loops of `motion3.json` motions.** A looping pass lasts
   `Duration + 1 / Meta.Fps`, and past its last key each parameter and part curve
   runs linearly to its first key's value at the end of the pass, or holds if its

@@ -2,6 +2,9 @@
 //!
 //! It only names things; the paths come back as written, relative to the file,
 //! and are untrusted. Opening them is the importer's job.
+//!
+//! The ids of the `LipSync` group are kept: they say which parameters a motion's
+//! mouth curve drives.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +26,8 @@ pub struct Model3 {
     /// Every motion entry, in group name order and then list order.
     pub motions: Vec<MotionRef>,
     pub hit_areas: Vec<HitAreaRef>,
+    /// The parameters of the `LipSync` group as named, each once, in listed order.
+    pub lip_sync: Vec<String>,
 }
 
 /// One motion entry.
@@ -42,6 +47,10 @@ pub struct HitAreaRef {
     pub drawable_id: String,
     pub name: String,
 }
+
+/// How many mouth parameters are read, the limit the native framework has too.
+/// Each costs a copy of every motion's mouth curve.
+const MAX_LIP_SYNC: usize = 64;
 
 // Only `Version` and `Moc` may fail the file. Everything optional is taken as a
 // raw value first and decoded entry by entry, so one bad entry costs only itself.
@@ -198,10 +207,25 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
     if !optional::<String>(refs.user_data, "UserData", report).is_empty() {
         report.note("a user data file is listed and not applied (user data is not supported)");
     }
+    let mut lip_sync: Vec<String> = Vec::new();
     for (_, group) in groups.iter().filter(|(_, g)| !g.ids.is_empty()) {
         let what = match group.name.as_str() {
             "EyeBlink" => "eye blink",
-            "LipSync" => "mouth",
+            "LipSync" => {
+                for id in &group.ids {
+                    if lip_sync.contains(id) {
+                        continue;
+                    }
+                    if lip_sync.len() == MAX_LIP_SYNC {
+                        report.note(format!(
+                            "the LipSync group names more than {MAX_LIP_SYNC} parameters; the rest take no mouth curve"
+                        ));
+                        break;
+                    }
+                    lip_sync.push(id.clone());
+                }
+                continue;
+            }
             _ => "unknown",
         };
         report.note(format!(
@@ -237,6 +261,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
                 name: entry(h.name, &format!("HitAreas[{i}] Name"), report).unwrap_or_default(),
             })
             .collect(),
+        lip_sync,
     })
 }
 
@@ -276,12 +301,32 @@ mod tests {
             "a pose file",
             "a user data file",
             "eye blink parameter group \"EyeBlink\" is present and not applied: 2",
-            "mouth parameter group \"LipSync\"",
             "1 motion sound(s)",
         ] {
             assert!(notes.iter().any(|n| n.contains(wanted)), "{wanted}: {notes:?}");
         }
-        assert_eq!(notes.len(), 9, "{notes:?}");
+        assert_eq!(model.lip_sync, ["M"]);
+        assert_eq!(notes.len(), 8, "{notes:?}");
+    }
+
+    #[test]
+    fn the_lip_sync_ids_are_listed_once_each_in_order() {
+        let (model, notes) = read(
+            r#"{"Version":3,"FileReferences":{"Moc":"m"},"Groups":[{"Name":"LipSync","Ids":["B","","A","B"]},
+                {"Name":"LipSync","Ids":["A","C"]}]}"#,
+        );
+        // The empty one is no parameter's, which the importer says.
+        assert_eq!(model.lip_sync, ["B", "", "A", "C"]);
+        assert!(notes.is_empty(), "{notes:?}");
+
+        for (count, noted) in [(64, 0), (65, 1)] {
+            let ids: Vec<String> = (0..count).map(|i| format!("\"P{i}\"")).collect();
+            let (model, notes) = read(&format!(
+                r#"{{"Version":3,"FileReferences":{{"Moc":"m"}},"Groups":[{{"Name":"LipSync","Ids":[{}]}}]}}"#,
+                ids.join(",")
+            ));
+            assert_eq!((model.lip_sync.len(), notes.len()), (64, noted), "{notes:?}");
+        }
     }
 
     #[test]
