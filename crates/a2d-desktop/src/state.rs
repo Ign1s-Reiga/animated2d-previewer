@@ -6,6 +6,7 @@
 //! window — which on a headless machine is the difference between tested and
 //! not.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use a2d_core::Vec2;
@@ -63,6 +64,9 @@ pub enum Action {
 pub struct ViewerState {
     models: Vec<ModelEntry>,
     active: usize,
+    /// Each model's own settings by index, apart from the live fields below,
+    /// which are the active model's. No key means the defaults.
+    settings: BTreeMap<usize, ModelConfig>,
     animation: usize,
     /// The animation actually showing when it is not the pick: an emotion that
     /// has handed back to the default. `None` while the pick is what shows.
@@ -84,6 +88,7 @@ impl Default for ViewerState {
         ViewerState {
             models: Vec::new(),
             active: 0,
+            settings: BTreeMap::new(),
             animation: 0,
             shown: None,
             paused: false,
@@ -111,8 +116,8 @@ impl ViewerState {
 
     /// As [`from_config`](ViewerState::from_config), but a model the caller
     /// named (on the command line, say) becomes the active one in preference
-    /// to whichever the config remembered. Its remembered settings, if any,
-    /// still apply. A `preferred` that is not among `models` is ignored.
+    /// to whichever the config remembered. Every model keeps its own remembered
+    /// settings. A `preferred` that is not among `models` is ignored.
     pub fn from_config_preferring(
         config: &Config,
         models: Vec<ModelEntry>,
@@ -135,19 +140,13 @@ impl ViewerState {
         if let Some(at) = wanted.as_ref().and_then(|w| state.models.iter().position(|m| m.package == *w)) {
             state.active = at;
         }
-        // Precedence: a remembered animation for the model wins (applied
-        // below); otherwise the model's default; otherwise the first entry.
-        state.animation = state.default_animation_index();
-        if let Some(wanted) = wanted {
-            if let Some(settings) = config.models.iter().find(|m| m.package == wanted) {
-                state.scale = settings.scale.clamp(MIN_SCALE, MAX_SCALE);
-                state.offset = Vec2::new(settings.offset.0, settings.offset.1);
-                state.flip_x = settings.flip_x;
-                if let Some(name) = &settings.animation {
-                    state.select_animation_by_name(name);
-                }
-            }
-        }
+        state.settings = state
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((i, config.models.iter().find(|c| c.package == m.package)?.clone())))
+            .collect();
+        state.apply_settings();
         state.dirty = false;
         state
     }
@@ -163,19 +162,25 @@ impl ViewerState {
             .unwrap_or(0)
     }
 
-    /// Folds the current state back into a config for saving.
-    pub fn write_into(&self, config: &mut Config) {
-        config.window.always_on_top = self.always_on_top;
-        config.window.click_through = self.click_through;
-        config.window.follow_cursor = self.follow_cursor;
-        let Some(model) = self.active_model() else { return };
-        if !model.reopenable {
-            return;
-        }
+    /// Makes the live fields the active model's own: its remembered settings,
+    /// or the defaults. A remembered animation it no longer has plays the
+    /// default.
+    fn apply_settings(&mut self) {
+        let saved = self.settings.get(&self.active);
+        let remembered = saved
+            .and_then(|c| c.animation.as_ref())
+            .and_then(|name| self.active_model()?.animations.iter().position(|a| a == name));
+        self.scale = saved.map_or(1.0, |c| c.scale.clamp(MIN_SCALE, MAX_SCALE));
+        self.offset = saved.map_or(Vec2::ZERO, |c| Vec2::new(c.offset.0, c.offset.1));
+        self.flip_x = saved.is_some_and(|c| c.flip_x);
+        self.animation = remembered.unwrap_or_else(|| self.default_animation_index());
+        self.shown = None;
+    }
 
-        let at = config.add_or_select(&model.package);
-        let entry = ModelConfig {
-            package: model.package.clone(),
+    /// The live fields as the active model's settings.
+    fn snapshot(&self) -> Option<ModelConfig> {
+        Some(ModelConfig {
+            package: self.active_model()?.package.clone(),
             // Only a choice that differs from the default is remembered, so
             // later improvements to a model's default still reach it.
             animation: self
@@ -185,8 +190,33 @@ impl ViewerState {
             scale: self.scale,
             offset: (self.offset.x, self.offset.y),
             flip_x: self.flip_x,
-        };
-        config.models[at] = entry;
+        })
+    }
+
+    /// Folds the current state back into a config for saving.
+    ///
+    /// Every reopenable model's settings are written. Entries for models that
+    /// did not load are left as they are, and `config.active` moves only when
+    /// the active model is one that can be remembered.
+    pub fn write_into(&self, config: &mut Config) {
+        config.window.always_on_top = self.always_on_top;
+        config.window.click_through = self.click_through;
+        config.window.follow_cursor = self.follow_cursor;
+        let mut active = config.active;
+        // The active model goes last: a package listed under two spellings is
+        // loaded twice, and what the user just set must win.
+        for i in (0..self.models.len()).filter(|i| *i != self.active).chain([self.active]) {
+            let Some(model) = self.models.get(i).filter(|m| m.reopenable) else { continue };
+            let entry = if i == self.active { self.snapshot() } else { self.settings.get(&i).cloned() };
+            let at = config.add_or_select(&model.package);
+            if let Some(entry) = entry {
+                config.models[at] = entry;
+            }
+            if i == self.active {
+                active = at;
+            }
+        }
+        config.active = active;
     }
 
     pub fn models(&self) -> &[ModelEntry] {
@@ -287,11 +317,11 @@ impl ViewerState {
         if index >= self.models.len() || index == self.active {
             return false;
         }
+        if let Some(current) = self.snapshot() {
+            self.settings.insert(self.active, current);
+        }
         self.active = index;
-        // A different character has different animations, so the current index
-        // would otherwise point at an unrelated one.
-        self.animation = self.default_animation_index();
-        self.shown = None;
+        self.apply_settings();
         self.dirty = true;
         true
     }
@@ -924,9 +954,10 @@ mod tests {
         let s = ViewerState::from_config_preferring(&config, models, Some(&here));
         assert_eq!((s.active_model().unwrap().display_name.as_str(), s.scale()), ("hero", 2.0));
 
-        // Saving does not create a second entry.
+        // Saving does not create a second entry for it.
         s.write_into(&mut config);
-        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.models.iter().filter(|m| m.package == here).count(), 1);
+        assert_eq!(config.models.len(), 2, "the other loaded model is saved too");
     }
 
     #[test]
@@ -1007,11 +1038,110 @@ mod tests {
     fn a_model_that_cannot_be_reopened_from_its_path_is_not_remembered() {
         let mut s = state();
         s.models[0].reopenable = false;
+        s.set_scale(2.0);
         s.toggle_click_through();
         let mut config = Config::default();
+        config.models.push(settled("elsewhere", "idle", 3.0));
+        config.active = 0;
         s.write_into(&mut config);
-        assert!(config.models.is_empty(), "{:?}", config.models);
+        let kept: Vec<_> = config.models.iter().map(|m| m.package.clone()).collect();
+        assert_eq!(kept, [PathBuf::from("elsewhere.a2dpack"), PathBuf::from("villain.a2dpack")]);
+        assert_eq!(config.active, 0, "the active model cannot be remembered, so the pointer stays");
         assert!(config.window.click_through, "window settings are still written");
+    }
+
+    /// A remembered entry with every per-character setting off its default.
+    fn settled(name: &str, animation: &str, scale: f32) -> ModelConfig {
+        ModelConfig {
+            animation: Some(animation.to_string()),
+            scale,
+            offset: (scale * 10.0, -scale),
+            flip_x: true,
+            ..ModelConfig::new(format!("{name}.a2dpack"))
+        }
+    }
+
+    fn live(s: &ViewerState) -> (f32, Vec2, bool, Option<&str>) {
+        (s.scale(), s.offset(), s.flip_x(), s.animation_name())
+    }
+
+    #[test]
+    fn settings_of_an_active_model_that_failed_to_load_stay_its_own() {
+        let mut config =
+            Config { models: vec![settled("gone", "walk", 3.0), settled("hero", "wave", 2.0)], ..Default::default() };
+        let before = config.models.clone();
+        let s = ViewerState::from_config(&config, vec![entry("hero", &["idle", "walk", "wave"])]);
+        assert_eq!(live(&s), (2.0, Vec2::new(20.0, -2.0), true, Some("wave")));
+        s.write_into(&mut config);
+        assert_eq!(config.models, before);
+    }
+
+    #[test]
+    fn switching_away_and_back_gives_each_model_its_own_settings() {
+        let config = Config { models: vec![settled("villain", "laugh", 0.5)], ..Default::default() };
+        let mut s =
+            ViewerState::from_config_preferring(&config, state().models, Some(std::path::Path::new("hero.a2dpack")));
+        s.select_animation_by_name("wave");
+        s.set_scale(2.0);
+        s.set_offset(Vec2::new(5.0, 6.0));
+        s.toggle_flip();
+
+        assert!(s.next_model());
+        assert_eq!(live(&s), (0.5, Vec2::new(5.0, -0.5), true, Some("laugh")));
+        s.set_scale(1.5);
+        assert!(s.next_model());
+        assert_eq!(live(&s), (2.0, Vec2::new(5.0, 6.0), true, Some("wave")));
+        assert!(s.next_model());
+        assert_eq!(s.scale(), 1.5, "the change made before leaving is kept");
+    }
+
+    #[test]
+    fn every_models_settings_are_saved_and_the_active_one_is_current() {
+        let mut s = state();
+        s.set_scale(2.0);
+        s.select_animation_by_name("walk");
+        s.next_model();
+        s.set_scale(0.5);
+        s.toggle_flip();
+        let mut config = Config::default();
+        s.write_into(&mut config);
+
+        let saved: Vec<_> = config.models.iter().map(|m| (m.scale, m.flip_x, m.animation.as_deref())).collect();
+        assert_eq!(saved, [(2.0, false, Some("walk")), (0.5, true, None)]);
+        assert_eq!(config.active, 1);
+    }
+
+    #[test]
+    fn a_package_loaded_twice_saves_what_the_active_copy_shows() {
+        let hero = entry("hero", &["idle"]);
+        let mut config = Config { models: vec![settled("hero", "idle", 2.0)], ..Default::default() };
+        let mut s = ViewerState::from_config(&config, vec![hero.clone(), hero]);
+        s.set_scale(3.0);
+        s.write_into(&mut config);
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.models[0].scale, 3.0);
+    }
+
+    #[test]
+    fn a_model_with_no_saved_settings_starts_at_the_defaults() {
+        let mut s = state();
+        s.set_scale(3.0);
+        s.set_offset(Vec2::new(8.0, 9.0));
+        s.toggle_flip();
+        s.next_model();
+        assert_eq!(live(&s), (1.0, Vec2::ZERO, false, Some("idle")));
+    }
+
+    #[test]
+    fn a_vanished_animation_name_is_dropped_only_once_its_model_was_shown() {
+        let mut config = Config {
+            models: vec![settled("hero", "removed", 1.0), settled("villain", "removed", 1.0)],
+            ..Default::default()
+        };
+        let s = ViewerState::from_config(&config, state().models);
+        s.write_into(&mut config);
+        assert_eq!(config.models[0].animation, None);
+        assert_eq!(config.models[1].animation.as_deref(), Some("removed"));
     }
 
     #[test]
@@ -1093,7 +1223,7 @@ mod tests {
     fn switching_model_forgets_what_was_shown() {
         let mut s = state();
         s.select_animation_by_name("walk");
-        s.note_shown(Some("idle"));
+        s.note_shown(Some("wave"));
         s.next_model();
         assert_eq!(s.shown_index(), s.animation_index());
     }
