@@ -948,7 +948,8 @@ impl App {
     }
 
     fn save_config(&mut self, report: &mut LoadReport) {
-        if self.saved {
+        // With `keep_file` the user was told at load that nothing is saved.
+        if self.saved || self.config.keep_file {
             return;
         }
         self.saved = true;
