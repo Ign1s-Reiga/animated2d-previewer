@@ -613,6 +613,19 @@ mod tests {
             assert_eq!(config.models[1].scale, 5.0);
         }
 
+        // Of several spelled right, or none, the first wins.
+        let right = |scale| ModelConfig { scale, ..ModelConfig::new(here.clone()) };
+        let wrong = |scale| settled("hero.a2dpack", scale);
+        for (models, kept) in [
+            (vec![wrong(2.0), right(3.0), right(4.0)], 3.0),
+            (vec![right(2.0), right(3.0)], 2.0),
+            (vec![wrong(2.0), wrong(3.0)], 2.0),
+        ] {
+            let mut config = Config { models, active: 9, ..Config::default() };
+            assert!(config.migrate_relative_entries(|p| p == here));
+            assert_eq!((config.models.len(), config.models[0].scale), (1, kept));
+        }
+
         // The active one still wins when a rightly spelled one follows it.
         let mut config = Config {
             models: vec![settled("hero.a2dpack", 4.0), ModelConfig::new(here.clone())],
