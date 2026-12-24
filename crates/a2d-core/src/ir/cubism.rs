@@ -591,6 +591,9 @@ pub struct Physics {
     pub gravity: (f32, f32),
     /// Constant push applied to every chain.
     pub wind: (f32, f32),
+    /// Simulation steps per second. `None` is one step per displayed frame,
+    /// which is what sources that state no rate do.
+    pub fps: Option<f32>,
     pub groups: Vec<PhysicsGroup>,
 }
 
@@ -767,12 +770,22 @@ impl PhysicsGroup {
 
 impl Physics {
     /// The first reason these physics cannot be used, if any: a non-finite
-    /// gravity or wind, or the first group's [`PhysicsGroup::problem`].
+    /// gravity or wind, a rate that fails [`Physics::fps_in_range`], or the
+    /// first group's [`PhysicsGroup::problem`].
     pub fn problem(&self) -> Option<String> {
         if !self.forces_finite() {
             return Some(format!("gravity {:?} or wind {:?} is not finite", self.gravity, self.wind));
         }
+        if let Some(fps) = self.fps.filter(|f| !Physics::fps_in_range(*f)) {
+            return Some(format!("frame rate {fps} is outside 1..=1000"));
+        }
         self.groups.iter().enumerate().find_map(|(i, g)| g.problem().map(|p| format!("group {i}: {p}")))
+    }
+
+    /// Whether a stated rate can be simulated. The bound limits the steps an
+    /// untrusted file can ask for in one frame.
+    pub fn fps_in_range(fps: f32) -> bool {
+        (1.0..=1000.0).contains(&fps)
     }
 
     /// Whether gravity and wind are both finite.

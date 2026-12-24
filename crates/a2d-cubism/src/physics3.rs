@@ -2,7 +2,8 @@
 //!
 //! The mapping is the one the official Unity SDK's JSON importer uses to build
 //! the components a bundle serializes (read, nothing copied), so this yields
-//! what is recovered from a Unity bundle. See `docs/cubism-physics.md`.
+//! what is recovered from a Unity bundle, plus the frame rate `Meta.Fps` states,
+//! which the bundles seen do not carry. See `docs/cubism-physics.md`.
 
 use a2d_core::ir::cubism::{
     NormRange, Physics, PhysicsComponent, PhysicsGroup, PhysicsInput, PhysicsNormalization, PhysicsOutput,
@@ -206,6 +207,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Option<Physics>, Dec
     let mut physics = Physics {
         gravity: (forces.gravity.x, forces.gravity.y),
         wind: (forces.wind.x, forces.wind.y),
+        fps: None,
         groups: Vec::new(),
     };
     if !physics.forces_finite() {
@@ -215,10 +217,11 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Option<Physics>, Dec
         ));
         return Ok(None);
     }
-    if let Some(fps) = meta.fps {
-        report.note(format!(
-            "physics: the rig states a frame rate of {fps}; it is not applied (one step per displayed frame)"
-        ));
+    physics.fps = meta.fps.filter(|f| Physics::fps_in_range(*f));
+    // The SDK reads zero or less as no rate too, so nothing is lost there.
+    if let Some(fps) = meta.fps.filter(|f| *f > 0.0 && !Physics::fps_in_range(*f)) {
+        report
+            .note(format!("physics: a frame rate of {fps} is outside 1..=1000; one step per displayed frame is used"));
     }
 
     physics.groups = settings.iter().enumerate().filter_map(|(g, s)| group(g, s, report)).collect();
@@ -358,6 +361,7 @@ mod tests {
             Physics {
                 gravity: (0.1, -0.9),
                 wind: (0.2, 0.3),
+                fps: None,
                 groups: vec![PhysicsGroup {
                     inputs: vec![
                         input("InA", PhysicsComponent::X, 60.0, false),
@@ -413,11 +417,31 @@ mod tests {
             (r#""TotalInputCount":2"#, r#""TotalInputCount":9"#, "TotalInputCount says 9"),
             (r#""TotalOutputCount":1"#, r#""TotalOutputCount":9"#, "TotalOutputCount says 9"),
             (r#""VertexCount":2"#, r#""VertexCount":9"#, "VertexCount says 9"),
-            (r#""VertexCount":2"#, r#""VertexCount":2,"Fps":30"#, "frame rate of 30"),
         ] {
             let (physics, report) = edited(from, to);
             assert!(physics.is_some() && report.contains(why), "{to}: {report}");
         }
+    }
+
+    #[test]
+    fn the_stated_frame_rate_is_kept_when_usable_and_reported_when_not() {
+        let with = |fps: &str| edited(r#""VertexCount":2"#, &format!(r#""VertexCount":2,"Fps":{fps}"#));
+        for (fps, rate) in [("1", 1.0), ("30", 30.0), ("120", 120.0), ("1000", 1000.0)] {
+            let (physics, report) = with(fps);
+            assert_eq!(physics.unwrap().fps, Some(rate));
+            assert!(!report.contains("frame rate"), "{report}");
+        }
+        for fps in ["0", "-30", "null"] {
+            let (physics, report) = with(fps);
+            assert_eq!(physics.unwrap().fps, None, "{fps}");
+            assert!(!report.contains("frame rate"), "{report}");
+        }
+        for fps in ["0.5", "1001", "1e39"] {
+            let (physics, report) = with(fps);
+            assert_eq!(physics.unwrap().fps, None, "{fps}");
+            assert!(report.contains("outside 1..=1000; one step per displayed frame is used"), "{report}");
+        }
+        assert!(with("1001").1.contains("frame rate of 1001 is"));
     }
 
     #[test]

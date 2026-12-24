@@ -174,6 +174,12 @@ on write and on read (finite values, weights in `0..=100`, radius not negative,
 ranges in order, every output reading a particle inside its chain), so a package
 that writes is a package that reads.
 
+Format version 14 appends the rig's frame rate at the end of the model, apart
+from the rig, so a version 13 body stays a prefix. A rate outside 1 to 1000, or
+one without a rig, is refused. A version 13 or older package reads with none;
+`validate` tells the user to re-import if the import recorded that a stated rate
+was not applied.
+
 ## 6. What is unverified
 
 * **Disabled controller means no physics.** That a controller with `m_Enabled`
@@ -217,18 +223,40 @@ steps, not against the official runtime**. What is pinned, and by what:
 
 ### Stepping
 
-The assets this was built for come from an SDK generation that runs **exactly one
-step per frame with the frame's own `dt`**: no fixed-rate accumulator, no
-interpolation of inputs. That is what is implemented. The newer SDKs' frame-rate
-accumulator and output interpolation are not implemented. No bundle seen carries
-a frame rate (section 6), but every loose `physics3.json` examined states one
-(section 8), so for those sources per-frame stepping is a **known gap**: at a
-display rate other than the stated one they will swing differently from a
-runtime that honours it. The import reports it.
+There are two modes, chosen by whether the rig states a frame rate.
+
+**No stated rate** (every bundle rig). The assets this was built for come from an
+SDK generation that runs **exactly one step per frame with the frame's own
+`dt`**: no fixed-rate accumulator, no interpolation of inputs. That is what is
+implemented.
+
+**Stated rate** (`Meta.Fps`, section 8). The rule, with `interval = 1 / fps`:
+
+1. each frame adds its `dt` to the time not yet simulated;
+2. while that is at least `interval`: every output's last result becomes its
+   previous one; a cache of all parameter values moves toward the frame's values
+   by `interval / remaining`, so each step reads inputs interpolated to its own
+   time (the first frame seeds the cache); the groups step in order by exactly
+   `interval`, on a copy of the cache that collects their outputs, so a later
+   group sees an earlier one's within the same step;
+3. what is written is each output interpolated between its last two results by
+   `remaining / interval`, then clamped and weighted as above.
+
+So what is shown is up to one step old and does not depend on the display rate,
+and until the first step it is 0, hanging at rest. A rate under 30 is not
+sub-stepped.
+
+This was established by reading the official native framework's evaluation
+(`CubismPhysics.cpp`, read for understanding, not copied). It is pinned by
+hand-computed and relative tests, **not compared with the official runtime**.
+
+On the one real model with a rate that was played (30 steps a second, one chain),
+one step per frame at 75 Hz swung 14% to 92% wider than the stated rate does,
+depending on the motion, measured over two passes after the first second.
 
 ### Deliberate divergences
 
-* **Sub-stepping.** A `dt` longer than 1/30 s is split into equal steps of at most
+* **Sub-stepping** (no stated rate only). A `dt` longer than 1/30 s is split into equal steps of at most
   1/30 s, with the inputs held constant, and the outputs are written once after
   the last. The source steps once however long the frame was, which swings
   further after a hitch (a window drag, a debugger stop). The model already clamps
@@ -238,15 +266,20 @@ runtime that honours it. The import reports it.
   nothing, but a chain that has already moved still writes its outputs from where
   it stopped. The model rebuilds every parameter from the motion each update, so
   writing nothing would snap hair back to the motion's values for as long as the
-  viewer is paused.
+  viewer is paused. At a stated rate they are re-written at the same
+  interpolation point.
+* **A long gap at a stated rate.** Time beyond one second in one call is dropped,
+  where the native framework resets its clock after five seconds.
+* A repeating parameter is interpolated straight from one value to the other, not
+  the short way round. This matches the source; it is noted as a limit.
 * **Non-finite numbers.** If a group's inputs or its chain turn non-finite, that
   group is reset to hanging at rest and writes nothing that frame; no non-finite
-  value ever reaches a parameter. A zero-length link has no direction and
+  value ever reaches a parameter, and none stays in the input cache. A zero-length link has no direction and
   normalizes to zero (as the Unity generation does, using a threshold of 1e-5
   quoted from memory), where the native framework would divide by zero.
 * **`pose_at`** (preview renders, visual tests) has to be a function of the
   timestamp alone, so it resets the chain to rest and replays it from zero to the
-  timestamp in 1/60 s frames, sampling the motion at each. Only the last 10 seconds
+  timestamp in 1/60 s frames (a stated rate steps inside those), sampling the motion at each. Only the last 10 seconds
   before the timestamp are replayed (`POSE_AT_WARM_UP`), so the cost is bounded
   however long the motion is and a viewer asking for frames of a very long motion
   cannot hang; a chain has all but settled by then (a 5 s window left a few percent of a synthetic chain's swing unsettled, hence 10). It is still a pure function
@@ -272,6 +305,8 @@ runtime that honours it. The import reports it.
   reflected and not. That checks the implementation against the algorithm as
   understood, so it guards a mirrored sway introduced by a code change; it cannot
   catch a misreading shared by the derivation and the code.
+* The stated-rate mode (Stepping) has not been compared with any official
+  runtime either.
 * The old SDK generation's execution order (physics after the animator) is taken
   from the controller's own contract and a newer SDK's order table, not
   re-verified for the older one.
@@ -310,7 +345,9 @@ a non-zero radius (3 to 25), which nothing uses, here included.
 
 An output reading a particle outside its chain is skipped on its own, as current
 SDKs do (section 4 drops the later ones too, matching the older SDK of the
-bundles). `Meta.Fps` is reported and not applied (section 7, Stepping): unlike
-the bundles seen, all 271 loose files examined state one (30, 60 or 120). All
-271 parse; two have one output past the end of its chain, one has no settings,
+bundles). `Meta.Fps` is stored and applied (section 7, Stepping): unlike the
+bundles seen, all 271 loose files examined state one (30, 60 or 120). A value
+outside 1 to 1000 is reported and ignored; a missing one, or one of zero or less
+(which the SDK ignores too), is one step per frame.
+All 271 parse; two have one output past the end of its chain, one has no settings,
 none has a Y or X output. No playback has been compared with the official runtime.

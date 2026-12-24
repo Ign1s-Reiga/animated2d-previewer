@@ -20,7 +20,11 @@
 //! 4. each output measures one segment of the chain as an angle (or an offset),
 //!    scales it, clamps it to its parameter and blends it into the parameter.
 //!
-//! Everything here is deterministic and allocation-free per step.
+//! A rig that states no frame rate takes one such step per call. One that does
+//! is stepped at that rate, and what is written lies between its last two steps.
+//!
+//! Everything here is deterministic and, after the first step,
+//! allocation-free.
 
 use a2d_core::ir::cubism::{
     NormRange, Parameter, Physics, PhysicsComponent, PhysicsGroup, PhysicsInput, PhysicsOutput,
@@ -197,12 +201,17 @@ struct Group {
     /// The reference direction an output measures the first segment against,
     /// and the direction particles start with: the gravity with `y` flipped.
     reference: V,
-    /// Whether this chain has taken a step since it was last reset; until then
-    /// it has nothing to say and writes no outputs.
+    /// Whether time has passed for this chain since it was last reset; until
+    /// then it has nothing to say and writes no outputs.
     live: bool,
     /// Output values awaiting a finiteness check, so a group either writes all of
     /// its outputs or none.
     pending: Vec<f32>,
+    /// Fixed rate only: the unclamped outputs of the last two steps.
+    previous: Vec<f32>,
+    current: Vec<f32>,
+    /// Fixed rate only: reset during this frame, so it writes nothing in it.
+    broken: bool,
 }
 
 impl Group {
@@ -216,6 +225,8 @@ impl Group {
             p.last_gravity = self.reference;
             previous = p.position;
         }
+        self.previous.fill(0.0);
+        self.current.fill(0.0);
         self.live = false;
     }
 
@@ -283,8 +294,23 @@ impl Group {
         self.chain.iter().all(|p| p.position.is_finite() && p.velocity.is_finite())
     }
 
-    /// Writes the outputs from the chain's current state; all or nothing.
-    fn write_outputs(&mut self, values: &mut [f32]) {
+    /// Moves the chain by one step, or resets it if anything involved is not a
+    /// finite number. `values` is what the inputs are read from.
+    fn advance(&mut self, values: &[f32], wind: V, count: u32, dt: f32) -> bool {
+        if let Some((translation, angle)) = self.read_inputs(values) {
+            for _ in 0..count {
+                self.step_chain(translation, angle, wind, dt);
+            }
+            if translation.is_finite() && angle.is_finite() && self.chain_is_finite() {
+                return true;
+            }
+        }
+        self.reset();
+        false
+    }
+
+    /// Fills `pending` with the unclamped outputs of the chain's current state.
+    fn measure(&mut self) {
         self.pending.clear();
         for o in &self.outputs {
             let (Some(p), Some(q)) = (self.chain.get(o.particle), self.chain.get(o.particle - 1)) else {
@@ -312,6 +338,10 @@ impl Group {
             let signed = if o.reflect { -raw } else { raw };
             self.pending.push(signed * o.scale);
         }
+    }
+
+    /// Writes `pending` into the outputs' parameters; all or nothing.
+    fn apply(&self, values: &mut [f32]) {
         if !self.pending.iter().all(|v| v.is_finite()) {
             // Nothing from this group reaches the parameters.
             return;
@@ -344,6 +374,86 @@ impl Group {
 pub struct PhysicsState {
     wind: V,
     groups: Vec<Group>,
+    /// Present when the rig states a frame rate.
+    fixed: Option<FixedRate>,
+}
+
+/// The clock and buffers of a rig stepped at its own rate.
+#[derive(Debug, Clone)]
+struct FixedRate {
+    /// Seconds per step.
+    interval: f32,
+    /// Time passed that no step has covered yet.
+    remaining: f32,
+    /// Every value at the time of the last step; empty until the first frame.
+    cache: Vec<f32>,
+    /// The cache plus the outputs of the groups already stepped.
+    work: Vec<f32>,
+}
+
+impl FixedRate {
+    fn step(&mut self, wind: V, groups: &mut [Group], dt: f32, values: &mut [f32]) {
+        let advance = dt.is_finite() && dt > 0.0;
+        for g in groups.iter_mut() {
+            g.broken = false;
+        }
+        if advance {
+            if self.cache.len() != values.len() {
+                self.cache.clear();
+                self.cache.extend_from_slice(values);
+            }
+            self.remaining += dt.min(MAX_ADVANCE);
+            while self.remaining >= self.interval {
+                self.one_step(wind, groups, values);
+                self.remaining -= self.interval;
+            }
+        }
+        let alpha = self.remaining / self.interval;
+        for g in groups {
+            if advance {
+                if g.broken {
+                    continue;
+                }
+                // A frame with no step still must not leave a chain fed by a
+                // value that is not a number.
+                if g.read_inputs(values).is_none() {
+                    g.reset();
+                    continue;
+                }
+                g.live = true;
+            }
+            if g.live {
+                g.pending.clear();
+                g.pending.extend(g.previous.iter().zip(&g.current).map(|(p, c)| p * (1.0 - alpha) + c * alpha));
+                g.apply(values);
+            }
+        }
+    }
+
+    fn one_step(&mut self, wind: V, groups: &mut [Group], values: &[f32]) {
+        for g in groups.iter_mut() {
+            g.previous.copy_from_slice(&g.current);
+        }
+        // Inputs as they were at the step's own time, between frames.
+        let w = self.interval / self.remaining;
+        for (c, &v) in self.cache.iter_mut().zip(values) {
+            let next = *c + (v - *c) * w;
+            // A value that is not a number passes through once and is gone as
+            // soon as the parameter is one again.
+            *c = if next.is_finite() { next } else { v };
+        }
+        self.work.clear();
+        self.work.extend_from_slice(&self.cache);
+        for g in groups.iter_mut().filter(|g| !g.broken) {
+            if !g.advance(&self.work, wind, 1, self.interval) {
+                g.broken = true;
+                continue;
+            }
+            g.measure();
+            g.current.copy_from_slice(&g.pending);
+            g.apply(&mut self.work);
+        }
+    }
 }
 
 impl PhysicsState {
@@ -356,7 +466,14 @@ impl PhysicsState {
         if groups.is_empty() {
             return None;
         }
-        let mut state = PhysicsState { wind: V(physics.wind.0, physics.wind.1), groups };
+        // A rate out of range would never step, or never stop.
+        let fixed = physics.fps.filter(|f| Physics::fps_in_range(*f)).map(|fps| FixedRate {
+            interval: 1.0 / fps,
+            remaining: 0.0,
+            cache: Vec::new(),
+            work: Vec::new(),
+        });
+        let mut state = PhysicsState { wind: V(physics.wind.0, physics.wind.1), groups, fixed };
         state.reset();
         Some(state)
     }
@@ -365,6 +482,10 @@ impl PhysicsState {
     pub fn reset(&mut self) {
         for g in &mut self.groups {
             g.reset();
+        }
+        if let Some(f) = &mut self.fixed {
+            f.remaining = 0.0;
+            f.cache.clear();
         }
     }
 
@@ -378,7 +499,12 @@ impl PhysicsState {
     ///   paused frame. A chain that has already moved still writes its outputs,
     ///   from where it stopped, so a paused frame does not snap the parameters
     ///   back to the motion's values; one that has never moved writes nothing.
-    /// * One call with the frame's own `dt` is one step, as the source engine
+    /// * A rig that states a frame rate is stepped at it, however long the
+    ///   frames are: inputs are interpolated to each step's time, and the
+    ///   outputs written lie between the last two steps, up to one step behind
+    ///   (so they are 0, hanging at rest, until the first step). A paused
+    ///   frame re-writes them unchanged. Time beyond one second is dropped.
+    /// * Otherwise one call with the frame's own `dt` is one step, as the source engine
     ///   does. A `dt` longer than 1/30 s is split into equal steps of at most
     ///   that, with the inputs held constant; outputs are written once, after
     ///   the last. Time beyond one second is dropped.
@@ -386,6 +512,10 @@ impl PhysicsState {
     ///   group is reset and writes nothing this step, so no non-finite value
     ///   ever reaches a parameter.
     pub fn step(&mut self, dt: f32, values: &mut [f32]) {
+        if let Some(fixed) = &mut self.fixed {
+            fixed.step(self.wind, &mut self.groups, dt, values);
+            return;
+        }
         let advance = dt.is_finite() && dt > 0.0;
         let (count, each) = if advance {
             let dt = dt.min(MAX_ADVANCE);
@@ -398,21 +528,14 @@ impl PhysicsState {
         let wind = self.wind;
         for g in &mut self.groups {
             if advance {
-                let Some((translation, angle)) = g.read_inputs(values) else {
-                    g.reset();
-                    continue;
-                };
-                for _ in 0..count {
-                    g.step_chain(translation, angle, wind, each);
-                }
-                if !(translation.is_finite() && angle.is_finite() && g.chain_is_finite()) {
-                    g.reset();
+                if !g.advance(values, wind, count, each) {
                     continue;
                 }
                 g.live = true;
             }
             if g.live {
-                g.write_outputs(values);
+                g.measure();
+                g.apply(values);
             }
         }
     }
@@ -477,6 +600,9 @@ fn bind_group(group: &PhysicsGroup, physics: &Physics, parameters: &[Parameter])
         .collect();
     Some(Group {
         pending: Vec::with_capacity(outputs.len()),
+        previous: vec![0.0; outputs.len()],
+        current: vec![0.0; outputs.len()],
+        broken: false,
         inputs,
         outputs,
         chain,
@@ -532,7 +658,7 @@ mod tests {
     }
 
     fn rig(g: PhysicsGroup) -> Physics {
-        Physics { gravity: (0.0, -1.0), wind: (0.0, 0.0), groups: vec![g] }
+        Physics { gravity: (0.0, -1.0), wind: (0.0, 0.0), fps: None, groups: vec![g] }
     }
 
     fn state(g: PhysicsGroup) -> PhysicsState {
@@ -908,5 +1034,207 @@ mod tests {
         assert_eq!(pos(&s, 1), V(0.0, 4.0));
         assert_eq!(pos(&s, 2), V(0.0, 10.0));
         assert_eq!(s.groups[0].chain[2].last_gravity, V(0.0, 1.0));
+    }
+
+    // ---- a stated frame rate ----
+
+    fn rate_state(g: PhysicsGroup, fps: f32) -> PhysicsState {
+        PhysicsState::new(&Physics { fps: Some(fps), ..rig(g) }, &params()).expect("a chain was given")
+    }
+
+    /// Steps once with the values a model would rebuild for the frame.
+    fn frame(s: &mut PhysicsState, dt: f32, input: f32) -> Vec<f32> {
+        let mut v = vec![input, 0.0, 7.0, 0.0];
+        s.step(dt, &mut v);
+        v
+    }
+
+    #[test]
+    fn a_stated_rate_shows_the_state_between_its_last_two_steps() {
+        // The steps are those of `one_pendulum_step...` and, with the input
+        // held, a second one: hand-computed first output +0.047622 rad.
+        let mut s = rate_state(group(2), 30.0);
+        // No step yet: at rest, which is already written over the motion's 7.
+        assert_eq!(frame(&mut s, 1.0 / 60.0, 30.0)[OUT], 0.0);
+        assert_eq!(pos(&s, 1), V(0.0, 10.0));
+        // First step, nothing of the next one passed: still the state before it.
+        assert_eq!(frame(&mut s, 1.0 / 60.0, 30.0)[OUT], 0.0);
+        close(pos(&s, 1).0, -0.476040, 1e-5);
+        close(pos(&s, 1).1, 9.988663, 1e-5);
+        // Half way to the next step: half of the first one's result.
+        close(frame(&mut s, 1.0 / 60.0, 30.0)[OUT], 0.047622 / 2.0, 1e-5);
+        // Second step taken, alpha 0: exactly the first step's result.
+        close(frame(&mut s, 1.0 / 60.0, 30.0)[OUT], 0.047622, 1e-5);
+
+        // The step itself is the per-frame step of the same length.
+        let mut direct = state(group(2));
+        frame(&mut direct, 1.0 / 30.0, 30.0);
+        frame(&mut direct, 1.0 / 30.0, 30.0);
+        assert_eq!(pos(&s, 1), pos(&direct, 1));
+    }
+
+    #[test]
+    fn an_output_is_interpolated_before_it_is_clamped() {
+        // The first two steps give 0.047622 and 0.054902 rad: 952.44 and 1098.04
+        // here. Half way is 1025.24, past the limit of 1000; clamping each step
+        // first would give 976.22.
+        let mut g = group(2);
+        g.outputs[0].scale = 20_000.0;
+        let mut s = rate_state(g, 30.0);
+        let shown: Vec<f32> = (0..5).map(|_| frame(&mut s, 1.0 / 60.0, 30.0)[OUT]).collect();
+        close(shown[3], 952.44, 0.1);
+        assert_eq!(shown[4], 1000.0);
+    }
+
+    #[test]
+    fn a_stated_rate_makes_the_result_independent_of_the_display_rate() {
+        const TOTAL: f32 = 0.51;
+        let run = |mut s: PhysicsState, dts: &[f32]| {
+            let mut left = TOTAL;
+            let mut out = 0.0;
+            for &dt in dts.iter().cycle() {
+                let dt = dt.min(left);
+                out = frame(&mut s, dt, 30.0)[OUT];
+                left -= dt;
+                if left <= 1e-6 {
+                    break;
+                }
+            }
+            out
+        };
+        let uneven = [1.0 / 50.0, 1.0 / 144.0, 1.0 / 25.0, 1.0 / 90.0];
+        let at = |dts: &[f32]| run(rate_state(group(3), 30.0), dts);
+        let sixty = at(&[1.0 / 60.0]);
+        assert!(sixty.abs() > 0.01, "the chain moved: {sixty}");
+        close(at(&[1.0 / 120.0]), sixty, 1e-4);
+        close(at(&uneven), sixty, 1e-4);
+        // Without a rate the same frames give different swings.
+        let per_frame = |dts: &[f32]| run(state(group(3)), dts);
+        assert!((per_frame(&[1.0 / 120.0]) - per_frame(&[1.0 / 60.0])).abs() > 1e-3);
+    }
+
+    #[test]
+    fn each_step_reads_the_inputs_of_its_own_time() {
+        let mut s = rate_state(group(2), 30.0);
+        frame(&mut s, 1.0 / 30.0, 0.0);
+        // The input went 0 -> 30 over two steps' worth of time: 15, then 30.
+        frame(&mut s, 1.0 / 15.0, 30.0);
+        let mut direct = state(group(2));
+        for input in [0.0, 15.0, 30.0] {
+            frame(&mut direct, 1.0 / 30.0, input);
+        }
+        assert_eq!(pos(&s, 1), pos(&direct, 1));
+        assert!(pos(&s, 1).0 != 0.0);
+    }
+
+    #[test]
+    fn a_later_group_reads_an_earlier_groups_output_of_the_same_step() {
+        let mut first = group(2);
+        first.outputs[0].scale = 10_000.0;
+        let mut second = group(2);
+        second.inputs[0].source = "Out".into();
+        second.outputs[0].destination = "Out2".into();
+        let physics = Physics { fps: Some(30.0), groups: vec![first, second.clone()], ..rig(group(2)) };
+        let mut s = PhysicsState::new(&physics, &params()).expect("chains");
+        let mut v = vec![30.0, 0.0, 0.0, 0.0];
+        s.step(1.0 / 30.0, &mut v);
+        // One step: the second chain already saw 0.047622 * 10000 = 476.22,
+        // the same as a chain fed that directly.
+        let mut alone = state(second);
+        let mut fed = vec![0.0, 0.0, 476.22, 0.0];
+        alone.step(1.0 / 30.0, &mut fed);
+        let got = s.groups[1].chain[1].position;
+        assert!(got.0 < -0.1, "{got:?}");
+        close(got.0, pos(&alone, 1).0, 1e-4);
+        close(got.1, pos(&alone, 1).1, 1e-4);
+        // The outputs went to the step's working copy, not the input cache.
+        assert_eq!(s.fixed.as_ref().expect("fixed").cache, [30.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_paused_frame_at_a_stated_rate_repeats_the_outputs_and_moves_nothing() {
+        let mut s = rate_state(group(2), 30.0);
+        for dt in [0.0, f32::NAN] {
+            assert_eq!(frame(&mut s, dt, 30.0)[OUT], 7.0, "never moved: nothing written");
+        }
+        let mut shown = 0.0;
+        for _ in 0..3 {
+            shown = frame(&mut s, 1.0 / 60.0, 30.0)[OUT];
+        }
+        let particle = pos(&s, 1);
+        for dt in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(frame(&mut s, dt, 30.0)[OUT], shown, "dt {dt}");
+            assert_eq!(pos(&s, 1), particle);
+        }
+        // Nor did the clock move: the next frame is the fourth, not later.
+        close(frame(&mut s, 1.0 / 60.0, 30.0)[OUT], 0.047622, 1e-5);
+    }
+
+    #[test]
+    fn reset_clears_the_clock_the_cache_and_the_outputs() {
+        let run = |s: &mut PhysicsState| -> Vec<f32> { (0..6).map(|_| frame(s, 1.0 / 50.0, 30.0)[OUT]).collect() };
+        let fresh = run(&mut rate_state(group(2), 30.0));
+        let mut used = rate_state(group(2), 30.0);
+        for _ in 0..7 {
+            frame(&mut used, 1.0 / 50.0, -30.0);
+        }
+        used.reset();
+        assert_eq!(frame(&mut used, 0.0, 30.0)[OUT], 7.0);
+        assert_eq!(run(&mut used), fresh);
+    }
+
+    #[test]
+    fn a_non_finite_input_at_a_stated_rate_resets_the_group_and_is_forgotten() {
+        // Once on a frame with a step in it, once on a frame without.
+        for before in [3, 2] {
+            let mut s = rate_state(group(2), 30.0);
+            for _ in 0..before {
+                frame(&mut s, 1.0 / 60.0, 30.0);
+            }
+            let bad = frame(&mut s, 1.0 / 60.0, f32::NAN);
+            assert_eq!(bad[OUT], 7.0, "after {before}: untouched");
+            assert_eq!(pos(&s, 1), V(0.0, 10.0));
+            let mut last = 0.0;
+            for _ in 0..6 {
+                last = frame(&mut s, 1.0 / 60.0, 30.0)[OUT];
+                assert!(last.is_finite() && last != 7.0);
+            }
+            assert!(last > 0.0);
+            assert!(s.fixed.as_ref().expect("fixed").cache.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn a_chain_that_blows_up_at_a_stated_rate_writes_nothing() {
+        let mut g = group(2);
+        g.particles[1].acceleration = f32::INFINITY;
+        let mut s = rate_state(g, 30.0);
+        // Two steps in one frame, both of which would blow up.
+        assert_eq!(frame(&mut s, 0.07, 30.0)[OUT], 7.0);
+        assert!(pos(&s, 1).is_finite());
+    }
+
+    #[test]
+    fn the_slowest_and_fastest_rates_stay_finite_and_a_bad_one_is_ignored() {
+        let mut fast = rate_state(group(2), 1000.0);
+        let out = frame(&mut fast, 1.0e9, 30.0)[OUT];
+        assert!(out.is_finite() && out != 7.0 && pos(&fast, 1).is_finite(), "{out}");
+
+        let mut slow = rate_state(group(2), 1.0);
+        for _ in 0..59 {
+            assert_eq!(frame(&mut slow, 1.0 / 60.0, 30.0)[OUT], 0.0);
+        }
+        assert_eq!(pos(&slow, 1), V(0.0, 10.0), "no step within a second");
+        let mut out = 0.0;
+        for _ in 0..90 {
+            out = frame(&mut slow, 1.0 / 60.0, 30.0)[OUT];
+        }
+        assert!(out.is_finite() && out > 0.0);
+
+        // The package and both readers refuse these; a hand-built rig gets
+        // one step per frame instead of a clock that never stops.
+        for fps in [0.0, -30.0, f32::INFINITY, f32::NAN] {
+            assert!(rate_state(group(2), fps).fixed.is_none(), "{fps}");
+        }
     }
 }

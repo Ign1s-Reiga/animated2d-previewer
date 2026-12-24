@@ -38,7 +38,10 @@ use serde::{Deserialize, Serialize};
 /// * 13 -- Cubism `model.bin` gains its part parents and each motion's part
 ///   opacity curves; an older package shows every part a motion would hide,
 ///   which `validate` notes. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 13;
+/// * 14 -- Cubism `model.bin` gains the physics frame rate; an older package
+///   steps physics once per displayed frame, which `validate` notes if the
+///   import recorded that the rig states a rate. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 14;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

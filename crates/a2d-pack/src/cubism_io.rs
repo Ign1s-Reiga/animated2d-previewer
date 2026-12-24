@@ -71,6 +71,11 @@
 //!   version 12 body is a prefix of a version 13 one. A version 12 or older
 //!   model reads with no parents and no part curves. The parents must pass
 //!   `CubismIr::part_parent_problem`.
+//! * Version 14: appends `physics_fps: opt f32`, the rig's frame rate, so a
+//!   version 13 body is a prefix of a version 14 one. A version 13 or older
+//!   model reads with none. A rate without a rig is refused, as is one outside
+//!   `1..=1000`. [`crate::Package::validate`] tells an older package to
+//!   re-import if it recorded that a stated rate was not applied.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
@@ -178,6 +183,9 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     for m in &ir.motions {
         w.seq(&m.part_curves, write_curve);
     }
+    // Added in format version 14. Apart from the rig so that the older layout
+    // stays a prefix.
+    w.opt(ir.physics.as_ref().and_then(|p| p.fps), |w, v| w.f32(v));
     Ok(())
 }
 
@@ -187,7 +195,8 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
 /// model ends after the draw-order tracks and has no motions; version 2 adds
 /// the motion table, version 3 the glue table, version 4 the warp opacities and
 /// version 5 the physics rig, version 6 the repeat flags, version 7 the default
-/// motion and handovers and version 8 the look rig. The layout is chosen by the header, never
+/// motion and handovers and version 8 the look rig; later additions are listed
+/// in the module documentation. The layout is chosen by the header, never
 /// inferred from how many bytes happen to remain.
 pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     let mut ir = CubismIr {
@@ -268,6 +277,12 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         for m in &mut ir.motions {
             m.part_curves = r.seq("part curve", 10, read_curve)?;
             validate_motion(m)?;
+        }
+    }
+    if version >= 14 {
+        if let Some(fps) = r.opt(|r| r.f32())? {
+            let rig = ir.physics.as_mut().ok_or_else(|| DecodeError::corrupt("a physics frame rate without a rig"))?;
+            rig.fps = Some(fps);
         }
     }
     validate_references(&ir)?;
@@ -459,6 +474,8 @@ fn read_physics(r: &mut Reader<'_>) -> Result<Physics, DecodeError> {
     Ok(Physics {
         gravity: (r.f32()?, r.f32()?),
         wind: (r.f32()?, r.f32()?),
+        // Stored at the end of the model, since version 14.
+        fps: None,
         groups: r.seq("physics group", 36, read_physics_group)?,
     })
 }
@@ -1699,9 +1716,16 @@ mod tests {
     /// then the empty 4-byte hit area and draw-order group counts.
     const POST_V6_TAIL: usize = 1 + 4 + 1 + 4 + 4;
 
-    /// Removes the version 13 tail of a model with no part parents and no part
-    /// curves: an empty parent count, then an empty curve count per motion.
+    /// Removes the version 14 tail of a model with no physics frame rate.
+    fn strip_v14(bytes: &mut Vec<u8>) {
+        assert_eq!(bytes.pop(), Some(0), "the absent frame rate marker");
+    }
+
+    /// Removes the version 14 tail, then the version 13 tail of a model with no
+    /// part parents and no part curves: an empty parent count, then an empty
+    /// curve count per motion.
     fn strip_v13(bytes: &mut Vec<u8>, ir: &CubismIr) {
+        strip_v14(bytes);
         let at = bytes.len() - 4 - 4 * ir.motions.len();
         assert!(bytes[at..].iter().all(|b| *b == 0), "the version 13 tail of a model with none");
         bytes.truncate(at);
@@ -1994,8 +2018,8 @@ mod tests {
         if std::env::var_os("UPDATE_GOLDEN").is_none() {
             return;
         }
-        let mut bytes = Package::from_cubism(with_glue(), "test", "x").encode_model().unwrap();
-        // The current writer ends [physics 0][repeat flags 0]; a version 4 body ends before both.
+        let mut bytes = v12(&with_glue());
+        // A version 12 body ends [physics 0][repeat flags 0]; a version 4 body ends before both.
         strip_v7_tail(&mut bytes);
         assert_eq!(bytes.pop(), Some(0), "the repeat-flag marker of a model with none");
         assert_eq!(bytes.pop(), Some(0), "the physics flag of a model with none");
@@ -2675,6 +2699,7 @@ mod tests {
             for _ in 1..ir.motions.len() {
                 w.u32(0);
             }
+            w.u8(0); // no physics frame rate
             bytes.extend(w.into_bytes());
             Package::decode_model(&bytes)
         };
@@ -2683,6 +2708,90 @@ mod tests {
         assert!(err.to_string().contains("parent 9 of 1"), "{err}");
         let err = tail(&[None], f32::NAN).expect_err("not finite");
         assert!(err.to_string().contains("not finite"), "{err}");
+    }
+
+    // ---- Version 14: the physics frame rate ----
+
+    /// What `cubism_v13.model.bin` holds: parts and a physics rig.
+    fn v13_model() -> CubismIr {
+        let mut ir = with_parts();
+        ir.physics = with_physics().physics;
+        ir
+    }
+
+    fn with_rate(fps: f32) -> CubismIr {
+        let mut ir = with_physics();
+        ir.physics.as_mut().unwrap().fps = Some(fps);
+        ir
+    }
+
+    #[test]
+    fn a_version_13_model_reads_with_no_frame_rate() {
+        // Written by the version 13 writer from `v13_model()`.
+        let bytes = include_bytes!("../tests/fixtures/cubism_v13.model.bin");
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 13);
+        let PackageModel::Cubism(ir) = Package::decode_model(bytes).expect("v13 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(ir, v13_model());
+        // The current writer adds only the absent marker.
+        let now = encode(&ir);
+        assert_eq!(&now[8..now.len() - 1], &bytes[8..]);
+        assert_eq!(now[now.len() - 1], 0);
+        let mut relabelled = bytes.to_vec();
+        relabelled[4..8].copy_from_slice(&14u32.to_le_bytes());
+        assert!(Package::decode_model(&relabelled).is_err());
+    }
+
+    #[test]
+    fn a_frame_rate_round_trips_and_re_encodes_to_identical_bytes() {
+        for fps in [1.0, 30.0, 1000.0] {
+            let ir = with_rate(fps);
+            let first = encode(&ir);
+            let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+                panic!("a Cubism package must decode as one")
+            };
+            assert_eq!(back, ir);
+            assert_eq!(encode(&back), first);
+        }
+    }
+
+    #[test]
+    fn a_bad_frame_rate_is_refused_by_the_writer_and_the_reader_alike() {
+        let tail = |ir: &CubismIr, fps: f32| {
+            let mut bytes = encode(ir);
+            strip_v14(&mut bytes);
+            let mut w = Writer::new();
+            w.opt(Some(fps), |w, v| w.f32(v));
+            bytes.extend(w.into_bytes());
+            Package::decode_model(&bytes)
+        };
+        for fps in [0.0, 0.5, -30.0, 1000.5, f32::NAN, f32::INFINITY] {
+            let err = Package::from_cubism(with_rate(fps), "test", "x").encode_model().expect_err("bad rate");
+            assert!(err.to_string().contains("outside 1..=1000"), "{fps}: {err}");
+            let err = tail(&with_physics(), fps).expect_err("bad rate");
+            assert!(err.to_string().contains("outside 1..=1000"), "{fps}: {err}");
+        }
+        assert!(tail(&with_physics(), 30.0).is_ok());
+        let err = tail(&with_glue(), 30.0).expect_err("no rig");
+        assert!(err.to_string().contains("frame rate without a rig"), "{err}");
+    }
+
+    #[test]
+    fn an_older_package_of_a_rig_with_a_stated_rate_is_told_to_re_import() {
+        let notes = |warning: &str, format_version: u32| {
+            let mut package = Package::from_cubism(with_physics(), "test", "x");
+            package.manifest.format_version = format_version;
+            package.manifest.import_warnings = vec![warning.to_string()];
+            package.validate().to_string()
+        };
+        let old = "physics: the rig states a frame rate of 30; it is not applied (one step per displayed frame)";
+        let text = notes(old, 13);
+        assert!(text.contains("predates the stored physics frame rate"), "{text}");
+        assert!(!text.contains("recorded at import"), "{text}");
+        let text = notes(old, crate::FORMAT_VERSION);
+        assert!(!text.contains("predates the stored physics frame rate"), "{text}");
+        assert!(!notes("something else", 13).contains("frame rate"));
     }
 
     #[test]
@@ -2717,6 +2826,7 @@ mod tests {
             ("hit areas", with_hit_areas()),
             ("draw groups", with_draw_groups()),
             ("parts", with_parts()),
+            ("physics rate", with_rate(30.0)),
         ];
         for (name, ir) in models {
             let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();
