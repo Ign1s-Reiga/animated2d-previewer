@@ -310,7 +310,7 @@ fn merge(a: &[CurveKey], b: &[CurveKey]) -> Vec<CurveKey> {
 /// `a` and `b`. What the two differ by is straight between their last keys, and
 /// from there to `end`, so one point of each stretch decides.
 fn closes_alike(sum: &[CurveKey], a: &[CurveKey], b: &[CurveKey], end: f32) -> bool {
-    let last = sum.last().map_or(end, |k| k.time);
+    let last = sum.last().map_or(end, |k| k.time).min(end);
     [last, last + (end - last) / 2.0].into_iter().all(|t| {
         let at = |keys: &[CurveKey]| sample_closing(keys, t, end, None).unwrap_or(0.0);
         let (x, y) = (at(a), at(b));
@@ -1040,10 +1040,13 @@ mod tests {
             ("0,0, 0,1,0.4", "0,0, 0,4,0.5, 0,8,0"),
             ("0,0, 2,8,0.5", "0,0, 0,4,0.5, 0,8,0"),
             ("0,0, 2,8,0.5", "0,0, 0,8,0.5"),
+            ("0,0, 2,1,1", "0,0, 0,8,1"),
         ] {
             assert!(noted(r#""Fps":30"#, a, b) && noted(r#""Fps":30"#, b, a), "{a} + {b}");
             assert!(!noted(RESTRICTED, a, b), "no gap, so nothing closes: {a} + {b}");
         }
+        // Keys at and past the end of the pass, 9 s: neither closes within it.
+        assert!(!noted(r#""Fps":1"#, "0,0, 0,9,1", "0,0, 0,10,1"));
     }
 
     #[test]
