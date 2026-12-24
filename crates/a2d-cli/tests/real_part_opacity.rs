@@ -1,10 +1,11 @@
 //! Pins what a real bundle does and does not carry about part opacity.
 //!
-//! Part opacity and pose are not applied by the runtime. That is only
-//! harmless while no target bundle has any, so this checks it on real data:
-//! the clips must be converted and none may bind a part, and the MOC3's part count
-//! must agree with the bundle's `CubismPart` components (the importer's note
-//! for a part curve names parts through those components).
+//! Part curves recovered from a real `AnimationClip` have never been seen: none
+//! of the target bundles binds a part. This checks that on real data, so a
+//! bundle that does is noticed and can be used to check the path: the clips
+//! must be converted and none may bind a part, and the MOC3's part count must
+//! agree with the bundle's `CubismPart` components (part curves are matched to
+//! parts through those components).
 //!
 //! The asset is never committed (spec §11). `A2D_FIXTURE_CUBISM` names one
 //! bundle file (not a directory):
@@ -35,7 +36,8 @@ fn a_real_bundle_carries_no_part_opacity_and_its_parts_match_the_moc3() {
 {text}"
     );
     assert!(!ir.motions.is_empty(), "no motion was recovered");
-    // Neither the named note nor the generic "CubismPart property 0x..." one.
+    assert!(ir.motions.iter().all(|m| m.part_curves.is_empty()), "a clip binds a part");
+    // Neither an unnamed-part note nor the generic "CubismPart property 0x..." one.
     assert!(
         !text.contains("CubismPart") && !text.contains("part-opacity"),
         "a clip binds a part:

@@ -662,4 +662,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_part_at_zero_still_masks() {
+        let bytes = crate::moc3::tests::Builder::new().masked().drawable_parts(&[0, 1]).build();
+        let moc = Moc3::parse(&bytes).expect("should parse");
+        let pose = moc.pose(&[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(pose.opacities, [0.0, 1.0]);
+        let mut list = RenderList::new();
+        moc.emit(&pose, &mut list);
+        let id = list.meshes().iter().find_map(|m| m.clipping_mask).expect("the other mesh is still clipped");
+        assert_eq!(list.mask(id).expect("registered").indices.len(), moc.drawables[0].indices.len());
+    }
 }

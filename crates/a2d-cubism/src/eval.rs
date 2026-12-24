@@ -101,7 +101,9 @@
 //! * Deformer opacity. Ancestors are combined by multiplication, which rests
 //!   on the editor manual's wording and renders, not on a reference; a partial
 //!   opacity has not been compared; the deformers' visibility and enabled
-//!   flags are not read; and part opacity is not applied.
+//!   flags are not read.
+//! * A part's opacity multiplies every drawable under it, directly or through
+//!   child parts. Masks are unaffected.
 //!
 //! # The grid orientation, and how it was found
 //!
@@ -315,7 +317,8 @@ pub trait CubismEval {
     ///
     /// `values` is indexed by parameter, in the model's own order; anything
     /// short is filled from the parameters' defaults, and every value is
-    /// clamped into its parameter's range before use.
+    /// clamped into its parameter's range before use. Part opacities may
+    /// follow the parameters, in part order; an absent one is 1.
     fn pose(&self, values: &[f32]) -> Pose;
 
     /// The deformer chain above an element, root last.
@@ -329,6 +332,7 @@ pub trait CubismEval {
 /// `self` and the type is foreign.
 trait EvalInternals {
     fn resolve_values(&self, values: &[f32]) -> Vec<f32>;
+    fn part_opacities(&self, values: &[f32]) -> Vec<f32>;
     fn weights_for(&self, binding: u32, values: &[f32]) -> Vec<(usize, f32)>;
     fn resolve_deformers(
         &self,
@@ -401,6 +405,7 @@ impl CubismEval for CubismIr {
             .collect();
 
         let resolved_deformers = self.resolve_deformers(&warps, &warp_opacities, &rotations);
+        let part_opacities = self.part_opacities(values);
 
         let mut unstable = Vec::new();
         let mut drawables = Vec::with_capacity(self.drawables.len());
@@ -437,7 +442,11 @@ impl CubismEval for CubismIr {
             // A non-finite factor must not reach a renderer as a NaN alpha, so
             // it counts as fully faded.
             let product = opacity * inherited;
-            opacities.push(if product.is_finite() { product.clamp(0.0, 1.0) } else { 0.0 });
+            let shown = if product.is_finite() { product.clamp(0.0, 1.0) } else { 0.0 };
+            // The drawable's own part and every part around it; a deformer's
+            // part plays no role. Masks read geometry only, so are unaffected.
+            let part = d.part.and_then(|p| part_opacities.get(p as usize));
+            opacities.push(shown * part.copied().unwrap_or(1.0));
             draw_orders.push(order);
 
             // Keep the un-deformed coordinates: if the chain produces something
@@ -517,6 +526,33 @@ impl EvalInternals for CubismIr {
                 p.clamp(raw)
             })
             .collect()
+    }
+
+    /// Each part's opacity times that of every part around it.
+    fn part_opacities(&self, values: &[f32]) -> Vec<f32> {
+        const UNKNOWN: f32 = -1.0;
+        const ON_PATH: f32 = -2.0;
+        let own = |part: usize| {
+            values.get(self.parameters.len() + part).filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0))
+        };
+        let mut out = vec![UNKNOWN; self.part_ids.len()];
+        let mut path = Vec::new();
+        for start in 0..out.len() {
+            // Up to a root or a part already worked out, then back down, so
+            // each part is visited once. A cycle stops at its own mark.
+            let mut at = Some(start);
+            while let Some(part) = at.filter(|p| out.get(*p) == Some(&UNKNOWN)) {
+                out[part] = ON_PATH;
+                path.push(part);
+                at = self.part_parents.get(part).copied().flatten().map(|p| p as usize);
+            }
+            let mut product = at.and_then(|p| out.get(p)).copied().filter(|v| *v >= 0.0).unwrap_or(1.0);
+            while let Some(part) = path.pop() {
+                product *= own(part);
+                out[part] = product;
+            }
+        }
+        out
     }
 
     /// Blend weights over one element's keyform grid.
@@ -1690,5 +1726,67 @@ mod tests {
             moc.emit(&pose, &mut list);
             assert!(list.meshes().iter().all(|m| !m.color.a.is_nan()));
         }
+    }
+
+    // ---- part opacity ----
+
+    /// Two drawables: the first in part 0, the second in part 1, which sits in
+    /// part 0. Values are the two parameters, then the two parts.
+    fn nested_parts() -> crate::moc3::Moc3 {
+        let bytes =
+            crate::moc3::testing::Builder::new().drawables(2).part_parents(&[u32::MAX, 0]).drawable_parts(&[0, 1]);
+        crate::moc3::Moc3::parse(&bytes.build()).expect("fixture")
+    }
+
+    fn opacities(ir: &CubismIr, part0: f32, part1: f32) -> Vec<f32> {
+        ir.pose(&[0.0, 1.0, part0, part1]).opacities
+    }
+
+    #[test]
+    fn part_opacity_is_the_product_up_the_part_chain() {
+        let moc = nested_parts();
+        assert_eq!(opacities(&moc, 1.0, 1.0), [1.0, 1.0]);
+        assert_eq!(opacities(&moc, 0.5, 0.5), [0.5, 0.25]);
+        assert_eq!(opacities(&moc, 1.0, 0.0), [1.0, 0.0]);
+        // Values that name no parts leave every part at 1.
+        assert_eq!(moc.pose(&[0.0, 1.0]).opacities, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_parent_without_meshes_hides_its_childs_meshes() {
+        let mut moc = nested_parts();
+        moc.drawables[0].part = Some(1);
+        assert_eq!(opacities(&moc, 0.0, 1.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_parent_listed_after_its_child_still_applies() {
+        let mut moc = nested_parts();
+        moc.part_parents = vec![Some(1), None];
+        assert_eq!(opacities(&moc, 0.5, 0.25), [0.125, 0.25]);
+    }
+
+    #[test]
+    fn part_values_outside_the_unit_range_are_clamped() {
+        let moc = nested_parts();
+        assert_eq!(opacities(&moc, 3.0, 0.5), [1.0, 0.5]);
+        assert_eq!(opacities(&moc, 0.5, -2.0), [0.5, 0.0]);
+        assert_eq!(opacities(&moc, f32::NAN, 0.5), [1.0, 0.5]);
+    }
+
+    #[test]
+    fn part_opacity_multiplies_the_drawables_own_and_its_deformers() {
+        let mut moc = nested_parts();
+        moc.drawable_keyform_opacities = vec![0.5; 6];
+        moc.warp_keyform_opacities = vec![0.5; 3];
+        assert_eq!(opacities(&moc, 0.5, 1.0), [0.125, 0.125]);
+    }
+
+    #[test]
+    fn a_cycle_of_parts_in_a_hand_built_model_still_poses() {
+        let mut moc = nested_parts();
+        moc.part_parents = vec![Some(1), Some(0)];
+        assert!(moc.part_parent_problem().is_some());
+        assert_eq!(opacities(&moc, 0.5, 0.5).len(), 2);
     }
 }

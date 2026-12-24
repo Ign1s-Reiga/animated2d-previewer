@@ -327,6 +327,22 @@ impl Package {
                  depth; re-import the source to include them",
             );
         }
+        // Likewise part opacity. Such a package either recorded that its curves
+        // were not applied or, from fade motion data, holds them as parameter
+        // curves that name parts.
+        if self.manifest.format_version < 13 {
+            if let PackageModel::Cubism(ir) = &self.model {
+                let recorded = self.manifest.import_warnings.iter().any(|w| w.contains("part opacity is not applied"));
+                let stored = ir.motions.iter().flat_map(|m| &m.curves);
+                let mut stored = stored.filter(|c| ir.motion_target(&c.target).is_none());
+                if recorded || stored.any(|c| ir.part_target(&c.target).is_some()) {
+                    report.note(
+                        "this package predates stored part opacity (format 13): parts that a motion hides are drawn \
+                         anyway, so alternate arms or props show together; re-import the source to include it",
+                    );
+                }
+            }
+        }
         report.absorb(findings);
         report
     }
@@ -791,8 +807,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 12);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 12);
+        assert_eq!(FORMAT_VERSION, 13);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 13);
     }
 
     #[test]

@@ -187,7 +187,6 @@ struct Ignored {
     opacity: usize,
     eye_blink: usize,
     lip_sync: usize,
-    parts: Vec<String>,
     other: usize,
     duplicates: usize,
     unnamed: usize,
@@ -195,8 +194,8 @@ struct Ignored {
 
 /// Decodes `text` as the motion called `name`.
 ///
-/// Only `Parameter` curves have a place in the IR; every other curve, and the
-/// user data events, are reported. A structurally wrong curve fails the whole
+/// Only `Parameter` and `PartOpacity` curves have a place in the IR; every
+/// other curve, and the user data events, are reported. A structurally wrong curve fails the whole
 /// motion, whatever it targets.
 pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, DecodeError> {
     let corrupt = |what: String| DecodeError::corrupt(format!("motion {name:?}: {what}"));
@@ -215,9 +214,10 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     }
 
     let mut curves: Vec<MotionCurve> = Vec::new();
-    // Where each stored parameter sits, and its approximate segments.
-    let mut index: HashMap<&str, usize> = HashMap::new();
-    let mut approximate: Vec<u64> = Vec::new();
+    let mut part_curves: Vec<MotionCurve> = Vec::new();
+    // Where each stored curve sits and its approximate segments, keyed by
+    // whether it is a part's: a part and a parameter may share an id.
+    let mut index: HashMap<(bool, &str), (usize, u64)> = HashMap::new();
     let mut ignored = Ignored::default();
     let (mut segments, mut points) = (0u64, 0u64);
     for curve in &file.curves {
@@ -226,8 +226,8 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
         segments += read.segments;
         points += read.points;
         match (curve.target.as_str(), curve.id.as_str()) {
-            ("Parameter", "") => ignored.unnamed += 1,
-            ("Parameter", id) => {
+            ("Parameter" | "PartOpacity", "") => ignored.unnamed += 1,
+            (target @ ("Parameter" | "PartOpacity"), id) => {
                 let mut fade = |v: Option<f32>, what: &str| {
                     if let Some(bad) = v.filter(|v| !v.is_finite()) {
                         report.note(format!(
@@ -238,18 +238,18 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
                 };
                 let (fade_in, fade_out) = (fade(curve.fade_in_time, "fade-in"), fade(curve.fade_out_time, "fade-out"));
                 let stored = MotionCurve { target: id.to_string(), fade_in, fade_out, keys: read.keys };
+                let part = target == "PartOpacity";
+                let list = if part { &mut part_curves } else { &mut curves };
                 // The SDK writes each curve in turn, so the last one wins.
-                if let Some(&at) = index.get(id) {
+                if let Some(slot) = index.get_mut(&(part, id)) {
                     ignored.duplicates += 1;
-                    curves[at] = stored;
-                    approximate[at] = read.approximate;
+                    list[slot.0] = stored;
+                    slot.1 = read.approximate;
                 } else {
-                    index.insert(id, curves.len());
-                    curves.push(stored);
-                    approximate.push(read.approximate);
+                    index.insert((part, id), (list.len(), read.approximate));
+                    list.push(stored);
                 }
             }
-            ("PartOpacity", id) => ignored.parts.push(id.to_string()),
             ("Model", "Opacity") => {
                 let one = |k: &CurveKey| k.value == 1.0 && k.in_slope == 0.0 && k.out_slope == 0.0;
                 if read.keys.iter().all(one) {
@@ -286,7 +286,7 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     }
     unknown.report(&format!("motion {name:?}"), report);
 
-    let approximate: u64 = approximate.iter().sum();
+    let approximate: u64 = index.values().map(|slot| slot.1).sum();
     if approximate > 0 {
         report.note(format!(
             "motion {name:?}: {approximate} unrestricted Bezier segment(s) have control times off their thirds; \
@@ -302,13 +302,9 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     lost(ignored.eye_blink, "eye-blink curve(s) ignored (model-level eye opening is not applied)");
     lost(ignored.lip_sync, "lip-sync curve(s) ignored (model-level mouth opening is not applied)");
     lost(ignored.opacity, "model-opacity curve(s) ignored (no counterpart in the model)");
-    lost(
-        ignored.parts.len(),
-        &format!("part-opacity curve(s) ignored (part opacity is not applied) on {}", ignored.parts.join(", ")),
-    );
     lost(ignored.other, "curve(s) with an unknown target ignored");
-    lost(ignored.duplicates, "curve(s) on an already-driven parameter were replaced by a later one");
-    lost(ignored.unnamed, "parameter curve(s) with no id were dropped");
+    lost(ignored.duplicates, "curve(s) on an already-driven parameter or part were replaced by a later one");
+    lost(ignored.unnamed, "parameter or part curve(s) with no id were dropped");
     let events = file.user_data.iter().filter(|u| !u.value.is_null() && u.value != "").count();
     lost(events, "user data event(s) ignored (motion events are not supported)");
     if file.user_data.len() > events {
@@ -323,7 +319,7 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     if meta.looping == Some(false) {
         report.note(format!("motion {name:?}: marked as not looping; the model stores no loop flag"));
     }
-    if curves.is_empty() {
+    if curves.is_empty() && part_curves.is_empty() {
         report.note(format!("motion {name:?}: no curve drives a parameter"));
     }
 
@@ -335,7 +331,7 @@ pub fn parse(text: &str, name: &str, report: &mut LoadReport) -> Result<Motion, 
     };
     let (fade_in, fade_out) = (motion_fade(meta.fade_in_time, "fade-in"), motion_fade(meta.fade_out_time, "fade-out"));
 
-    Ok(Motion { name: name.to_string(), duration: meta.duration, fade_in, fade_out, curves })
+    Ok(Motion { name: name.to_string(), duration: meta.duration, fade_in, fade_out, curves, part_curves })
 }
 
 #[cfg(test)]
@@ -419,7 +415,8 @@ mod tests {
         // Restricted, the SDK ignores the control times.
         assert_eq!(notes(RESTRICTED, "0,0, 1,0.5,1,2.5,1,3,3"), "Loaded cleanly.");
 
-        // One line per motion, counting stored curves only.
+        // One line per motion, counting stored curves only: the replaced
+        // curve on B is out, the part curve is in.
         let off = "0,0, 1,0.5,1,2,1,3,3, 1,3.5,1,5,1,6,3";
         let curves = [
             curve("Parameter", "A", off),
@@ -430,7 +427,7 @@ mod tests {
         let mut report = LoadReport::new();
         parse(&file(unrestricted, &curves), "m", &mut report).unwrap();
         let all = report.to_string();
-        assert!(all.contains("2 unrestricted Bezier"), "{all}");
+        assert!(all.contains("4 unrestricted Bezier"), "{all}");
     }
 
     #[test]
@@ -459,6 +456,17 @@ mod tests {
         let got: Vec<(&str, f32)> = m.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
         assert_eq!(got, [("A", 2.0), ("B", 9.0)]);
         assert!(report.to_string().contains("1 curve(s) on an already-driven parameter"), "{report}");
+    }
+
+    #[test]
+    fn a_part_curve_is_kept_apart_from_a_parameter_of_the_same_id() {
+        let curves = [curve("Parameter", "A", "0,5"), curve("PartOpacity", "A", "0,1, 2,1,0")];
+        let mut report = LoadReport::new();
+        let m = parse(&file(RESTRICTED, &curves), "m", &mut report).unwrap();
+        assert_eq!((m.curves.len(), m.part_curves.len()), (1, 1));
+        assert_eq!((m.curves[0].keys[0].value, m.part_curves[0].target.as_str()), (5.0, "A"));
+        assert!(m.part_curves[0].keys[0].stepped);
+        assert!(report.is_empty(), "{report}");
     }
 
     #[test]
@@ -567,22 +575,23 @@ mod tests {
         let m = parse(&text, "m", &mut report).unwrap();
         assert_eq!(m.curves.len(), 1);
         assert_eq!(m.curves[0].keys[0].value, 2.0, "the last curve on a parameter wins");
+        let parts: Vec<&str> = m.part_curves.iter().map(|c| c.target.as_str()).collect();
+        assert_eq!(parts, ["PartL", "PartR"]);
         let all = report.to_string();
         for line in [
             "1 eye-blink",
             "1 lip-sync",
             "1 model-opacity curve(s) ignored",
             "1 model-opacity curve(s) constant at 1",
-            "2 part-opacity curve(s) ignored (part opacity is not applied) on PartL, PartR",
             "1 curve(s) with an unknown target",
             "1 curve(s) on an already-driven",
-            "1 parameter curve(s) with no id",
+            "1 parameter or part curve(s) with no id",
             "2 user data event(s)",
             "not looping",
         ] {
             assert!(all.contains(line), "missing {line:?} in {all}");
         }
-        assert_eq!(report.len(), 10, "{all}");
+        assert_eq!(report.len(), 9, "{all}");
         let note = "motion \"m\": marked as not looping; the model stores no loop flag";
         assert!(report.warnings().contains(&Degradation::Note(note.into())), "{all}");
     }

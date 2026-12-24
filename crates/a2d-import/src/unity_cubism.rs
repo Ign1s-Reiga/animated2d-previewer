@@ -38,7 +38,7 @@ mod physics;
 
 use std::collections::{HashMap, HashSet};
 
-use a2d_core::ir::cubism::{Motion, Physics};
+use a2d_core::ir::cubism::{CubismIr, Motion, Physics};
 use a2d_core::{DecodeError, Degradation, LoadReport};
 use a2d_pack::manifest::TextureEntry as PackTextureEntry;
 use a2d_pack::package::TextureFile;
@@ -350,7 +350,7 @@ pub fn import_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<Package, D
     let file = SerializedFile::parse(bundle.node_data(node)?)?;
 
     let inventory = Inventory::build(&file);
-    let set = recover_motions(&file, &inventory, report);
+    let set = recover_motions(&file, &inventory, &model, report);
     let recovered = recover_handovers(&file, &inventory, &set, report);
     model.motions = set.motions;
     model.default_motion = recovered.default_motion;
@@ -444,7 +444,9 @@ pub fn inspect_handovers(bytes: &[u8]) -> Result<HandoverInspection, DecodeError
     let file = SerializedFile::parse(bundle.node_data(node)?)?;
     let inventory = Inventory::build(&file);
     // Motion recovery's notes belong to the motions, which `inspect` lists itself.
-    let set = recover_motions(&file, &inventory, &mut LoadReport::new());
+    // Only names and durations are used here, so no model is needed to tell
+    // part curves apart.
+    let set = recover_motions(&file, &inventory, &CubismIr::default(), &mut LoadReport::new());
     let mut notes = LoadReport::new();
     let recovered = recover_handovers(&file, &inventory, &set, &mut notes);
     Ok(HandoverInspection {
@@ -658,7 +660,13 @@ fn physics_if_enabled(
 /// package serializes the same way on every run.
 ///
 /// The set also records which `AnimationClip` object became which motion.
-fn recover_motions(file: &SerializedFile, inventory: &Inventory, report: &mut LoadReport) -> MotionSet {
+/// `model` supplies the ids that tell fade data's part curves apart.
+fn recover_motions(
+    file: &SerializedFile,
+    inventory: &Inventory,
+    model: &CubismIr,
+    report: &mut LoadReport,
+) -> MotionSet {
     let items = inventory.by_script("CubismFadeMotionData").map(|info| {
         let label = info.name.clone().unwrap_or_else(|| format!("fade#{}", info.path_id));
         let body = file
@@ -670,6 +678,9 @@ fn recover_motions(file: &SerializedFile, inventory: &Inventory, report: &mut Lo
         (label, body)
     });
     let (mut motions, covered) = motions_from_bodies(items, report);
+    for motion in &mut motions {
+        fade_motion::split_part_curves(motion, model);
+    }
     let from_clips = clip_motions(file, inventory, &covered, report);
     let by_clip = merge_motions(&mut motions, from_clips, report);
     let fade_covered = inventory
@@ -798,8 +809,8 @@ fn clip_motions(
             "{unnamed} CubismParameter(s) have no readable owner name, so clip curves aimed at them cannot be matched"
         ));
     }
-    // Part ids only name part-opacity curves in a note, so an unreadable owner
-    // is simply left out.
+    // An unreadable owner is left out; a curve bound to it is then reported as
+    // on a part not named in this bundle.
     let part_ids: Vec<String> = inventory
         .by_script("CubismPart")
         .filter_map(|info| {

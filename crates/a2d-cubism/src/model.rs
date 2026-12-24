@@ -10,7 +10,9 @@
 //! [`AnimatedModel::play_animation`] starts one by name, and
 //! [`AnimatedModel::pose_at`] poses the model at a timestamp. A model built
 //! straight from a MOC3 has none; one built from an imported package does.
-//! Part-opacity targets are not driven; only parameter curves are.
+//! A motion's part opacity curves play like its parameter curves: a part
+//! starts at 1, returns to 1 when no playing motion keys it, and a crossfade
+//! weighs it as it weighs a parameter.
 //!
 //! # Crossfades
 //!
@@ -130,6 +132,17 @@ impl Fade {
     }
 }
 
+/// What entry `i` of the model's values rests at: parameter `i`'s default, and
+/// past the parameters a part's opacity, which rests at 1.
+fn default_value(ir: &CubismIr, i: usize) -> f32 {
+    ir.parameters.get(i).map_or(1.0, |p| p.default)
+}
+
+/// One value per parameter, then one per part, all at rest.
+fn default_values(ir: &CubismIr) -> Vec<f32> {
+    (0..ir.parameters.len() + ir.part_ids.len()).map(|i| default_value(ir, i)).collect()
+}
+
 /// Whether a point lies in the axis-aligned box around `points`, edges
 /// included. Non-finite vertices are ignored; no finite vertex means no hit.
 fn in_bounding_box(points: &[(f32, f32)], x: f32, y: f32) -> bool {
@@ -174,7 +187,8 @@ pub struct GenericCubismModel {
     /// another, and nothing here can tell which it was.
     moc: CubismIr,
     name: String,
-    /// One value per parameter, in the model's own order.
+    /// One value per parameter, in the model's own order, followed by one
+    /// opacity per part.
     values: Vec<f32>,
     pose: Pose,
     elapsed: f32,
@@ -210,7 +224,7 @@ impl GenericCubismModel {
     /// Wraps a parsed model.
     pub fn load(moc: impl Into<CubismIr>, display_name: impl Into<String>) -> GenericCubismModel {
         let moc = moc.into();
-        let values: Vec<f32> = moc.parameters.iter().map(|p| p.default).collect();
+        let values = default_values(&moc);
 
         // Resolve the idle against this model's own parameters, once.
         let mut idle = Vec::new();
@@ -291,8 +305,8 @@ impl GenericCubismModel {
     /// nothing drives any more (a finished or replaced motion) returns to rest
     /// instead of freezing at its last value.
     fn reset_values(&mut self) {
-        for (v, p) in self.values.iter_mut().zip(&self.moc.parameters) {
-            *v = p.default;
+        for (i, v) in self.values.iter_mut().enumerate() {
+            *v = default_value(&self.moc, i);
         }
     }
 
@@ -325,26 +339,26 @@ impl GenericCubismModel {
         }
     }
 
-    /// The parameter values the current motion (and the fade into it, if any)
+    /// The parameter values and part opacities the current motion (and the fade into it, if any)
     /// asks for, from the defaults, before physics. Defaults when no motion plays.
     fn motion_values(&mut self) -> Vec<f32> {
-        let mut b: Vec<f32> = self.moc.parameters.iter().map(|p| p.default).collect();
+        let mut b = default_values(&self.moc);
         let Some(player) = &self.motion else { return b };
         player.apply(&self.moc, &mut b);
         let Some(mut fade) = self.fading.take() else { return b };
         let w = fade.weight();
         let a = match &fade.from {
             FadeFrom::Player(p) => {
-                let mut a: Vec<f32> = self.moc.parameters.iter().map(|p| p.default).collect();
+                let mut a = default_values(&self.moc);
                 p.apply(&self.moc, &mut a);
                 a
             }
             FadeFrom::Frozen(v) => v.clone(),
         };
         fade.arcs.resize(self.moc.parameters.len(), None);
-        for (i, (param, out)) in self.moc.parameters.iter().zip(b.iter_mut()).enumerate() {
-            let Some(&from) = a.get(i) else { continue };
-            *out = if self.repeating.get(i).copied().unwrap_or(false) {
+        for (i, (out, &from)) in b.iter_mut().zip(&a).enumerate() {
+            let param = self.moc.parameters.get(i);
+            *out = if let Some(param) = param.filter(|_| self.repeating.get(i).copied().unwrap_or(false)) {
                 let span = param.maximum - param.minimum;
                 let mut d = *out - from;
                 if span.is_finite() && span > 0.0 && d.is_finite() {
@@ -523,7 +537,7 @@ impl AnimatedModel for GenericCubismModel {
 
         if self.motion.is_none() && self.idle.is_empty() && self.physics.is_none() && self.look.is_none() {
             // Nothing drives anything: only repose if something was left off rest.
-            if self.values.iter().zip(&self.moc.parameters).any(|(v, p)| *v != p.default) {
+            if self.values.iter().enumerate().any(|(i, v)| *v != default_value(&self.moc, i)) {
                 self.reset_values();
                 self.repose();
             }
@@ -2800,6 +2814,143 @@ mod tests {
             seen
         };
         assert_eq!(run(false), run(true));
+    }
+
+    // ---- part opacity ----
+
+    /// A one-second motion keying `Part02` with `keys`.
+    fn parts_motion(name: &str, keys: Vec<CurveKey>) -> Motion {
+        let curve = MotionCurve { target: "Part02".into(), keys, ..MotionCurve::default() };
+        Motion { name: name.into(), duration: 1.0, part_curves: vec![curve], ..Motion::default() }
+    }
+
+    /// One drawable, in `Part02`.
+    fn with_part_motions(motions: Vec<Motion>) -> GenericCubismModel {
+        let bytes = crate::moc3::tests::Builder::new().drawable_parts(&[1]).build();
+        let mut ir: CubismIr = Moc3::parse(&bytes).expect("should parse").into();
+        ir.motions = motions;
+        GenericCubismModel::load(ir, "test")
+    }
+
+    fn shown(m: &GenericCubismModel) -> f32 {
+        m.pose().opacities[0]
+    }
+
+    fn part_hold(name: &str, v: f32) -> Motion {
+        parts_motion(name, vec![k(0.0, v, 0.0), k(1.0, v, 0.0)])
+    }
+
+    #[test]
+    fn a_stepped_part_curve_switches_at_its_key_and_pose_at_repeats_exactly() {
+        let mut first = k(0.0, 1.0, 0.0);
+        first.stepped = true;
+        let mut m = with_part_motions(vec![parts_motion("A", vec![first, k(0.5, 0.0, 0.0), k(1.0, 0.0, 0.0)])]);
+        m.pose_at("A", 0.499).expect("known");
+        assert_eq!(shown(&m), 1.0);
+        m.pose_at("A", 0.5).expect("known");
+        assert_eq!(shown(&m), 0.0);
+        let at = m.pose().clone();
+        m.pose_at("A", 0.25).expect("known");
+        m.pose_at("A", 0.5).expect("known");
+        assert_eq!(*m.pose(), at);
+    }
+
+    #[test]
+    fn a_motion_opens_on_its_part_values_and_stopping_it_returns_the_part_to_one() {
+        let mut m = with_part_motions(vec![part_hold("Idle", 0.0)]);
+        assert_eq!(shown(&m), 0.0, "the default motion, before any update");
+        m.update(Duration::from_millis(50)).expect("update");
+        assert_eq!(shown(&m), 0.0);
+        m.stop_animation("Idle");
+        assert_eq!(shown(&m), 1.0);
+    }
+
+    #[test]
+    fn a_finished_motion_shows_its_last_frame_and_then_the_part_returns() {
+        let mut m = with_part_motions(vec![part_hold("A", 0.0)]);
+        m.play_animation("A", PlayOptions::once()).expect("known");
+        for _ in 0..11 {
+            m.update(Duration::from_millis(100)).expect("update");
+        }
+        m.update(Duration::from_millis(100)).expect("update");
+        assert_eq!(shown(&m), 1.0);
+    }
+
+    #[test]
+    fn a_part_the_next_motion_does_not_key_returns_to_one_at_once_or_over_the_fade() {
+        let other = || Motion { name: "B".into(), duration: 1.0, ..Motion::default() };
+        let mut m = with_part_motions(vec![part_hold("A", 0.0), other()]);
+        m.play_animation("A", PlayOptions::looping()).expect("known");
+        m.play_animation("B", PlayOptions::looping()).expect("known");
+        assert_eq!(shown(&m), 1.0, "a cut");
+
+        m.play_animation("A", PlayOptions::looping()).expect("known");
+        m.play_animation("B", PlayOptions::looping().with_mix(Duration::from_millis(250))).expect("known");
+        assert_eq!(shown(&m), 0.0, "weight 0");
+        // Half way, the sine weight is one half.
+        steps(&mut m, 2, STEP);
+        assert!((shown(&m) - 0.5).abs() < 1e-6, "{}", shown(&m));
+        steps(&mut m, 2, STEP);
+        assert_eq!(shown(&m), 1.0);
+    }
+
+    #[test]
+    fn an_interrupted_fade_carries_the_part_opacity_on_show() {
+        let mut m = with_part_motions(vec![part_hold("A", 0.0), part_hold("B", 1.0), part_hold("C", 0.0)]);
+        m.play_animation("A", PlayOptions::looping()).expect("known");
+        let mix = || PlayOptions::looping().with_mix(Duration::from_millis(250));
+        m.play_animation("B", mix()).expect("known");
+        steps(&mut m, 2, STEP);
+        assert!((shown(&m) - 0.5).abs() < 1e-6);
+        m.play_animation("C", mix()).expect("known");
+        assert!((shown(&m) - 0.5).abs() < 1e-6, "nothing jumps: {}", shown(&m));
+        steps(&mut m, 2, STEP);
+        assert!((shown(&m) - 0.25).abs() < 1e-6, "{}", shown(&m));
+    }
+
+    #[test]
+    fn a_queued_takeover_and_stopping_the_outgoing_motion_apply_parts() {
+        let mut m = with_part_motions(vec![part_hold("A", 0.0), part_hold("B", 0.5)]);
+        m.play_animation("A", PlayOptions::once()).expect("known");
+        m.play_animation("B", PlayOptions::looping().queued()).expect("known");
+        for _ in 0..11 {
+            m.update(Duration::from_millis(100)).expect("update");
+        }
+        assert_eq!(shown(&m), 0.5);
+
+        m.play_animation("A", PlayOptions::looping().with_mix(Duration::from_secs(1))).expect("known");
+        assert_eq!(shown(&m), 0.5, "fading from B");
+        m.stop_animation("B");
+        assert_eq!(shown(&m), 0.0, "A alone");
+    }
+
+    #[test]
+    fn a_part_and_a_parameter_with_one_id_do_not_touch_each_other() {
+        let bytes = crate::moc3::tests::Builder::new().drawable_parts(&[1]).build();
+        let mut ir: CubismIr = Moc3::parse(&bytes).expect("should parse").into();
+        ir.part_ids[1] = "ParamEyeLOpen".into();
+        let mut a = hold("A", "ParamEyeLOpen", 0.25);
+        a.part_curves = vec![MotionCurve {
+            target: "ParamEyeLOpen".into(),
+            keys: vec![k(0.0, 0.75, 0.0)],
+            ..MotionCurve::default()
+        }];
+        ir.motions = vec![a];
+        let mut m = GenericCubismModel::load(ir, "test");
+        m.update(Duration::from_millis(50)).expect("update");
+        assert_eq!(value(&m, "ParamEyeLOpen"), 0.25);
+        assert_eq!(shown(&m), 0.75);
+    }
+
+    #[test]
+    fn a_curve_naming_a_part_the_model_lacks_is_reported_by_name() {
+        let mut a = part_hold("A", 0.0);
+        a.part_curves[0].target = "PartGone".into();
+        let m = with_part_motions(vec![a]);
+        let mut report = a2d_core::LoadReport::new();
+        m.absorb_degradations(&mut report);
+        let text = report.to_string();
+        assert!(text.contains("part targeted by motion") && text.contains("PartGone"), "{text}");
     }
 }
 

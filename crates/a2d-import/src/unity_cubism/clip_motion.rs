@@ -40,15 +40,15 @@
 //! model parameter. A path that does name an object, or any doubt
 //! about the hierarchy, stays a failing entry.
 //!
-//! Three more kinds are recognised by name so their notes say what was ignored
-//! instead of quoting a hash: a part's opacity (class `CubismPart`, `Opacity`,
-//! path `crc32("Parts/" + id)`), and the model-level eye-blink and mouth
-//! controllers (`CubismEyeBlinkController` `EyeOpening`, `CubismMouthController`
-//! `MouthOpening`). None of the six real models examined has a clip with any of
-//! these three. All three follow the SDK's motion3-to-clip conversion as read
-//! in its source, and none is confirmed against a real clip; the eye and mouth
-//! cases match class and property only (an empty path). None produces a curve: the IR has
-//! no part opacity and the runtime applies no model-level curves.
+//! A part's opacity (class `CubismPart`, `Opacity`, path
+//! `crc32("Parts/" + id)`) becomes a part curve. Two more kinds are recognised
+//! by name so their notes say what was ignored instead of quoting a hash: the
+//! model-level eye-blink and mouth controllers (`CubismEyeBlinkController`
+//! `EyeOpening`, `CubismMouthController` `MouthOpening`), matched by class and
+//! property only (an empty path); the runtime applies no model-level curves.
+//! All three follow the SDK's motion3-to-clip conversion as read in its source;
+//! none is confirmed against a real clip (none of the six real models examined
+//! has one).
 //!
 //! # Curve values
 //!
@@ -90,7 +90,7 @@ const SEGMENT_TOLERANCE: f32 = 1e-3;
 #[derive(Debug, Clone, Default)]
 pub(super) struct NameTable {
     by_hash: HashMap<u32, String>,
-    /// Part paths, used only to name a part in a note.
+    /// Part paths back to their ids.
     parts: HashMap<u32, String>,
     /// The hash of every path under the model's `Animator`, when the whole
     /// hierarchy could be read. `None` means it could not, and then nothing is
@@ -109,8 +109,8 @@ impl NameTable {
         Ok(table)
     }
 
-    /// Adds part ids, so a part-opacity binding can be named in a note. A
-    /// collision only costs the name, so the first id wins.
+    /// Adds part ids, which part-opacity bindings are matched against. A
+    /// collision only costs a name, so the first id wins.
     pub(super) fn with_parts<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> NameTable {
         for id in ids {
             self.parts.entry(crc32_str(&format!("Parts/{id}"))).or_insert_with(|| id.to_string());
@@ -228,7 +228,7 @@ struct Tally {
     /// Indices of the clip's model-opacity bindings, kept to tell a curve that
     /// is constant at the default from one that animates.
     opacity: Vec<usize>,
-    parts: Vec<Option<String>>,
+    unnamed_parts: usize,
     eye_blink: usize,
     lip_sync: usize,
     other: BTreeMap<String, usize>,
@@ -367,6 +367,16 @@ fn dense_keys(clip: &AnimationClip, curve: usize) -> Option<Vec<CurveKey>> {
     linear_keys(&samples)
 }
 
+/// Adds a curve unless its target already has one: two would fight, so the
+/// first wins.
+fn push_curve(curves: &mut Vec<MotionCurve>, target: String, keys: Vec<CurveKey>, tally: &mut Tally) {
+    if curves.iter().any(|c| c.target == target) {
+        tally.duplicates += 1;
+    } else {
+        curves.push(MotionCurve { target, fade_in: None, fade_out: None, keys });
+    }
+}
+
 /// Converts a decoded clip to IR.
 ///
 /// Key times are relative to the clip's `start_time`. Returns `None` (after
@@ -395,6 +405,7 @@ pub(super) fn to_motion(
     };
     let mut tally = Tally::default();
     let mut curves: Vec<MotionCurve> = Vec::new();
+    let mut part_curves: Vec<MotionCurve> = Vec::new();
     let offset = if clip.start_time.is_finite() { clip.start_time } else { 0.0 };
 
     for (index, binding) in clip.bindings.iter().enumerate() {
@@ -402,18 +413,17 @@ pub(super) fn to_motion(
             Target::Unresolved => tally.unresolved += 1,
             Target::AbsentFromPrefab(hash) => tally.absent.push(hash),
             Target::ModelOpacity => tally.opacity.push(index),
-            Target::PartOpacity(id) => tally.parts.push(id),
+            Target::PartOpacity(None) => tally.unnamed_parts += 1,
             Target::EyeBlink => tally.eye_blink += 1,
             Target::LipSync => tally.lip_sync += 1,
             Target::Other(what) => *tally.other.entry(what).or_insert(0) += 1,
             Target::Parameter(id) => {
                 let Some(keys) = curve_keys(clip, index, offset, &mut tally) else { continue };
-                if curves.iter().any(|c| c.target == id) {
-                    // Two curves on one parameter would fight; the first wins.
-                    tally.duplicates += 1;
-                    continue;
-                }
-                curves.push(MotionCurve { target: id, fade_in: None, fade_out: None, keys });
+                push_curve(&mut curves, id, keys, &mut tally);
+            }
+            Target::PartOpacity(Some(id)) => {
+                let Some(keys) = curve_keys(clip, index, offset, &mut tally) else { continue };
+                push_curve(&mut part_curves, id, keys, &mut tally);
             }
         }
     }
@@ -435,7 +445,8 @@ pub(super) fn to_motion(
     lost(&mut losses, tally.dense_unusable, "dense curve(s) did not fit the assumed layout and were dropped");
     lost(&mut losses, tally.non_finite, "curve(s) held a non-finite value and were dropped");
     lost(&mut losses, tally.no_keys, "curve(s) had no keys and were dropped");
-    lost(&mut losses, tally.duplicates, "extra curve(s) on an already-driven parameter were dropped");
+    lost(&mut losses, tally.unnamed_parts, "part-opacity curve(s) on a part not named in this bundle were dropped");
+    lost(&mut losses, tally.duplicates, "extra curve(s) on an already-driven parameter or part were dropped");
     if tally.unresolved > 0 {
         losses.push(Degradation::MissingReference {
             kind: "parameter".into(),
@@ -492,21 +503,6 @@ pub(super) fn to_motion(
         info.push(format!("{constant} model-opacity curve(s) constant at 1, no effect"));
     }
     lost(&mut losses, tally.opacity.len() - constant, "model-opacity curve(s) ignored (no counterpart in the model)");
-    if !tally.parts.is_empty() {
-        let mut ids: Vec<&str> = tally.parts.iter().flatten().map(String::as_str).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let unnamed = tally.parts.iter().filter(|p| p.is_none()).count();
-        let mut text = format!("{} part-opacity curve(s) ignored (part opacity is not applied)", tally.parts.len());
-        if !ids.is_empty() {
-            text.push_str(&format!(" on {}", ids.join(", ")));
-        }
-        if unnamed > 0 {
-            let sep = if ids.is_empty() { " on " } else { ", " };
-            text.push_str(&format!("{sep}{unnamed} on a part not named in this bundle"));
-        }
-        losses.push(Degradation::Note(format!("{motion_label}: {text}")));
-    }
     for (what, n) in &tally.other {
         losses.push(Degradation::Note(format!("{motion_label}: {n} binding(s) on {what} ignored")));
     }
@@ -516,7 +512,8 @@ pub(super) fn to_motion(
         )));
     }
 
-    let last_key = curves.iter().flat_map(|c| c.keys.iter()).map(|k| k.time).fold(0.0f32, f32::max).max(0.0);
+    let last_key =
+        curves.iter().chain(&part_curves).flat_map(|c| c.keys.iter()).map(|k| k.time).fold(0.0f32, f32::max).max(0.0);
     let length = clip.stop_time - clip.start_time;
     let duration = if length.is_finite() && length >= 0.0 {
         length
@@ -533,7 +530,7 @@ pub(super) fn to_motion(
         report.warn(Degradation::Info(line));
     }
 
-    if curves.is_empty() {
+    if curves.is_empty() && part_curves.is_empty() {
         report.note(format!(
             "{motion_label} was not recovered from its AnimationClip: no curve drives a parameter of this model"
         ));
@@ -553,7 +550,14 @@ pub(super) fn to_motion(
         format!("{motion_label} recovered from its AnimationClip (no matching fade motion data): {}", info.join("; "));
     report.warn(if fades_may_be_authored { Degradation::Note(line) } else { Degradation::Info(line) });
 
-    Some(Motion { name: clip.name.clone(), duration, fade_in: DEFAULT_FADE, fade_out: DEFAULT_FADE, curves })
+    Some(Motion {
+        name: clip.name.clone(),
+        duration,
+        fade_in: DEFAULT_FADE,
+        fade_out: DEFAULT_FADE,
+        curves,
+        part_curves,
+    })
 }
 
 #[cfg(test)]
@@ -1003,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn part_opacity_eye_blink_and_lip_sync_are_named_in_notes_and_make_no_curves() {
+    fn part_opacity_becomes_a_part_curve_and_eye_blink_and_lip_sync_are_named_in_notes() {
         let c = clip(
             (0..6).map(|_| vec![sk(0.0, [0.0; 3], 1.0)]).collect(),
             vec![],
@@ -1019,10 +1023,11 @@ mod tests {
         let (m, report) = convert(&c);
         assert_eq!(m.curves.len(), 1);
         assert_eq!(m.curves[0].target, "ParamA");
+        let parts: Vec<(&str, f32)> = m.part_curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
+        assert_eq!(parts, [("PartArm", 1.0), ("PartHead", 1.0)]);
         let text = report.to_string();
         assert_eq!(report.len(), 4, "{text}");
-        assert!(text.contains("3 part-opacity curve(s) ignored"), "{text}");
-        assert!(text.contains("on PartArm, PartHead, 1 on a part not named in this bundle"), "{text}");
+        assert!(text.contains("1 part-opacity curve(s) on a part not named in this bundle"), "{text}");
         assert!(text.contains("1 eye-blink curve(s) ignored"), "{text}");
         assert!(text.contains("1 lip-sync curve(s) ignored"), "{text}");
         assert!(!text.contains("property 0x"), "none falls into the generic bucket: {text}");

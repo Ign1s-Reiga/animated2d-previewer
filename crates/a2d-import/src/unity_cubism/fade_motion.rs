@@ -19,7 +19,7 @@
 //! the four parallel arrays agree in length. Two fits, or none, is an error:
 //! a wrong layout must fail loudly rather than yield a plausible motion.
 
-use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
+use a2d_core::ir::cubism::{CubismIr, CurveKey, Motion, MotionCurve};
 use a2d_core::{DecodeError, LoadReport};
 use a2d_unity::{AnimationCurve, Reader};
 
@@ -206,7 +206,17 @@ pub(super) fn to_motion(fade: &FadeMotion, name: String, report: &mut LoadReport
     };
     let (fade_in, fade_out) = (motion_fade(fade.fade_in, "fade-in"), motion_fade(fade.fade_out, "fade-out"));
 
-    Motion { name, duration, fade_in, fade_out, curves }
+    Motion { name, duration, fade_in, fade_out, curves, part_curves: Vec::new() }
+}
+
+/// Moves a fade motion's part curves to their own list.
+///
+/// Fade data keeps one flat id list, and the SDK's fade controller matches it
+/// against the parameters and the parts, so an id that names both drives both.
+/// An id that names neither stays a parameter curve and is reported as one.
+pub(super) fn split_part_curves(motion: &mut Motion, model: &CubismIr) {
+    motion.part_curves = motion.curves.iter().filter(|c| model.part_target(&c.target).is_some()).cloned().collect();
+    motion.curves.retain(|c| model.motion_target(&c.target).is_some() || model.part_target(&c.target).is_none());
 }
 
 #[cfg(test)]
@@ -378,6 +388,25 @@ pub(super) mod tests {
         assert_eq!(m.curves[1].fade_out, Some(0.2));
         let text = report.to_string();
         assert!(text.contains("no parameter id") && text.contains("no keys"), "{text}");
+    }
+
+    #[test]
+    fn part_curves_are_told_apart_by_the_model_ids() {
+        use a2d_core::ir::cubism::Parameter;
+        let mut fade = sample();
+        fade.parameter_ids = ["ParamA", "PartArm", "Both", "Nothing"].map(String::from).to_vec();
+        fade.curves = vec![curve(vec![key(0.0, 0.0, 0.0, 0.0)]); 4];
+        let parameter = |id: &str| Parameter { id: id.into(), minimum: 0.0, maximum: 1.0, default: 0.0 };
+        let model = CubismIr {
+            parameters: vec![parameter("ParamA"), parameter("Both")],
+            part_ids: vec!["PartArm".into(), "Both".into()],
+            ..CubismIr::default()
+        };
+        let mut m = to_motion(&fade, "m".into(), &mut LoadReport::new());
+        split_part_curves(&mut m, &model);
+        let ids = |curves: &[MotionCurve]| curves.iter().map(|c| c.target.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&m.curves), ["ParamA", "Both", "Nothing"]);
+        assert_eq!(ids(&m.part_curves), ["PartArm", "Both"]);
     }
 
     #[test]

@@ -54,8 +54,8 @@ used by the parser:
 | 0 | counts | | 50 | parameter ids |
 | 1 | canvas | | 51 | parameter maximums |
 | 3 | part ids | | 52 | parameter minimums |
-| 11 | deformer ids | | 53 | parameter defaults |
-| | | | 54 | parameter repeat flag (`u32`, 0 or 1) |
+| 9 | part parent (`u32`, max at a root) | | 53 | parameter defaults |
+| 11 | deformer ids | | 54 | parameter repeat flag (`u32`, 0 or 1) |
 | | | | 55 | parameter decimal places (`u32`, not read) |
 | 16 | deformer parent | | 56 | parameter binding begin |
 | 17 | deformer type (0 warp, 1 rotation) | | 57 | parameter binding count |
@@ -606,7 +606,7 @@ than a minimum, or only the direct parent counting), which rests on the manual's
 wording and the renders; how a partial opacity between 0 and 1 should look,
 which no reference was compared against; and the deformers' visibility and
 enabled flags (sections 13 and 14, and 37 and 38 for drawables), which are not
-read. A part's own opacity is also not applied; see "Parts" below.
+read. A part's opacity multiplies on top; see "Parts" below.
 
 ### Parts: sections 2 to 9, 15 and 58
 
@@ -624,38 +624,61 @@ read. A part's own opacity is also not applied; see "Parts" below.
 
 **A part keyform holds a draw order and nothing else.** The `moc3` crate's
 part-keyform layout has only section 58, and the real models agree (one keyform
-per part, no axes). As supporting evidence only, section 59 directly after it is
-already the warp keyforms' opacity, so nothing sits between them. In a MOC3 a
-part's opacity is therefore not stored; it is a value the host or a pose sets at
-run time. That the core folds it into the drawable opacity it reports is
-inferred from how the renderers draw (they multiply only the drawable opacity
-and the model opacity), not stated by any source read.
+per part on the flat ones). As supporting evidence only, section 59 directly
+after it is already the warp keyforms' opacity, so nothing sits between them. In
+a MOC3 a part's opacity is therefore not stored; it is a value set at run time,
+here by a motion's part-opacity curves.
 
-On the six real models examined, that run-time value has no source anywhere in
-the bundle (the first point below is pinned by a test, the other two were
-checked once by a throwaway probe of the six bundles and are not tested): no clip binds a `CubismPart` property (zero part-opacity bindings in
-30 clips, those clips carrying only parameter values and, on some, a constant
-model opacity); every `CubismPart` component in the prefabs stores opacity 1
-(its body is an index and that float, nothing more); and the pose controller
-component is present but no pose part component exists, so no pose group is
-defined. Applying part opacity or pose would change nothing on screen for these
-models, which is why neither is implemented. The importer now says so by name
-when a clip does bind a part (part-opacity curves are counted and, where the
-path resolves, the part ids listed), and `real_part_opacity.rs` pins that no
-clip binds a part, and that the MOC3 and the prefab agree on the part count.
+#### Part opacity
 
-Open semantics, to settle only when a real asset needs them and against a
-reference viewer:
+The rule, as implemented:
 
-- whether a part's opacity reaches drawables of its child parts (a product down
-  the parent chain of section 9) or only drawables whose section 39 names that
-  part;
-- whether it also reaches drawables through a deformer's part (section 15). On
-  real models a deformer's part differs from the part of the drawable under it
-  for roughly 3 to 46 percent of drawables, so the two rules give different
-  pictures;
-- the combination with deformer opacity (most likely a plain product);
-- pose itself: fade timing, which parts form a group, linked parts.
+1. a drawable's opacity is its own blended opacity, times its deformer chain's
+   (above), times the product of the part opacities from its own part
+   (section 39) up the parents of section 9, each clamped to 0..1;
+2. the part a deformer belongs to (section 15) plays no role;
+3. masks are unaffected: a mesh at zero still masks;
+4. a part starts at 1 and returns to 1 when no playing motion keys it; a
+   crossfade weighs it as it weighs a parameter;
+5. part curves are kept apart from parameter curves, since a part and a
+   parameter may share an id. Fade motion data keeps one flat id list, so there
+   an id that names both drives both.
+
+A section 9 that is absent, runs past the file, names a parent out of range or
+contains a cycle is reported, and the model is then read as having no parents.
+The bundles and loose files examined give it in the form described.
+
+*Stated by a source*: opacity on a parent part applies to its children and is
+clamped to 0..1 (Cubism Core API reference); masks ignore it (Core API
+reference, Editor manual); the Unity components bind a motion's curve directly
+to the part's opacity and fade it with the parameters' formula, matching fade
+data's ids against parameters and parts (SDK for Unity source). The Native SDK
+instead writes a parameter named after the part, which only a pose file turns
+into opacity; that route is not implemented.
+
+*Seen in a real file* (one model with 14 motions that carry part curves, loaded
+from `model3.json`): the curves hold only 0 and 1; several switched parts have
+no meshes of their own, only child parts, and with inheritance the alternate
+arm and prop variants are hidden in the rendered motions.
+The motion checked closely swaps its two arm variants at the moments when the
+arm's angle parameter holds it behind the body, so neither swap shows.
+
+*Inferred*: that the factors multiply (the file only uses 0 and 1); that the
+starting value is 1 (the Unity prefabs of the six bundled models store 1); that
+a part returns to 1 after a motion (the Unity SDK can keep the last value, which
+would hide for good a part that one motion only ever keys to 0); that a
+deformer's part is irrelevant.
+
+*Unverified*: values between 0 and 1, how a crossfade between two variants
+looks (both are partly transparent), part curves recovered from a real
+`AnimationClip` or fade motion (only synthetic data), and any comparison with
+the official runtime.
+
+On the six bundled models examined, no clip binds a `CubismPart` property (zero
+part-opacity bindings in 30 clips), every `CubismPart` component in the prefabs
+stores opacity 1, and no pose part component exists. `real_part_opacity.rs` pins
+the first. **Pose** itself (fade timing, part groups, linked parts) is not
+read.
 
 ### Section 87 is the group's object list, not a paint sequence
 
@@ -916,7 +939,10 @@ names.
 - **Deformer opacity.** Applied as a product down the deformer chain (section
   6). Unverified: multiplication against a minimum or the direct parent only;
   how a partial opacity should look; the visibility and enabled flags
-  (sections 13, 14, 37, 38); and part opacity and pose, which are not applied (see "Parts" in section 6).
+  (sections 13, 14, 37, 38).
+- **Part opacity.** Applied from motion curves (section 6, "Parts"). Unverified:
+  values between 0 and 1, crossfades between two variants, and any comparison
+  with the official runtime. Pose files are not read.
 - **Motions.** The bundles' animations are Unity `AnimationClip`s in the
   compressed muscle-clip form, not `motion3.json`. Their parameter curves are
   recovered and carried in the package as keyed Hermite segments, so a model

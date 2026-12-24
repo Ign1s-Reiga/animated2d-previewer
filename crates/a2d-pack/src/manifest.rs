@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 /// * 12 -- Cubism `model.bin` gains its draw-order groups; an older package of a
 ///   grouped model paints flat, which `validate` notes if the import recorded
 ///   it (not before late format 5). Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 12;
+/// * 13 -- Cubism `model.bin` gains its part parents and each motion's part
+///   opacity curves; an older package shows every part a motion would hide,
+///   which `validate` notes. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 13;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
