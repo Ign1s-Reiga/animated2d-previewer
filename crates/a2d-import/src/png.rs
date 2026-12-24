@@ -53,4 +53,12 @@ mod tests {
         let bytes = encode_png(1, 1, &[1, 2, 3, 4], "t").expect("encodes");
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
+
+    #[test]
+    fn a_page_above_the_size_limit_is_refused() {
+        let png = |w, h| encode_png(w, h, &vec![0; w as usize * h as usize * 4], "t").expect("encodes");
+        assert_eq!(check_png(&png(16384, 1)), Ok((16384, 1)));
+        assert!(check_png(&png(16385, 1)).unwrap_err().contains("limit"));
+        assert!(check_png(&png(1, 16385)).unwrap_err().contains("limit"));
+    }
 }

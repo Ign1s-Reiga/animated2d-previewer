@@ -271,9 +271,10 @@ fn inspect_cubism_files(out: &mut dyn std::io::Write, input: &Path) -> Result<()
         writeln!(out, "    (none)")?;
     }
     for page in &found.pages {
+        let source = page.source.as_deref().unwrap_or("(not a path)");
         match page.size {
-            Some((w, h)) => writeln!(out, "    {}  ({w}x{h})", page.source)?,
-            None => writeln!(out, "    {}  (not read)", page.source)?,
+            Some((w, h)) => writeln!(out, "    {source}  ({w}x{h})")?,
+            None => writeln!(out, "    {source}  (not read)")?,
         }
     }
 

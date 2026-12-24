@@ -132,20 +132,21 @@ fn classify_cubism_json(bytes: &[u8]) -> Option<AssetKind> {
         return None;
     }
     // Ordered most-specific first: a `model3` also mentions `Groups`.
-    for (needle, label) in [
-        ("\"FileReferences\"", "model3.json"),
-        ("\"Curves\"", "motion3.json"),
-        ("\"PhysicsSettings\"", "physics3.json"),
+    let needles: [(&[&str], &str); 8] = [
+        (&["\"FileReferences\""], "model3.json"),
+        (&["\"Curves\""], "motion3.json"),
+        (&["\"PhysicsSettings\""], "physics3.json"),
         // A long physics dictionary pushes the settings out of the head; the
         // forces come before it.
-        ("\"EffectiveForces\"", "physics3.json"),
+        (&["\"EffectiveForces\""], "physics3.json"),
         // Display info also lists `Parameters`, so it is asked before `exp3`.
-        ("\"GroupId\"", "cdi3.json"),
-        ("\"ParameterGroups\"", "cdi3.json"),
-        ("\"Groups\"", "pose3.json"),
-        ("\"Parameters\"", "exp3.json"),
-    ] {
-        if text.contains(needle) {
+        (&["\"Parameters\"", "\"GroupId\""], "cdi3.json"),
+        (&["\"ParameterGroups\""], "cdi3.json"),
+        (&["\"Groups\""], "pose3.json"),
+        (&["\"Parameters\""], "exp3.json"),
+    ];
+    for (all, label) in needles {
+        if all.iter().all(|needle| text.contains(needle)) {
             return Some(AssetKind::CubismJson(label));
         }
     }
@@ -325,6 +326,8 @@ mod tests {
             let cdi = format!("{start}{name}\"}}]}}");
             assert_eq!(classify(cdi.as_bytes()), AssetKind::CubismJson("cdi3.json"), "pad {pad}");
         }
+        // `GroupId` alone is anyone's key.
+        assert_eq!(classify(br#"{"GroupId":"a","Items":[]}"#), AssetKind::Unknown);
         let empty = r#"{"Version":3,"Parameters":[],"ParameterGroups":[],"Parts":[]}"#;
         assert_eq!(classify(empty.as_bytes()), AssetKind::CubismJson("cdi3.json"));
     }

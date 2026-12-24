@@ -76,8 +76,8 @@ pub(crate) fn record_warnings(package: &mut Package, report: &LoadReport) {
 }
 
 /// The motion's name from its source path: the file stem without
-/// `.motion3.json`, falling back to the behaviour's own name.
-pub(crate) fn motion_stem(motion_name: &str, behaviour_name: &str) -> String {
+/// `.motion3.json`, or `fallback` when that leaves nothing.
+pub(crate) fn motion_stem(motion_name: &str, fallback: &str) -> String {
     let file = motion_name.rsplit(['/', '\\']).next().unwrap_or(motion_name);
     let lower = file.to_ascii_lowercase();
     let stem = match lower.strip_suffix(".motion3.json") {
@@ -86,8 +86,8 @@ pub(crate) fn motion_stem(motion_name: &str, behaviour_name: &str) -> String {
     };
     if !stem.is_empty() {
         stem.to_string()
-    } else if !behaviour_name.is_empty() {
-        behaviour_name.to_string()
+    } else if !fallback.is_empty() {
+        fallback.to_string()
     } else {
         "motion".to_string()
     }
