@@ -60,6 +60,7 @@ fn idle_wake(minimized: bool, hidden: bool, now: Instant) -> Option<Instant> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
     /// Packages to open, tried in order. Whatever loads becomes the model list.
+    /// Empty, with nothing preloaded, reopens the model that was last active.
     pub packages: Vec<PathBuf>,
     /// Quit automatically after this long.
     ///
@@ -153,11 +154,16 @@ pub fn run_with(
 
     // Packages named on the command line come first, but remembered ones are
     // kept so the selector still lists everything the user has opened before.
-    let named: Vec<_> = options.packages.iter().map(|p| absolute_path(p)).collect();
+    let mut named: Vec<_> = options.packages.iter().map(|p| absolute_path(p)).collect();
     let mut paths = named.clone();
     // What the caller named is what they want to see, not whichever model
     // the config last had active.
     let preferred = preloaded.first().map(|m| m.package_path.clone()).or_else(|| paths.first().cloned());
+    // With nothing named the viewer opens on the last active model, so that is
+    // the one whose notes are wanted in full.
+    if preferred.is_none() {
+        named.extend(config.active_model().map(|m| m.package.clone()));
+    }
     for model in &config.models {
         if !paths.contains(&model.package) {
             paths.push(model.package.clone());
@@ -175,6 +181,9 @@ pub fn run_with(
     }
     let entries: Vec<_> = models.iter().map(LoadedModel::entry).collect();
     let state = ViewerState::from_config_preferring(&config, entries, preferred.as_deref());
+    if let Some(shown) = state.active_model().filter(|_| state.is_stand_in()) {
+        report.note(format!("the last character could not be opened; showing {} instead", shown.display_name));
+    }
 
     let event_loop = EventLoop::new().map_err(|e| unsupported(format!("could not create an event loop: {e}")))?;
     // Poll rather than Wait: the character animates continuously, so there is

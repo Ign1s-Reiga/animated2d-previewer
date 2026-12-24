@@ -87,14 +87,15 @@ fn prepare(label: &str) -> (TempDir, PathBuf, PathBuf) {
     (dir, package, config_dir)
 }
 
-/// Runs the viewer for [`DRAW_FOR`] with settings isolated to `config_dir`.
-fn run_viewer(package: &Path, config_dir: &Path, hidden: bool) -> Output {
+/// Runs the viewer for [`DRAW_FOR`] with settings isolated to `config_dir`,
+/// on `package` or, without one, on whatever it showed last.
+fn run_viewer(package: Option<&Path>, config_dir: &Path, hidden: bool) -> Output {
     // A poisoned lock means another test panicked, not that the guard is
     // unusable; taking it anyway keeps the real failure visible instead of
     // burying it under lock errors.
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut command = Command::new(env!("CARGO_BIN_EXE_animated2d"));
-    command.args(["preview", &package.display().to_string(), "--exit-after", DRAW_FOR]);
+    command.arg("preview").args(package).args(["--exit-after", DRAW_FOR]);
     if hidden {
         command.arg("--hidden");
     }
@@ -104,10 +105,10 @@ fn run_viewer(package: &Path, config_dir: &Path, hidden: bool) -> Output {
 /// Runs the viewer and returns its stdout, or `None` when the machine cannot
 /// open a window at all.
 fn run_or_skip(package: &Path, config_dir: &Path) -> Option<String> {
-    run_or_skip_with(package, config_dir, true)
+    run_or_skip_with(Some(package), config_dir, true)
 }
 
-fn run_or_skip_with(package: &Path, config_dir: &Path, hidden: bool) -> Option<String> {
+fn run_or_skip_with(package: Option<&Path>, config_dir: &Path, hidden: bool) -> Option<String> {
     let output = run_viewer(package, config_dir, hidden);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -200,8 +201,12 @@ fn packages_of_both_families_are_remembered_and_reopened() {
     package.write_to(&spine).expect("the package should write");
     let config_file = config_dir.join("config.json");
 
-    for (run, opened) in [&cubism, &spine, &cubism].into_iter().enumerate() {
-        let Some(stdout) = run_or_skip(opened, &config_dir) else { return };
+    // The third run names nothing, so it reopens the one shown last, which is
+    // not the first in the list.
+    let runs = [(true, &cubism), (true, &spine), (false, &spine), (true, &cubism)];
+    for (run, (named, opened)) in runs.into_iter().enumerate() {
+        let package = named.then_some(opened.as_path());
+        let Some(stdout) = run_or_skip_with(package, &config_dir, true) else { return };
         assert!(presented_frames(&stdout) > 0, "run {run}:\n{stdout}");
         assert!(!stdout.contains("could not be loaded"), "run {run}:\n{stdout}");
         assert!(!stdout.contains("forgot"), "run {run}:\n{stdout}");
@@ -223,6 +228,14 @@ fn packages_of_both_families_are_remembered_and_reopened() {
         assert_eq!(listed, expected, "run {run}");
         assert_eq!(config.active_model().map(|m| &m.package), Some(opened), "run {run}");
     }
+
+    // The last character cannot be opened this once: another stands in, the
+    // user is told, and it is still the one to reopen next time.
+    std::fs::rename(cubism.join("model.bin"), cubism.join("away")).expect("the model should move");
+    let Some(stdout) = run_or_skip_with(None, &config_dir, true) else { return };
+    assert!(stdout.contains("the last character could not be opened; showing"), "{stdout}");
+    let (config, _) = Config::load_from(&config_file);
+    assert_eq!(config.active_model().map(|m| &m.package), Some(&cubism));
 }
 
 #[test]
@@ -280,11 +293,20 @@ fn an_out_of_range_config_is_repaired_rather_than_refused() {
 #[test]
 fn a_package_that_does_not_exist_fails_with_a_clear_message() {
     let dir = temp_dir("missing");
-    let output = run_viewer(&dir.path().join("nope.a2dpack"), &dir.path().join("config"), true);
+    let output = run_viewer(Some(&dir.path().join("nope.a2dpack")), &dir.path().join("config"), true);
     assert!(!output.status.success(), "opening a missing package should fail");
 
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(text.contains("no models were loaded"), "{text}");
+}
+
+#[test]
+fn reopening_with_nothing_remembered_says_how_to_open_a_character() {
+    let dir = temp_dir("nothing");
+    let output = run_viewer(None, &dir.path().join("config"), true);
+    assert!(!output.status.success(), "there is nothing to reopen");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("animated2d preview <package>"), "{stdout}");
 }
 
 #[test]
@@ -333,7 +355,7 @@ fn a_visible_window_redraws_on_request() {
         return;
     }
     let (_dir, package, config_dir) = prepare("visible");
-    let Some(stdout) = run_or_skip_with(&package, &config_dir, false) else { return };
+    let Some(stdout) = run_or_skip_with(Some(&package), &config_dir, false) else { return };
     assert!(
         presented_frames(&stdout) > 0,
         "the visible window never redrew:
