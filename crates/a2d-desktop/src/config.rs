@@ -104,11 +104,21 @@ pub struct Config {
     /// Index into `models`. Out-of-range values are clamped on load.
     #[serde(default)]
     pub active: usize,
+    /// Set on load when the file could be neither used nor copied. Saving is
+    /// then refused, so that what the user had is not replaced.
+    #[serde(skip)]
+    pub keep_file: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { version: CONFIG_VERSION, window: WindowConfig::default(), models: Vec::new(), active: 0 }
+        Config {
+            version: CONFIG_VERSION,
+            window: WindowConfig::default(),
+            models: Vec::new(),
+            active: 0,
+            keep_file: false,
+        }
     }
 }
 
@@ -285,7 +295,8 @@ impl Config {
     /// A missing config is the normal first-run case, not an error. One that
     /// cannot be read or understood is reported and the defaults are used,
     /// because refusing to start would leave the user with no way to fix it from
-    /// inside the app. The next save replaces the file, so a copy is kept.
+    /// inside the app. The next save replaces the file, so it is copied first;
+    /// if that fails too, saving is off for this run.
     pub fn load_from(path: &Path) -> (Config, LoadReport) {
         let mut report = LoadReport::new();
         let parsed = match std::fs::read_to_string(path) {
@@ -299,18 +310,23 @@ impl Config {
                 (config, report)
             }
             Err(e) => {
-                let backup = path.with_extension("json.bak");
-                let kept = match std::fs::copy(path, &backup) {
-                    Ok(_) => format!("the old file is kept as {}", backup.display()),
-                    Err(e) => format!("the old file could not be copied ({e})"),
+                let copied = back_up(path);
+                let kept = match &copied {
+                    Ok(copy) => format!("the old file is kept as {}", copy.display()),
+                    Err(e) => format!("it could not be copied ({e}), so settings are not saved this time"),
                 };
                 report.note(format!("{} could not be read ({e}); using defaults; {kept}", path.display()));
-                (Config::default(), report)
+                (Config { keep_file: copied.is_err(), ..Config::default() }, report)
             }
         }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), DecodeError> {
+        if self.keep_file {
+            return Err(DecodeError::corrupt(
+                "the old settings file could not be read or copied, so it was left alone",
+            ));
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| DecodeError::io(parent.display().to_string(), e))?;
         }
@@ -344,6 +360,28 @@ impl Config {
     pub fn save(&self) -> Result<(), DecodeError> {
         let path = config_path().ok_or_else(|| DecodeError::corrupt("no writable config directory was found"))?;
         self.save_to(&path)
+    }
+}
+
+/// Copies a file beside itself and returns where. An earlier copy that differs
+/// is never overwritten; an identical one is reused.
+fn back_up(path: &Path) -> std::io::Result<PathBuf> {
+    let old = std::fs::read(path)?;
+    let mut copy = path.with_extension("json.bak");
+    let mut n = 1;
+    loop {
+        match std::fs::read(&copy) {
+            Ok(earlier) if earlier == old => return Ok(copy),
+            Ok(_) => {
+                n += 1;
+                copy.set_extension(format!("bak{n}"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&copy, &old)?;
+                return Ok(copy);
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -468,6 +506,7 @@ mod tests {
                 ModelConfig::new("villain.a2dpack"),
             ],
             active: 1,
+            keep_file: false,
         }
     }
 
@@ -697,17 +736,37 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         // Broken JSON, and a file that is not UTF-8 at all.
-        for bytes in [b"{ this is not json".as_slice(), b"\xff\xfe{\0}\0"] {
+        let broken = [b"{ this is not json".as_slice(), b"\xff\xfe{\0}\0"];
+        for bytes in broken {
             std::fs::write(&path, bytes).unwrap();
+            let _ = Config::load_from(&path);
             let (config, report) = Config::load_from(&path);
             assert_eq!(config, Config::default());
             assert!(report.to_string().contains("using defaults"), "{report}");
-
             // Quitting replaces the file; what the user had must survive that.
             config.save_to(&path).unwrap();
-            assert_eq!(std::fs::read(dir.join("config.json.bak")).unwrap(), bytes);
         }
+        // Each is kept once, and the second did not replace the first.
+        let kept = ["config.json.bak", "config.json.bak2"].map(|name| std::fs::read(dir.join(name)).unwrap());
+        assert_eq!(kept, broken);
+        assert!(!dir.join("config.json.bak3").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_can_be_neither_read_nor_copied_is_never_replaced() {
+        // A directory in its place fails both ways on every platform.
+        let path = std::env::temp_dir().join(format!("a2d-cfg-locked-{}", std::process::id())).join("config.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let (config, report) = Config::load_from(&path);
+        assert!(report.to_string().contains("not saved this time"), "{report}");
+
+        // The obstacle is gone by the time the viewer quits, as a lock would be.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "what the user had").unwrap();
+        assert!(config.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "what the user had");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
