@@ -28,6 +28,8 @@ pub struct Model3 {
     pub hit_areas: Vec<HitAreaRef>,
     /// The parameters of the `LipSync` group as named, each once, in listed order.
     pub lip_sync: Vec<String>,
+    /// The same of the `EyeBlink` group.
+    pub eye_blink: Vec<String>,
 }
 
 /// One motion entry.
@@ -48,9 +50,9 @@ pub struct HitAreaRef {
     pub name: String,
 }
 
-/// How many mouth parameters are read, the limit the native framework has too.
-/// Each costs a copy of every motion's mouth curve.
-const MAX_LIP_SYNC: usize = 64;
+/// How many mouth and how many eye parameters are read, the limit the native
+/// framework has too. Each costs a copy of every motion's mouth or eye curve.
+const MAX_TARGETS: usize = 64;
 
 // Only `Version` and `Moc` may fail the file. Everything optional is taken as a
 // raw value first and decoded entry by entry, so one bad entry costs only itself.
@@ -207,8 +209,13 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
     if !optional::<String>(refs.user_data, "UserData", report).is_empty() {
         report.note("a user data file is listed and not applied (user data is not supported)");
     }
-    let mut lip_sync: Vec<String> = Vec::new();
+    let (mut lip_sync, mut eye_blink) = (Vec::new(), Vec::new());
     for (_, group) in groups.iter().filter(|(_, g)| !g.ids.is_empty()) {
+        match group.name.as_str() {
+            "EyeBlink" => take_targets(&mut eye_blink, group, "eye", report),
+            "LipSync" => take_targets(&mut lip_sync, group, "mouth", report),
+            _ => {}
+        }
         let what = match group.name.as_str() {
             // It states targets, not a blink; without motions nothing else could move the eyes.
             "EyeBlink" if !motions.is_empty() => {
@@ -219,21 +226,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
                 continue;
             }
             "EyeBlink" => "eye blink",
-            "LipSync" => {
-                for id in &group.ids {
-                    if lip_sync.contains(id) {
-                        continue;
-                    }
-                    if lip_sync.len() == MAX_LIP_SYNC {
-                        report.note(format!(
-                            "the LipSync group names more than {MAX_LIP_SYNC} parameters; the rest take no mouth curve"
-                        ));
-                        break;
-                    }
-                    lip_sync.push(id.clone());
-                }
-                continue;
-            }
+            "LipSync" => continue,
             _ => "unknown",
         };
         report.note(format!(
@@ -270,7 +263,25 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
             })
             .collect(),
         lip_sync,
+        eye_blink,
     })
+}
+
+/// Adds the ids of `group` to `targets`, each once.
+fn take_targets(targets: &mut Vec<String>, group: &Group, curve: &str, report: &mut LoadReport) {
+    for id in &group.ids {
+        if targets.contains(id) {
+            continue;
+        }
+        if targets.len() == MAX_TARGETS {
+            report.note(format!(
+                "the {} group names more than {MAX_TARGETS} parameters; the rest take no {curve} curve",
+                group.name
+            ));
+            break;
+        }
+        targets.push(id.clone());
+    }
 }
 
 #[cfg(test)]
@@ -313,7 +324,7 @@ mod tests {
         ] {
             assert!(notes.iter().any(|n| n.contains(wanted)), "{wanted}: {notes:?}");
         }
-        assert_eq!(model.lip_sync, ["M"]);
+        assert_eq!((model.lip_sync, model.eye_blink), (vec!["M".into()], vec!["L".into(), "R".into()]));
         assert_eq!(notes.len(), 8, "{notes:?}");
     }
 
@@ -341,13 +352,15 @@ mod tests {
         assert_eq!(model.lip_sync, ["B", "", "A", "C"]);
         assert!(notes.is_empty(), "{notes:?}");
 
-        for (count, noted) in [(64, 0), (65, 1)] {
+        for (count, noted) in [(64, 0), (65, 2)] {
             let ids: Vec<String> = (0..count).map(|i| format!("\"P{i}\"")).collect();
+            let ids = ids.join(",");
             let (model, notes) = read(&format!(
-                r#"{{"Version":3,"FileReferences":{{"Moc":"m"}},"Groups":[{{"Name":"LipSync","Ids":[{}]}}]}}"#,
-                ids.join(",")
+                r#"{{"Version":3,"FileReferences":{{"Moc":"m"}},
+                    "Groups":[{{"Name":"LipSync","Ids":[{ids}]}},{{"Name":"EyeBlink","Ids":[{ids}]}}]}}"#
             ));
-            assert_eq!((model.lip_sync.len(), notes.len()), (64, noted), "{notes:?}");
+            let more = notes.iter().filter(|n| n.contains("names more than 64")).count();
+            assert_eq!((model.lip_sync.len(), model.eye_blink.len(), more), (64, 64, noted), "{notes:?}");
         }
     }
 

@@ -1038,10 +1038,20 @@ names.
   nothing else could move its eyes. In practice the motions carry the blinks: of
   270 real models with such a group, 257 have an idle motion that moves at least
   one of its parameters, and the idle motions of the other 13 key them all still.
-  Whether the source application blinked those 13 is not known. A motion's own
-  `EyeBlink` curve is not applied and stays a problem in the report, although all
-  179 real ones are constant at 1. Packages keep the report of their import, so
-  older ones must be imported again.
+  Whether the source application blinked those 13 is not known. Packages keep
+  the report of their import, so older ones must be imported again.
+- **Eye curves of `motion3.json` motions.** A `Model`/`EyeBlink` curve is a
+  factor for the parameters of the group `EyeBlink`: one the motion also keys
+  gets the two curves multiplied, and then the mouth curve added if it is in the
+  group `LipSync` too; any other gets the eye curve alone, or only the mouth
+  curve if it takes that. Established by reading the native framework for
+  understanding (nothing copied). A product is exact while one of the two curves
+  is constant; where both move, the parameter keeps its own curve and the import
+  says so. An id listed twice counts once here; in the source the second listing
+  overwrites the product with the eye curve alone. All 179 real ones are constant
+  at 1, and two of those motions leave the eye parameters to it. At most 64 parameters are taken,
+  as in the native framework. Packages made before this must be imported again.
+  Nothing was compared with the official runtime.
 - **Draw order: what is unverified.** Painting follows the rule in §6 and
   matches the official runtime's recorded order at rest on four models, but not
   yet anywhere a draw order is fractional or animated. Unchecked: whether Core
