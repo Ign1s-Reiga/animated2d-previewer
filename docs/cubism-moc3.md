@@ -1001,7 +1001,13 @@ names.
   `HitArea` (the editor's automatic collision mesh ID) gets that drawable as a
   bounding-box area, reported as inferred. The model tests the current deformed
   vertices and ignores opacity, since collision meshes are usually transparent.
-  Not checked against the SDK's own hit testing.
+  Not checked against the SDK's own hit testing. Among the areas under a point
+  the one with the smallest box wins (paint order breaks ties), and a loose
+  folder whose `model3` lists none gets one from each drawable named like one of
+  its motions and starting with `touch`, `tap` or `click`. Both rest on one real
+  model with three such quads, whose body quad covers most of the canvas and lies
+  in front of the head's; they are our inference, not compared with the official
+  runtime.
 - **Look-at rig: applied, driven only when the host asks.** Every model seen carries the
   SDK's look-at controller (additive blend, damping 0.15, a target child object)
   and four or five look parameters, each an axis and a factor on a model

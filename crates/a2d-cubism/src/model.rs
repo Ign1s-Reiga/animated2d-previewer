@@ -143,19 +143,23 @@ fn default_values(ir: &CubismIr) -> Vec<f32> {
     (0..ir.parameters.len() + ir.part_ids.len()).map(|i| default_value(ir, i)).collect()
 }
 
-/// Whether a point lies in the axis-aligned box around `points`, edges
-/// included. Non-finite vertices are ignored; no finite vertex means no hit.
+/// The axis-aligned box around `points` as its low and high corners.
+/// Non-finite vertices are ignored; no finite vertex means no box.
+fn bounding_box(points: &[(f32, f32)]) -> Option<((f32, f32), (f32, f32))> {
+    let mut finite = points.iter().copied().filter(|(a, b)| a.is_finite() && b.is_finite());
+    let first = finite.next()?;
+    Some(finite.fold((first, first), |(lo, hi), p| ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)))))
+}
+
+/// Whether a point lies in the box around `points`, edges included.
 fn in_bounding_box(points: &[(f32, f32)], x: f32, y: f32) -> bool {
-    let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    let mut any = false;
-    for (px, py) in points.iter().filter(|(a, b)| a.is_finite() && b.is_finite()) {
-        lo_x = lo_x.min(*px);
-        hi_x = hi_x.max(*px);
-        lo_y = lo_y.min(*py);
-        hi_y = hi_y.max(*py);
-        any = true;
-    }
-    any && x >= lo_x && x <= hi_x && y >= lo_y && y <= hi_y
+    bounding_box(points).is_some_and(|(lo, hi)| x >= lo.0 && x <= hi.0 && y >= lo.1 && y <= hi.1)
+}
+
+/// The size of that box, in `f64` so that no finite mesh overflows it.
+fn box_size(points: &[(f32, f32)]) -> f64 {
+    bounding_box(points)
+        .map_or(f64::INFINITY, |(lo, hi)| (f64::from(hi.0) - f64::from(lo.0)) * (f64::from(hi.1) - f64::from(lo.1)))
 }
 
 /// Whether a point lies in any triangle of the mesh, edges included, whichever
@@ -773,12 +777,17 @@ impl AnimatedModel for GenericCubismModel {
         !self.moc.hit_areas.is_empty()
     }
 
-    /// The topmost hit area under a point, in the same space as [`bounds`].
+    /// The smallest hit area under a point, in the same space as [`bounds`].
     ///
     /// The point is divided by the presentation scale back into the model's own
     /// space (which also undoes a mirror) and tested against each hit area's
-    /// drawable as currently posed, front to back in paint order. Opacity is
-    /// ignored on purpose: collision meshes are usually transparent.
+    /// drawable as currently posed. Opacity is ignored on purpose: collision
+    /// meshes are usually transparent.
+    ///
+    /// Areas nest (a body quad may cover the head's and be painted over it), so
+    /// the one whose box is smallest wins, and the topmost in paint order among
+    /// equals; the official samples likewise let the head win over the body.
+    /// The rule is ours: the SDK leaves overlapping areas to the app.
     ///
     /// [`bounds`]: AnimatedModel::bounds
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAreaId> {
@@ -794,6 +803,7 @@ impl AnimatedModel for GenericCubismModel {
             return None;
         }
         let order = crate::emit::paint_order(&self.moc, &self.pose);
+        let mut best: Option<(f64, HitAreaId)> = None;
         for &index in order.iter().rev() {
             for area in self.moc.hit_areas.iter().filter(|a| a.drawable as usize == index) {
                 let (Some(drawable), Some(points)) = (self.moc.drawables.get(index), self.pose.drawables.get(index))
@@ -804,13 +814,14 @@ impl AnimatedModel for GenericCubismModel {
                     a2d_core::ir::cubism::HitPrecision::BoundingBox => in_bounding_box(points, px, py),
                     a2d_core::ir::cubism::HitPrecision::Triangles => in_triangles(points, &drawable.indices, px, py),
                 };
-                if hit {
+                // Front to back, so only a strictly smaller area displaces the one found.
+                if hit && best.as_ref().is_none_or(|(size, _)| box_size(points) < *size) {
                     let name = if area.name.is_empty() { drawable.id.clone() } else { area.name.clone() };
-                    return Some(HitAreaId(name));
+                    best = Some((box_size(points), HitAreaId(name)));
                 }
             }
         }
-        None
+        best.map(|(_, id)| id)
     }
 
     fn dispose(&mut self) {
@@ -3163,6 +3174,23 @@ mod hit_tests {
         // Raising drawable 0's draw order puts it in front.
         m.pose.draw_orders = vec![600.0, 500.0];
         assert_eq!(m.hit_test(1.5, 1.5), hit("Back"));
+    }
+
+    #[test]
+    fn the_smallest_hit_area_wins_whatever_the_paint_and_list_order() {
+        let small = quad(1.0, 1.0, 2.0, 2.0);
+        let big = quad(0.0, 0.0, 4.0, 4.0);
+        // The later drawable is painted in front.
+        for (shapes, at) in [([small.clone(), big.clone()], [0, 1]), ([big, small], [1, 0])] {
+            let mut areas =
+                vec![area("Small", at[0], HitPrecision::Triangles), area("Big", at[1], HitPrecision::BoundingBox)];
+            for _ in 0..2 {
+                let m = rig(&shapes, areas.clone());
+                assert_eq!(m.hit_test(1.5, 1.5), hit("Small"));
+                assert_eq!(m.hit_test(3.0, 3.0), hit("Big"));
+                areas.reverse();
+            }
+        }
     }
 
     #[test]
