@@ -786,8 +786,8 @@ impl AnimatedModel for GenericCubismModel {
     ///
     /// Areas nest (a body quad may cover the head's and be painted over it), so
     /// the one whose box is smallest wins, and the topmost in paint order among
-    /// equals. The rule is ours: the SDK leaves overlapping areas to the app. It
-    /// gives a head larger than the body the smaller share of an overlap.
+    /// equals. The rule is ours: the SDK leaves overlapping areas to the app.
+    /// Under it a head larger than the body loses the overlap.
     ///
     /// [`bounds`]: AnimatedModel::bounds
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAreaId> {

@@ -1005,10 +1005,11 @@ names.
   the one with the smallest box wins (paint order breaks ties). A loose folder
   whose `model3` lists none gets them from its drawables whose names start with
   `touch`, `tap` or `click`, when at least one is also the name of a motion
-  (`TouchHead`, `touch_head`), and that motion's name is the area's. Both rules
-  rest on one real model with three such quads, whose body quad covers most of
-  the canvas and lies in front of the head's; they are our inference, not
-  compared with the official runtime.
+  (`TouchHead`, `touch_head`). An area has its motion's name; the drawables with
+  no such motion are areas under their own id, so that a click there still gets
+  a reaction. Both rules rest on one real model with three such quads, whose
+  body quad covers most of the canvas and lies in front of the head's; they are
+  our inference, not compared with the official runtime.
 - **Look-at rig: applied, driven only when the host asks.** Every model seen carries the
   SDK's look-at controller (additive blend, damping 0.15, a target child object)
   and four or five look parameters, each an axis and a factor on a model

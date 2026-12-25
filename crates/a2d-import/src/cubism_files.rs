@@ -359,7 +359,7 @@ fn named_hit_areas(drawable_ids: &[String], motions: &[Motion], report: &mut Loa
     }
     let rest = match unmatched.is_empty() {
         true => String::new(),
-        false => format!("; no motion has the name of {}, so none is tied to them", unmatched.join(", ")),
+        false => format!("; also clickable, with no motion of that name: {}", unmatched.join(", ")),
     };
     report.info(format!(
         "hit areas inferred from drawables named like a motion ({}): the model3 lists no usable one; \
@@ -799,7 +799,7 @@ mod tests {
         let (areas, report) = import("");
         assert_eq!(areas, [area("touch_body", 0), area("touch_head", 2)]);
         assert!(report.contains(r#"("TouchBody" for "touch_body", "TouchHead" for "touch_head")"#), "{report}");
-        assert!(!report.contains("no motion has the name"), "{report}");
+        assert!(!report.contains("also clickable"), "{report}");
 
         let (areas, report) = import(r#"{"Id":"ArtMesh1","Name":"Listed"}"#);
         assert_eq!(areas, [area("Listed", 1)]);
@@ -823,7 +823,7 @@ mod tests {
         // A touch drawable without a motion stays clickable beside one that has its own.
         let (areas, report) = infer(&["TouchHead", "ArtMesh1", "TouchBody"], &["touch_head", "touch_body_1"]);
         assert_eq!(areas, [("touch_head".to_string(), 0), ("TouchBody".to_string(), 2)]);
-        assert!(report.contains("no motion has the name of \"TouchBody\""), "{report}");
+        assert!(report.contains("no motion of that name: \"TouchBody\""), "{report}");
         // Alone it is no area, and neither is a shared name without the prefix.
         let (areas, report) = infer(&["Effect", "TouchHead"], &["effect", "touch_head_2"]);
         assert!(areas.is_empty());
