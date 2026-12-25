@@ -57,7 +57,7 @@ pub fn sample(keys: &[CurveKey], t: f32) -> Option<f32> {
 /// `end`, unless the final segment is stepped. For a parameter that repeats,
 /// given as `repeat`, it goes the short way round the range (the native
 /// framework goes straight across, which spins a full turn back in one frame).
-fn sample_closing(keys: &[CurveKey], t: f32, end: f32, repeat: Option<&Parameter>) -> Option<f32> {
+pub(crate) fn sample_closing(keys: &[CurveKey], t: f32, end: f32, repeat: Option<&Parameter>) -> Option<f32> {
     let value = sample(keys, t)?;
     let (first, last) = (keys.first()?, keys.last()?);
     let stepped = keys.len() >= 2 && keys[keys.len() - 2].stepped;

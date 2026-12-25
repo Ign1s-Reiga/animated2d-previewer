@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use a2d_core::ir::cubism::{HitArea, HitPrecision, Motion, Physics};
+use a2d_core::ir::cubism::{CubismIr, HitArea, HitPrecision, Motion, Physics};
 use a2d_core::{DecodeError, Degradation, LoadReport};
 use a2d_cubism::model3::{Model3, MotionRef};
 use a2d_pack::manifest::TextureEntry;
@@ -241,7 +241,8 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     let (mut model, source_format) = decode_moc(&bytes, report)?;
 
     model.hit_areas = hit_areas(&listed, &model.drawable_ids, report);
-    (model.motions, model.default_motion) = motions(dir, &listed.motions, report);
+    let lip_sync = mouth_parameters(&listed.lip_sync, &model, report);
+    (model.motions, model.default_motion) = motions(dir, &listed.motions, &lip_sync, report);
     let physics = listed.physics.as_deref().and_then(|file| physics(dir, file, report));
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
@@ -320,6 +321,18 @@ fn hit_areas(listed: &Model3, drawable_ids: &[String], report: &mut LoadReport) 
     areas
 }
 
+/// The `LipSync` ids that are parameters of the model, for the motions' mouth curves.
+fn mouth_parameters(listed: &[String], model: &CubismIr, report: &mut LoadReport) -> Vec<String> {
+    let (found, missing): (Vec<String>, Vec<String>) =
+        listed.iter().cloned().partition(|id| model.parameters.iter().any(|p| p.id == *id));
+    if !missing.is_empty() {
+        report.note(format!(
+            "the LipSync group names parameter(s) the MOC3 lacks, which take no mouth curve: {missing:?}"
+        ));
+    }
+    found
+}
+
 /// A page's bytes, unchanged, and its size.
 fn read_page(path: &Path) -> Result<(Vec<u8>, (u32, u32)), NotRead> {
     let bytes = std::fs::read(path)?;
@@ -329,7 +342,12 @@ fn read_page(path: &Path) -> Result<(Vec<u8>, (u32, u32)), NotRead> {
 
 /// The listed motions, sorted and named as the bundle path does, and the one
 /// to start on.
-fn motions(dir: &Path, listed: &[MotionRef], report: &mut LoadReport) -> (Vec<Motion>, Option<String>) {
+fn motions(
+    dir: &Path,
+    listed: &[MotionRef],
+    lip_sync: &[String],
+    report: &mut LoadReport,
+) -> (Vec<Motion>, Option<String>) {
     // Keyed by the resolved file, so one listed twice (or spelled two ways) is
     // one motion.
     let mut files: BTreeMap<PathBuf, &MotionRef> = BTreeMap::new();
@@ -365,7 +383,7 @@ fn motions(dir: &Path, listed: &[MotionRef], report: &mut LoadReport) -> (Vec<Mo
     let mut motions = Vec::new();
     let mut loaded: HashMap<PathBuf, String> = HashMap::new();
     for ((_, path, entry), name) in files.into_iter().zip(names) {
-        match read_text(&path).map(|text| a2d_cubism::motion3::parse(&text, &name, report)) {
+        match read_text(&path).map(|text| a2d_cubism::motion3::parse(&text, &name, lip_sync, report)) {
             Ok(Ok(mut motion)) => {
                 motion.fade_in = entry.fade_in.unwrap_or(motion.fade_in);
                 motion.fade_out = entry.fade_out.unwrap_or(motion.fade_out);
@@ -630,6 +648,27 @@ mod tests {
         assert!(report.contains("motion \"tap\" (\"a/tap.motion3.json\") was not recovered"), "{report}");
         assert!(report.contains("motion \"tap_2\" (\"b/tap.motion3.json\") was not recovered"), "{report}");
         assert_eq!(found.package.model.as_cubism().expect("cubism").motions.len(), 1);
+    }
+
+    #[test]
+    fn a_mouth_curve_drives_the_lip_sync_parameters_the_moc_has() {
+        let folder = Folder::complete("mouth");
+        folder.write(
+            "hero.model3.json",
+            r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Motions":{
+                "a":[{"File":"a/tap.motion3.json"},{"File":"b/tap.motion3.json"}]}},
+                "Groups":[{"Name":"LipSync","Ids":["Nope","ParamEyeLOpen"]}]}"#,
+        );
+        let mouth = MOTION.replace("]}]}", r#"]},{"Target":"Model","Id":"LipSync","Segments":[0,0.5]}]}"#);
+        folder.write("a/tap.motion3.json", &mouth);
+        folder.write("b/tap.motion3.json", &mouth);
+        let (found, report) = folder.import();
+        for motion in &found.package.model.as_cubism().expect("cubism").motions {
+            let curves: Vec<_> = motion.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
+            assert_eq!(curves, [("ParamAngleX", 0.0), ("ParamEyeLOpen", 0.5)]);
+        }
+        assert_eq!(report.matches("Nope").count(), 1, "{report}");
+        assert!(!report.contains("lip-sync") && !report.contains("ParamEyeLOpen"), "{report}");
     }
 
     #[test]
