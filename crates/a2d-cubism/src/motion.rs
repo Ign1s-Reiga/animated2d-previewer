@@ -54,12 +54,16 @@ pub fn sample(keys: &[CurveKey], t: f32) -> Option<f32> {
 
 /// [`sample`], plus the closing of a looping pass that ends at `end`: past the
 /// last key the value runs linearly to the first key's, which it reaches at
-/// `end`, unless the final segment is stepped. For a parameter that repeats,
+/// `end`, unless the final segment is stepped and holds, or the last key is and
+/// shows the first value from its own time on. For a parameter that repeats,
 /// given as `repeat`, it goes the short way round the range (the native
 /// framework goes straight across, which spins a full turn back in one frame).
 pub(crate) fn sample_closing(keys: &[CurveKey], t: f32, end: f32, repeat: Option<&Parameter>) -> Option<f32> {
     let value = sample(keys, t)?;
     let (first, last) = (keys.first()?, keys.last()?);
+    if last.stepped && t >= last.time {
+        return Some(first.value);
+    }
     let stepped = keys.len() >= 2 && keys[keys.len() - 2].stepped;
     if stepped || t.is_nan() || t <= last.time {
         return Some(value);

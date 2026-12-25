@@ -20,6 +20,8 @@
 //! * Stepped holds the start value up to the end time. Inverse stepped holds the
 //!   **end** value from the start time on, which takes a second key at the start
 //!   time: the first closes the segment before, the second opens the held one.
+//!   A curve that opens with one shows that end value before its first point too,
+//!   so both keys go to time 0; the first is then only what a loop runs back to.
 //!
 //! # Fades
 //!
@@ -42,12 +44,9 @@
 //!
 //! As in the native framework, a looping pass lasts `Duration + 1 / Fps` and
 //! each curve runs from its last point back to its first across the extra
-//! frame ([`Motion::loop_gap`]; a stepped final segment holds instead). Two
-//! limits, each for that one frame and noted when a curve has it: an
-//! inverse-stepped final segment is stored like a stepped one, so it holds its
-//! last value where the source takes the first value at once, and a curve that
-//! opens with an inverse-stepped segment closes toward the value it holds, where
-//! the source aims at its first point's own.
+//! frame ([`Motion::loop_gap`]). A stepped final segment holds instead, and an
+//! inverse-stepped one takes the first value at once, which the last key's
+//! `stepped` says.
 //! A missing `Meta.Fps` gives no extra frame, as does a rate below 1 or one
 //! that is not a finite number, which is noted.
 //!
@@ -136,8 +135,6 @@ struct Keys {
     points: u64,
     /// Unrestricted Beziers whose control times are off the thirds.
     approximate: u64,
-    /// The loop closes differently from the source: see the module docs.
-    closes_differently: bool,
 }
 
 fn key(time: f32, value: f32) -> CurveKey {
@@ -149,7 +146,7 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
         return Err("a segment number is not finite".into());
     }
     let [t, v, rest @ ..] = raw else { return Err("the segment array lacks a first point".into()) };
-    let mut out = Keys { keys: vec![key(*t, *v)], segments: 0, points: 1, approximate: 0, closes_differently: false };
+    let mut out = Keys { keys: vec![key(*t, *v)], segments: 0, points: 1, approximate: 0 };
     let mut last_tag = 0.0;
     let (mut t0, mut v0) = (*t, *v);
     let mut rest = rest;
@@ -185,12 +182,12 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
             }
         } else if *tag == 2.0 {
             out.keys[last].stepped = true;
-        } else if out.segments == 0 {
-            // Nothing before it to close, and the first key is what shows
-            // before the curve starts: the end value, as the SDK gives.
-            out.keys[last] = CurveKey { stepped: true, ..key(t0, v1) };
         } else {
-            out.keys.push(CurveKey { stepped: true, ..key(t0, v1) });
+            if out.segments == 0 {
+                // The end value shows before the first point too, as in the SDK.
+                out.keys[0].time = t0.min(0.0);
+            }
+            out.keys.push(CurveKey { stepped: true, ..key(out.keys[last].time, v1) });
         }
         if !(out.keys.iter().skip(last).all(|k| k.out_slope.is_finite()) && end.in_slope.is_finite()) {
             return Err(format!("the slope of the segment at {t0} overflows"));
@@ -201,7 +198,10 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
         (t0, v0) = (t1, v1);
         last_tag = *tag;
     }
-    out.closes_differently = out.keys[0].value != *v || (last_tag == 3.0 && v0 != *v);
+    // Only where it shows, so that a sum with this curve keeps the other one's closing.
+    if let Some(end) = out.keys.last_mut() {
+        end.stepped = last_tag == 3.0 && v0 != *v;
+    }
     Ok(out)
 }
 
@@ -303,15 +303,21 @@ fn merge(a: &[CurveKey], b: &[CurveKey]) -> Vec<CurveKey> {
         out.push(key);
         arriving = (!key.stepped).then_some(((x.end.0 + y.end.0) as f32, (x.end.1 + y.end.1) as f32));
     }
+    if let Some(end) = out.last_mut() {
+        end.stepped = [a, b].iter().any(|keys| keys.last().is_some_and(|k| k.stepped && k.time == end.time));
+    }
     out
 }
 
 /// Whether a loop that ends at `end` closes `sum` as the source closes its parts
-/// `a` and `b`. What the two differ by is straight between their last keys, and
-/// from there to `end`, so one point of each stretch decides.
+/// `a` and `b`. What the two differ by is straight between the parts' last keys
+/// and from the later one to `end`, with at most a jump at that key, so the
+/// middle of each stretch decides.
 fn closes_alike(sum: &[CurveKey], a: &[CurveKey], b: &[CurveKey], end: f32) -> bool {
-    let last = sum.last().map_or(end, |k| k.time).min(end);
-    [last, last + (end - last) / 2.0].into_iter().all(|t| {
+    let last_of = |keys: &[CurveKey]| keys.last().map_or(end, |k| k.time).min(end);
+    let last = last_of(sum);
+    let early = last_of(a).min(last_of(b)).min(last);
+    [early + (last - early) / 2.0, last + (end - last) / 2.0].into_iter().all(|t| {
         let at = |keys: &[CurveKey]| sample_closing(keys, t, end, None).unwrap_or(0.0);
         let (x, y) = (at(a), at(b));
         (at(sum) - (x + y)).abs() <= 1e-4 * (1.0 + x.abs() + y.abs())
@@ -367,10 +373,9 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
 
     let mut curves: Vec<MotionCurve> = Vec::new();
     let mut part_curves: Vec<MotionCurve> = Vec::new();
-    // Where each stored curve sits, its approximate segments and whether it
-    // closes differently, keyed by whether it is a part's: a part and a
-    // parameter may share an id.
-    let mut index: HashMap<(bool, &str), (usize, u64, bool)> = HashMap::new();
+    // Where each stored curve sits and its approximate segments, keyed by whether
+    // it is a part's: a part and a parameter may share an id.
+    let mut index: HashMap<(bool, &str), (usize, u64)> = HashMap::new();
     let mut ignored = Ignored::default();
     let (mut segments, mut points) = (0u64, 0u64);
     let mut mouth: Option<Keys> = None;
@@ -398,9 +403,9 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
                 if let Some(slot) = index.get_mut(&(part, id)) {
                     ignored.duplicates += 1;
                     list[slot.0] = stored;
-                    (slot.1, slot.2) = (read.approximate, read.closes_differently);
+                    slot.1 = read.approximate;
                 } else {
-                    index.insert((part, id), (list.len(), read.approximate, read.closes_differently));
+                    index.insert((part, id), (list.len(), read.approximate));
                     list.push(stored);
                 }
             }
@@ -419,7 +424,7 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
     }
 
     // Of the mouth curve itself, counted once however many parameters take it.
-    let (mut mouth_approximate, mut mouth_closes_differently) = (0, false);
+    let mut mouth_approximate = 0;
     let mut unlike_sums = 0;
     match mouth {
         Some(mouth) if lip_sync.is_empty() => {
@@ -430,9 +435,9 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
             }
         }
         Some(mouth) => {
-            (mouth_approximate, mouth_closes_differently) = (mouth.approximate, mouth.closes_differently);
+            mouth_approximate = mouth.approximate;
             for id in lip_sync {
-                if let Some(&(at, ..)) = index.get(&(false, id.as_str())) {
+                if let Some(&(at, _)) = index.get(&(false, id.as_str())) {
                     let own = &mut curves[at].keys;
                     let sum = add(own, &mouth.keys)
                         .ok_or_else(|| corrupt(format!("curve {id:?}: adding the lip-sync curve overflows")))?;
@@ -473,13 +478,6 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
         report.note(format!(
             "motion {name:?}: {approximate} unrestricted Bezier segment(s) have control times off their thirds; \
              their easing is approximate"
-        ));
-    }
-    let closing = index.values().filter(|slot| slot.2).count() + usize::from(mouth_closes_differently);
-    if loop_gap > 0.0 && closing > 0 {
-        report.note(format!(
-            "motion {name:?}: {closing} curve(s) begin or end on an inverse-stepped segment; the last frame of a loop \
-             differs from the source"
         ));
     }
     if loop_gap > 0.0 && unlike_sums > 0 {
@@ -761,21 +759,38 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_closed_differently_from_the_source_is_noted() {
-        let noted = |fps: &str, segments: &str| {
+    fn a_loop_closes_on_inverse_stepped_ends_as_the_source_does() {
+        // Passes of 8 s and a closing second: (time, looping, played once).
+        for (segments, wanted) in [
+            // Ends on one: back at the first value from its last point on.
+            ("0,1, 0,1,2, 3,8,5", &[(0.0, 1.0, 1.0), (7.9, 5.0, 5.0), (8.0, 1.0, 5.0), (8.5, 1.0, 5.0)][..]),
+            // The same well before the end of the pass.
+            ("0,1, 0,1,2, 3,2,5", &[(1.5, 5.0, 5.0), (2.0, 1.0, 5.0), (7.0, 1.0, 5.0), (8.5, 1.0, 5.0)]),
+            // Opens with one: runs back to the first point's own value, which never shows else.
+            ("0,2, 3,4,8, 0,8,4", &[(0.0, 8.0, 8.0), (4.0, 8.0, 8.0), (8.0, 4.0, 4.0), (8.5, 3.0, 4.0)]),
+            // The same from a first point after 0.
+            ("1,0, 3,2,5, 0,8,4", &[(0.0, 5.0, 5.0), (1.0, 5.0, 5.0), (8.5, 2.0, 4.0)]),
+            ("-2,0, 3,-1,5, 2,8,4", &[(0.0, 5.0, 5.0), (8.0, 4.0, 4.0), (8.5, 4.0, 4.0)]),
+            // Nothing but one, and one that ends where the curve began.
+            ("0,1, 3,8,5", &[(0.0, 5.0, 5.0), (7.9, 5.0, 5.0), (8.0, 1.0, 5.0), (8.5, 1.0, 5.0)]),
+            ("0,1, 0,1,2, 3,8,1", &[(0.5, 1.5, 1.5), (7.9, 1.0, 1.0), (8.5, 1.0, 1.0)]),
+        ] {
             let mut report = LoadReport::new();
-            parse(&file(fps, &[curve("Parameter", "A", segments)]), "m", &[], &mut report).unwrap();
-            report.to_string().contains("1 curve(s) begin or end on an inverse-stepped segment")
-        };
-        let fps = r#""Fps":30"#;
-        // Ends on one with another value than the first; begins with one.
-        assert!(noted(fps, "0,1, 0,1,2, 3,2,5"));
-        assert!(noted(fps, "0,2, 3,0.5,8, 0,1,4"));
-        // Back at the first value, in the middle, stepped, or with no gap: the same.
-        for same in ["0,1, 0,1,2, 3,2,1", "0,1, 0,1,2, 3,2,5, 0,3,4", "0,1, 0,1,2, 2,2,5"] {
-            assert!(!noted(fps, same), "{same}");
+            let m = parse(&file(r#""Fps":1"#, &[curve("Parameter", "A", segments)]), "m", &[], &mut report).unwrap();
+            assert!(report.is_empty(), "{segments}: {report}");
+            assert!(m.curves[0].keys.is_sorted_by(|a, b| a.time <= b.time), "{segments}: {m:?}");
+            let parameter = Parameter { id: "A".into(), minimum: -30.0, maximum: 30.0, default: 0.0 };
+            let ir = CubismIr { parameters: vec![parameter], motions: vec![m], ..CubismIr::default() };
+            for &(t, looping, once) in wanted {
+                for (repeat, want) in [(true, looping), (false, once)] {
+                    let mut player = MotionPlayer::new(&ir, 0, repeat, 1.0).unwrap();
+                    let mut values = [0.0];
+                    player.advance(&ir, t);
+                    player.apply(&ir, &mut values);
+                    assert!((values[0] - want).abs() < 1e-5, "{segments} at {t}, looping {repeat}: {values:?}");
+                }
+            }
         }
-        assert!(!noted(RESTRICTED, "0,1, 0,1,2, 3,2,5"));
     }
 
     #[test]
@@ -996,6 +1011,15 @@ mod tests {
             ("0,1, 0,2,2, 2,3,5", "0,0, 0,1,3, 0,2,0, 0,3,0"),
             // One ending early, but where it began.
             ("0,0, 0,1,3, 0,2,0", "0,1, 0,8,3"),
+            // An inverse-stepped end beside a constant, one back at its start, and another.
+            ("0,1, 0,8,1", "0,0, 0,1,2, 3,2,4"),
+            ("0,0, 0,1,3, 0,2,0, 0,3,0", "0,1, 0,1,2, 3,3,5"),
+            ("0,1, 0,1,2, 3,2,5", "0,0, 0,1,3, 3,2,4"),
+            // One already back at its start leaves the other's closing alone.
+            ("0,1, 0,1,2, 3,2,1", "0,0, 0,2,4"),
+            // An inverse-stepped start.
+            ("0,1, 3,1,5, 0,2,7", "0,0, 0,2,4"),
+            ("0,0, 0,2,4", "1,1, 3,1.5,5, 0,2,7"),
             // Both moving, ending together.
             ("0,0, 0,2,4", "0,1, 0,1,3, 0,2,0"),
             ("0,0, 2,2,4", "0,1, 2,2,0"),
@@ -1041,6 +1065,12 @@ mod tests {
             ("0,0, 2,8,0.5", "0,0, 0,4,0.5, 0,8,0"),
             ("0,0, 2,8,0.5", "0,0, 0,8,0.5"),
             ("0,0, 2,1,1", "0,0, 0,8,1"),
+            // One jumps back while the other runs back, or long before the other ends.
+            ("0,0, 0,1,0.4, 3,8,0.5", "0,0, 0,8,0.5"),
+            ("0,0, 0,1,0.4, 3,2,0.5", "0,0, 0,4,0.5, 0,8,0"),
+            // One ends early, and where the other ends both are back at their start.
+            ("0,0, 0,1,0.4, 3,2,0.5", "0,0, 0,1,0.4, 3,4,0.5"),
+            ("0,0, 0,2,0.5", "0,0, 0,1,0.4, 3,8,0.5"),
         ] {
             assert!(noted(r#""Fps":30"#, a, b) && noted(r#""Fps":30"#, b, a), "{a} + {b}");
             assert!(!noted(RESTRICTED, a, b), "no gap, so nothing closes: {a} + {b}");
@@ -1085,20 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_about_a_curve_follow_it_into_the_sum() {
-        let inverse = "0,1, 0,1,2, 3,2,5";
-        let plain = "0,0, 0,1,1";
-        for (parameter, lip) in [(inverse, plain), (plain, inverse)] {
-            let curves = [curve("Parameter", "M", parameter), curve("Model", "LipSync", lip)];
-            let mut report = LoadReport::new();
-            parse(&file(r#""Fps":30"#, &curves), "m", &mouth_ids(&["M"]), &mut report).unwrap();
-            assert!(report.to_string().contains("1 curve(s) begin or end"), "{report}");
-        }
-        // Counted once, however many parameters take it.
-        let mut report = LoadReport::new();
-        let curves = [curve("Model", "LipSync", inverse)];
-        parse(&file(r#""Fps":30"#, &curves), "m", &mouth_ids(&["M", "N"]), &mut report).unwrap();
-        assert!(report.to_string().contains("1 curve(s) begin or end"), "{report}");
+    fn a_note_about_the_mouth_curve_counts_it_once_however_many_parameters_take_it() {
         let off = "0,0, 1,0.5,1,2,1,3,3";
         let mut report = LoadReport::new();
         let curves = [curve("Model", "LipSync", off)];
