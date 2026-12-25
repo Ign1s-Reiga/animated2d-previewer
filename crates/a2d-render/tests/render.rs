@@ -73,6 +73,12 @@ fn render(gpu: &GpuContext, renderer: &mut Renderer, target: &OffscreenTarget, l
 }
 
 #[test]
+fn headless_contexts_share_one_device() {
+    let (Some(a), Some(b)) = (gpu(), gpu()) else { return };
+    assert!(std::sync::Arc::ptr_eq(&a.device, &b.device));
+}
+
+#[test]
 fn a_transparent_clear_leaves_every_pixel_transparent() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, target) = setup(&gpu);
