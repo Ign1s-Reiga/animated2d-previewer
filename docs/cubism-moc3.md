@@ -983,13 +983,15 @@ names.
   final segment is stepped. A motion played once ends at `Duration`. A
   repeating parameter closes the short way round its range, deliberately unlike
   the source, as crossfades do. Established by reading the native framework's
-  motion code for understanding (nothing copied). Two limits, noted at import
-  and lasting that one frame: an inverse-stepped final segment is stored like a
-  stepped one and holds its last value where the source takes the first at once
-  (65 of about 2.8 million real curves end that way with a different value), and
-  a curve that opens with an inverse-stepped segment closes toward the value it
-  holds, where the source aims at its first point's own. None of this is
-  compared with the official runtime. Clips from Unity bundles wrap at their
+  motion code for understanding (nothing copied). An inverse-stepped final
+  segment does not run back: from its last point on, a loop shows the first
+  value (the last key's `stepped` says so). A curve that opens with an
+  inverse-stepped segment never shows its first point's own value, but a loop
+  runs back to it, so it is kept as a key of its own. Of about 2.8 million real
+  curves, 65 end and 51 begin that way with a different value, in 109 motions of
+  22 models; packages made before this close those loops slightly differently
+  and must be imported again. None of this is compared with the official
+  runtime. Clips from Unity bundles wrap at their
   own length, as Unity plays them.
 - **Pose files and expressions.** Both live outside the MOC3 and are not
   read. (Physics is read: the rig is recovered from the bundle's physics

@@ -637,7 +637,8 @@ impl AnimatedModel for GenericCubismModel {
     /// defaults, so the result does not depend on what played before.
     ///
     /// `time` is clamped to the motion (not wrapped), matching the Spine side:
-    /// asking for the end shows the final frame. Afterwards the motion is the
+    /// asking for the end shows the final frame (of a looping pass, in which a
+    /// curve may be back at its first value there). Afterwards the motion is the
     /// current one, looping, with its playhead at `time`; anything queued is
     /// dropped, as is any crossfade: the pose is the motion alone at full weight.
     /// The synthetic idle is not applied. A look rig is posed at its settled rest

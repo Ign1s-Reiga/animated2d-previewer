@@ -811,8 +811,9 @@ pub struct Motion {
     pub duration: f32,
     /// Seconds a looping pass runs past `duration`. Above 0, each curve runs
     /// linearly from its last key's time to its first key's value at the end of
-    /// the pass, or holds if its final segment is stepped. 0 wraps at `duration`
-    /// with every curve held after its last key.
+    /// the pass, or holds if its final segment is stepped, unless its last key
+    /// is (see [`CurveKey::stepped`]). 0 wraps at `duration` with every curve
+    /// held after its last key.
     pub loop_gap: f32,
     /// Seconds to fade in. Stored, not applied.
     pub fade_in: f32,
@@ -851,6 +852,8 @@ pub struct CurveKey {
     pub out_slope: f32,
     /// The segment *leaving* this key holds `value` until the next key. An
     /// explicit flag rather than an infinite slope, which no arithmetic survives.
+    /// On the last key, a looping pass with a [`Motion::loop_gap`] is back at the
+    /// first key's value from this key's time on, instead of running there.
     pub stepped: bool,
 }
 
