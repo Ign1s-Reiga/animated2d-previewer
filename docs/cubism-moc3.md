@@ -757,7 +757,10 @@ What established it:
   held at 0 by every motion: an inherited, inert flag. Four other models flag
   nothing, though each has parameters that drive a single-axis rotation over
   360 to 540 degrees and stay in range: the flag is an authored opt-in, not
-  something geometry implies.
+  something geometry implies. A model from another source flags six; one of them
+  drives a pouring stream, and its motion runs it from 0 to 230 on a range of 0
+  to 30, which only makes sense if the value wraps (clamped, the stream would
+  stand still after a moment).
 - The version. A header byte of 2 is the Core's "moc3 file version 3.3.00 -
   3.3.03" and these files carry the flag, so a 3.3 file has it. The Core's getter
   for it is much newer (Core 05.01.0000, 2025) than the data; no new MOC version
@@ -1007,9 +1010,10 @@ names.
   `touch`, `tap` or `click`, when at least one is also the name of a motion
   (`TouchHead`, `touch_head`). An area has its motion's name; the drawables with
   no such motion are areas under their own id, so that a click there still gets
-  a reaction. Both rules rest on one real model with three such quads, whose
-  body quad covers most of the canvas and lies in front of the head's; they are
-  our inference, not compared with the official runtime.
+  a reaction. The naming rule rests on two real models, with three and seven
+  such quads, each named like a motion; the overlap rule on the first of them,
+  whose body quad covers most of the canvas and lies in front of the head's.
+  Both are our inference, not compared with the official runtime.
 - **Look-at rig: applied, driven only when the host asks.** Every model seen carries the
   SDK's look-at controller (additive blend, damping 0.15, a target child object)
   and four or five look parameters, each an axis and a factor on a model
