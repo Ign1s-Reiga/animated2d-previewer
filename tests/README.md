@@ -221,7 +221,8 @@ and writes deterministic PNGs with no window involved.
 
 `crates/a2d-render/tests/render.rs` and the visual regression tests need a
 graphics adapter. Where none is available they skip with a note, so the suite
-still passes on a headless box.
+still passes on a headless box. All GPU tests in one test binary share one
+device, so if it is lost the rest fail too.
 
 Set `A2D_REQUIRE_GPU=1` to turn that skip into a failure — which is what CI on a
 machine that *should* have a GPU wants:

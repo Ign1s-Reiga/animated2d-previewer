@@ -4,7 +4,7 @@
 //! desktop window, an editor embedding) can hand one over instead of having a
 //! second one created behind its back.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Why rendering could not proceed.
 ///
@@ -67,8 +67,17 @@ impl GpuContext {
     /// This is what tests and `animated2d` use. A windowed host wants
     /// [`GpuContext::for_surface`] so the adapter is chosen for compatibility
     /// with the surface it will actually present to.
+    ///
+    /// Every call gives the same device, open until the process ends: opening
+    /// and closing one again and again crashed an NVIDIA driver.
     pub fn headless() -> Result<GpuContext, RenderError> {
-        GpuContext::request(GpuContext::new_instance(), None)
+        static SHARED: Mutex<Option<GpuContext>> = Mutex::new(None);
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gpu) = &*shared {
+            return Ok(gpu.clone());
+        }
+        let gpu = GpuContext::request(GpuContext::new_instance(), None)?;
+        Ok(shared.insert(gpu).clone())
     }
 
     /// Acquires a device compatible with a surface made from `instance`.
