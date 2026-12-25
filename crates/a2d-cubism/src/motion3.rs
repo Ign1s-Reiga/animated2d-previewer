@@ -40,6 +40,16 @@
 //! alike, the sum closes differently, from the earlier last key to the end of
 //! the pass.
 //!
+//! # Eye opening
+//!
+//! A `Model`/`EyeBlink` curve is a factor for the curves of the eye parameters
+//! (the `EyeBlink` group), as in the native framework: a parameter the motion
+//! keys gets its own curve times this one, and then the mouth curve if it is a
+//! mouth parameter too; any other gets this one alone, or only the mouth curve
+//! if it takes that. A product is exact while one side is constant. Of two
+//! moving curves it is no curve of this kind, so there the parameter keeps its
+//! own and the loss is noted.
+//!
 //! # Looping
 //!
 //! As in the native framework, a looping pass lasts `Duration + 1 / Fps` and
@@ -222,7 +232,23 @@ fn add(a: &[CurveKey], b: &[CurveKey]) -> Option<Vec<CurveKey>> {
         (None, Some(value)) => shifted(a, value),
         (None, None) => merge(a, b),
     };
-    sum.iter().all(|k| k.value.is_finite() && k.in_slope.is_finite() && k.out_slope.is_finite()).then_some(sum)
+    sum.iter().all(finite).then_some(sum)
+}
+
+fn finite(key: &CurveKey) -> bool {
+    key.value.is_finite() && key.in_slope.is_finite() && key.out_slope.is_finite()
+}
+
+/// The keys of `a` times `b`, both with at least one key. `None` if both move.
+fn scale(a: &[CurveKey], b: &[CurveKey]) -> Option<Vec<CurveKey>> {
+    let (keys, by) = match (constant(a), constant(b)) {
+        (_, Some(value)) => (a, value),
+        (Some(value), None) => (b, value),
+        (None, None) => return None,
+    };
+    let scaled =
+        |k: &CurveKey| CurveKey { value: k.value * by, in_slope: k.in_slope * by, out_slope: k.out_slope * by, ..*k };
+    Some(keys.iter().map(scaled).collect())
 }
 
 /// One curve between two neighbouring key times of a sum: value and slope at
@@ -338,11 +364,18 @@ struct Ignored {
 
 /// Decodes `text` as the motion called `name`.
 ///
-/// Only `Parameter` and `PartOpacity` curves have a place in the IR, and the
-/// mouth curve is added to the parameters in `lip_sync` (each named once); every
-/// other curve, and the user data events, are reported. A structurally wrong curve fails the whole
+/// Only `Parameter` and `PartOpacity` curves have a place in the IR. The eye
+/// curve scales the parameters in `eye_blink` and the mouth curve is added to
+/// those in `lip_sync` (each named once per list); every other curve, and the
+/// user data events, are reported. A structurally wrong curve fails the whole
 /// motion, whatever it targets.
-pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadReport) -> Result<Motion, DecodeError> {
+pub fn parse(
+    text: &str,
+    name: &str,
+    eye_blink: &[String],
+    lip_sync: &[String],
+    report: &mut LoadReport,
+) -> Result<Motion, DecodeError> {
     let corrupt = |what: String| DecodeError::corrupt(format!("motion {name:?}: {what}"));
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let file: File = serde_json::from_str(text).map_err(|e| corrupt(e.to_string()))?;
@@ -379,6 +412,7 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
     let mut ignored = Ignored::default();
     let (mut segments, mut points) = (0u64, 0u64);
     let mut mouth: Option<Keys> = None;
+    let mut eyes: Option<Keys> = None;
     for curve in &file.curves {
         let read = keys(&curve.segments, meta.are_beziers_restricted)
             .map_err(|e| corrupt(format!("curve {:?}: {e}", curve.id)))?;
@@ -417,13 +451,42 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
                     ignored.opacity += 1;
                 }
             }
-            ("Model", "EyeBlink") => ignored.eye_blink += 1,
+            ("Model", "EyeBlink") => ignored.duplicates += usize::from(eyes.replace(read).is_some()),
             ("Model", "LipSync") => ignored.duplicates += usize::from(mouth.replace(read).is_some()),
             _ => ignored.other += 1,
         }
     }
 
-    // Of the mouth curve itself, counted once however many parameters take it.
+    // Of the eye and mouth curves themselves, counted once however many parameters take them.
+    let mut eyes_approximate = 0;
+    let mut unscaled = 0;
+    match eyes {
+        Some(eyes) if eye_blink.is_empty() => {
+            if constant(&eyes.keys) == Some(1.0) {
+                report.info(format!("motion {name:?}: the eye-blink curve is constant at 1, no effect"));
+            } else {
+                ignored.eye_blink += 1;
+            }
+        }
+        Some(eyes) => {
+            eyes_approximate = eyes.approximate;
+            for id in eye_blink {
+                if let Some(&(at, _)) = index.get(&(false, id.as_str())) {
+                    match scale(&curves[at].keys, &eyes.keys) {
+                        Some(product) if product.iter().all(finite) => curves[at].keys = product,
+                        Some(_) => {
+                            return Err(corrupt(format!("curve {id:?}: scaling by the eye-blink curve overflows")))
+                        }
+                        None => unscaled += 1,
+                    }
+                } else if mouth.is_none() || !lip_sync.contains(id) {
+                    // On a parameter in both groups the mouth curve is written last.
+                    curves.push(MotionCurve { target: id.clone(), keys: eyes.keys.clone(), ..MotionCurve::default() });
+                }
+            }
+        }
+        None => {}
+    }
     let mut mouth_approximate = 0;
     let mut unlike_sums = 0;
     match mouth {
@@ -473,7 +536,7 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
     }
     unknown.report(&format!("motion {name:?}"), report);
 
-    let approximate = mouth_approximate + index.values().map(|slot| slot.1).sum::<u64>();
+    let approximate = eyes_approximate + mouth_approximate + index.values().map(|slot| slot.1).sum::<u64>();
     if approximate > 0 {
         report.note(format!(
             "motion {name:?}: {approximate} unrestricted Bezier segment(s) have control times off their thirds; \
@@ -492,7 +555,11 @@ pub fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadRepor
             report.note(format!("motion {name:?}: {n} {text}"));
         }
     };
-    lost(ignored.eye_blink, "eye-blink curve(s) ignored (model-level eye opening is not applied)");
+    lost(ignored.eye_blink, "eye-blink curve(s) ignored (the model names no usable eye parameter)");
+    lost(
+        unscaled,
+        "eye parameter(s) keep their own curve (the eye-blink curve moves as well; their product is not kept)",
+    );
     lost(ignored.lip_sync, "lip-sync curve(s) ignored (the model names no usable mouth parameter)");
     lost(ignored.opacity, "model-opacity curve(s) ignored (no counterpart in the model)");
     lost(ignored.other, "curve(s) with an unknown target ignored");
@@ -534,6 +601,11 @@ mod tests {
     use a2d_core::ir::cubism::{CubismIr, Parameter};
     use a2d_core::sweep::sweep_text;
     use a2d_core::Degradation;
+
+    /// [`super::parse`] for a model without eye parameters.
+    fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadReport) -> Result<Motion, DecodeError> {
+        super::parse(text, name, &[], lip_sync, report)
+    }
 
     fn curve(target: &str, id: &str, segments: &str) -> String {
         format!(r#"{{"Target":"{target}","Id":"{id}","Segments":[{segments}]}}"#)
@@ -815,7 +887,7 @@ mod tests {
             curve("PartOpacity", "PartR", "0,1"),
             curve("Model", "Opacity", "0,0.5"),
             curve("Model", "Opacity", "0,1, 0,1,1"),
-            curve("Model", "EyeBlink", "0,1"),
+            curve("Model", "EyeBlink", "0,0.5"),
             curve("Model", "LipSync", "0,1"),
             curve("Model", "Other", "0,1"),
         ];
@@ -1121,6 +1193,95 @@ mod tests {
         let curves = [curve("Model", "LipSync", off)];
         parse(&file(r#""Loop":true"#, &curves), "m", &mouth_ids(&["M", "N"]), &mut report).unwrap();
         assert!(report.to_string().contains("1 unrestricted Bezier"), "{report}");
+    }
+
+    /// The curves of a motion with these, for a model whose eye parameters are
+    /// `M` and `N` and whose mouth is `lip`, and the report.
+    fn blinked(curves: &[(&str, &str, &str)], lip: &[&str]) -> (Vec<(String, Vec<CurveKey>)>, String) {
+        let curves: Vec<String> = curves.iter().map(|(target, id, segments)| curve(target, id, segments)).collect();
+        let mut report = LoadReport::new();
+        let eyes = mouth_ids(&["M", "N"]);
+        let m = super::parse(&file(RESTRICTED, &curves), "m", &eyes, &mouth_ids(lip), &mut report).unwrap();
+        (m.curves.into_iter().map(|c| (c.target, c.keys)).collect(), report.to_string())
+    }
+
+    #[test]
+    fn an_eye_curve_scales_keyed_eye_parameters_and_drives_the_others() {
+        let own = "0,1, 0,1,0.5, 1,1.333,0,1.667,1,2,1, 2,3,0.25";
+        let eyes = ("Model", "EyeBlink", "0,0.5");
+        let (curves, report) = blinked(&[("Parameter", "A", own), ("Parameter", "M", own), eyes], &[]);
+        assert_eq!(report, LoadReport::new().to_string());
+        let [(a, a_keys), (m, m_keys), (n, n_keys)] = &curves[..] else { panic!("{curves:?}") };
+        assert_eq!((a.as_str(), m.as_str(), n.as_str()), ("A", "M", "N"));
+        assert_eq!((a_keys, n_keys), (&motion(own), &motion("0,0.5")));
+        for t in (-32..=256).map(|i| i as f32 / 64.0) {
+            let (whole, half) = (sample(a_keys, t).unwrap(), sample(m_keys, t).unwrap());
+            assert!((half - whole / 2.0).abs() < 1e-6, "{t}: {half} is not half of {whole}");
+        }
+
+        // The other way round: a moving eye curve on a parameter held still.
+        let (curves, _) = blinked(&[("Parameter", "M", "0,2"), ("Model", "EyeBlink", "0,1, 0,1,0")], &[]);
+        check(&curves[0].1, &[(0.0, 2.0), (0.5, 1.0), (1.0, 0.0)]);
+        check(&curves[1].1, &[(0.0, 1.0), (0.5, 0.5), (1.0, 0.0)]);
+    }
+
+    #[test]
+    fn an_eye_parameter_that_moves_under_a_moving_eye_curve_is_noted() {
+        let own = "0,0, 0,1,1";
+        let (curves, report) = blinked(&[("Parameter", "M", own), ("Model", "EyeBlink", "0,1, 0,1,0")], &[]);
+        assert_eq!(curves[0].1, motion(own));
+        assert_eq!(curves[1].1, motion("0,1, 0,1,0"));
+        assert!(report.contains("1 eye parameter(s) keep their own curve"), "{report}");
+    }
+
+    #[test]
+    fn a_mouth_curve_comes_after_the_eye_curve() {
+        let curves = [("Parameter", "M", "0,2"), ("Model", "LipSync", "0,0.25"), ("Model", "EyeBlink", "0,0.5")];
+        let (curves, _) = blinked(&curves, &["M", "N"]);
+        let got: Vec<_> = curves.iter().map(|(id, keys)| (id.as_str(), keys[0].value)).collect();
+        assert_eq!(got, [("M", 1.25), ("N", 0.25)]);
+
+        // A mouth curve on another parameter, and a mouth parameter without a mouth curve.
+        let eyes = ("Model", "EyeBlink", "0,0.5");
+        for (curves, lip) in [(&[("Model", "LipSync", "0,0.25"), eyes][..], ["X"]), (&[eyes], ["N"])] {
+            let (curves, _) = blinked(curves, &lip);
+            let n = curves.iter().find(|(id, _)| id == "N").expect("N is driven");
+            assert_eq!(n.1[0].value, 0.5, "{lip:?}");
+        }
+    }
+
+    #[test]
+    fn the_later_eye_curve_wins_and_counts_its_beziers_once() {
+        let off = "0,0, 1,0.5,1,2,1,3,3";
+        let curves = [
+            r#"{"Target":"Parameter","Id":"M","FadeInTime":0.5,"Segments":[0,2]}"#.into(),
+            curve("Model", "EyeBlink", "0,9"),
+            curve("Model", "EyeBlink", off),
+        ];
+        let mut report = LoadReport::new();
+        let m = super::parse(&file(r#""Loop":true"#, &curves), "m", &mouth_ids(&["M", "N"]), &[], &mut report).unwrap();
+        let got: Vec<_> = m.curves.iter().map(|c| (c.fade_in, c.keys.last().unwrap().value)).collect();
+        assert_eq!(got, [(Some(0.5), 6.0), (None, 3.0)]);
+        let report = report.to_string();
+        assert!(report.contains("1 unrestricted Bezier") && report.contains("1 curve(s) were replaced"), "{report}");
+    }
+
+    #[test]
+    fn without_eye_parameters_only_a_curve_that_does_something_is_noted() {
+        for (segments, noted) in [("0,1", false), ("0,1, 0,1,1", false), ("0,0", true), ("0,1, 0,1,0", true)] {
+            let curves = [curve("Parameter", "A", "0,1"), curve("Model", "EyeBlink", segments)];
+            let mut report = LoadReport::new();
+            parse(&file(RESTRICTED, &curves), "m", &[], &mut report).unwrap();
+            let [only] = report.warnings() else { panic!("{segments}: {report}") };
+            assert_eq!(matches!(only, Degradation::Note(_)), noted, "{segments}: {report}");
+        }
+    }
+
+    #[test]
+    fn a_product_that_overflows_is_corrupt() {
+        let curves = [curve("Parameter", "M", "0,3e38"), curve("Model", "EyeBlink", "0,2")];
+        let error = super::parse(&file(RESTRICTED, &curves), "m", &mouth_ids(&["M"]), &[], &mut LoadReport::new());
+        assert!(error.unwrap_err().to_string().contains("overflows"));
     }
 
     #[test]

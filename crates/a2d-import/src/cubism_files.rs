@@ -241,8 +241,14 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     let (mut model, source_format) = decode_moc(&bytes, report)?;
 
     model.hit_areas = hit_areas(&listed, &model.drawable_ids, report);
+    let (eye_blink, missing): (Vec<String>, Vec<String>) =
+        listed.eye_blink.iter().cloned().partition(|id| model.parameters.iter().any(|p| p.id == *id));
+    if !missing.is_empty() {
+        // No loss: the source has nothing to move there either.
+        report.info(format!("the EyeBlink group names parameter(s) the MOC3 lacks: {missing:?}"));
+    }
     let lip_sync = mouth_parameters(&listed.lip_sync, &model, report);
-    (model.motions, model.default_motion) = motions(dir, &listed.motions, &lip_sync, report);
+    (model.motions, model.default_motion) = motions(dir, &listed.motions, &eye_blink, &lip_sync, report);
     if listed.hit_areas.is_empty() {
         model.hit_areas = named_hit_areas(&model.drawable_ids, &model.motions, report);
     }
@@ -393,6 +399,7 @@ fn read_page(path: &Path) -> Result<(Vec<u8>, (u32, u32)), NotRead> {
 fn motions(
     dir: &Path,
     listed: &[MotionRef],
+    eye_blink: &[String],
     lip_sync: &[String],
     report: &mut LoadReport,
 ) -> (Vec<Motion>, Option<String>) {
@@ -431,7 +438,7 @@ fn motions(
     let mut motions = Vec::new();
     let mut loaded: HashMap<PathBuf, String> = HashMap::new();
     for ((_, path, entry), name) in files.into_iter().zip(names) {
-        match read_text(&path).map(|text| a2d_cubism::motion3::parse(&text, &name, lip_sync, report)) {
+        match read_text(&path).map(|text| a2d_cubism::motion3::parse(&text, &name, eye_blink, lip_sync, report)) {
             Ok(Ok(mut motion)) => {
                 motion.fade_in = entry.fade_in.unwrap_or(motion.fade_in);
                 motion.fade_out = entry.fade_out.unwrap_or(motion.fade_out);
@@ -717,6 +724,24 @@ mod tests {
         }
         assert_eq!(report.matches("Nope").count(), 1, "{report}");
         assert!(!report.contains("lip-sync") && !report.contains("ParamEyeLOpen"), "{report}");
+    }
+
+    #[test]
+    fn an_eye_curve_drives_the_eye_blink_parameters_the_moc_has() {
+        let folder = Folder::complete("eyes");
+        folder.write(
+            "hero.model3.json",
+            r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Motions":{"a":[{"File":"a/tap.motion3.json"}]}},
+                "Groups":[{"Name":"EyeBlink","Ids":["Nope","ParamEyeLOpen"]}]}"#,
+        );
+        let eyes = r#"]},{"Target":"Model","Id":"EyeBlink","Segments":[0,0.5]}]}"#;
+        folder.write("a/tap.motion3.json", MOTION.replace("]}]}", eyes));
+        let (found, report) = folder.import();
+        let motion = &found.package.model.as_cubism().expect("cubism").motions[0];
+        let curves: Vec<_> = motion.curves.iter().map(|c| (c.target.as_str(), c.keys[0].value)).collect();
+        assert_eq!(curves, [("ParamAngleX", 0.0), ("ParamEyeLOpen", 0.5)]);
+        assert!(!report.contains("eye-blink") && !report.contains("ParamEyeLOpen"), "{report}");
+        assert_eq!(report.matches("Nope").count(), 1, "{report}");
     }
 
     #[test]
