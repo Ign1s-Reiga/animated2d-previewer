@@ -786,8 +786,8 @@ impl AnimatedModel for GenericCubismModel {
     ///
     /// Areas nest (a body quad may cover the head's and be painted over it), so
     /// the one whose box is smallest wins, and the topmost in paint order among
-    /// equals; the official samples likewise let the head win over the body.
-    /// The rule is ours: the SDK leaves overlapping areas to the app.
+    /// equals. The rule is ours: the SDK leaves overlapping areas to the app. It
+    /// gives a head larger than the body the smaller share of an overlap.
     ///
     /// [`bounds`]: AnimatedModel::bounds
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAreaId> {
@@ -802,26 +802,24 @@ impl AnimatedModel for GenericCubismModel {
         if !(px.is_finite() && py.is_finite()) {
             return None;
         }
-        let order = crate::emit::paint_order(&self.moc, &self.pose);
-        let mut best: Option<(f64, HitAreaId)> = None;
-        for &index in order.iter().rev() {
-            for area in self.moc.hit_areas.iter().filter(|a| a.drawable as usize == index) {
-                let (Some(drawable), Some(points)) = (self.moc.drawables.get(index), self.pose.drawables.get(index))
-                else {
-                    continue;
-                };
-                let hit = match area.precision {
-                    a2d_core::ir::cubism::HitPrecision::BoundingBox => in_bounding_box(points, px, py),
-                    a2d_core::ir::cubism::HitPrecision::Triangles => in_triangles(points, &drawable.indices, px, py),
-                };
-                // Front to back, so only a strictly smaller area displaces the one found.
-                if hit && best.as_ref().is_none_or(|(size, _)| box_size(points) < *size) {
-                    let name = if area.name.is_empty() { drawable.id.clone() } else { area.name.clone() };
-                    best = Some((box_size(points), HitAreaId(name)));
-                }
+        // Each drawable's place in the paint order, so that the areas are walked once.
+        let mut place = vec![0; self.moc.drawables.len()];
+        for (at, index) in crate::emit::paint_order(&self.moc, &self.pose).into_iter().enumerate() {
+            if let Some(slot) = place.get_mut(index) {
+                *slot = at;
             }
         }
-        best.map(|(_, id)| id)
+        let hits = self.moc.hit_areas.iter().filter_map(|area| {
+            let index = area.drawable as usize;
+            let (drawable, points) = (self.moc.drawables.get(index)?, self.pose.drawables.get(index)?);
+            let hit = match area.precision {
+                a2d_core::ir::cubism::HitPrecision::BoundingBox => in_bounding_box(points, px, py),
+                a2d_core::ir::cubism::HitPrecision::Triangles => in_triangles(points, &drawable.indices, px, py),
+            };
+            let name = if area.name.is_empty() { &drawable.id } else { &area.name };
+            hit.then(|| (box_size(points), place.get(index), name))
+        });
+        hits.min_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1))).map(|(_, _, name)| HitAreaId(name.clone()))
     }
 
     fn dispose(&mut self) {
