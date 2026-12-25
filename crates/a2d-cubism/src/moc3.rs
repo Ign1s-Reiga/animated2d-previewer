@@ -2114,6 +2114,12 @@ pub mod testing {
             self
         }
 
+        /// Drawables with these ids, for tests about what a name means.
+        pub fn drawable_ids(mut self, ids: &[&'static str]) -> Self {
+            self.drawables = ids.to_vec();
+            self
+        }
+
         /// Gives every drawable keyform an opacity, in keyform order.
         pub fn opacities(mut self, values: &[f32]) -> Self {
             self.opacities = Some(values.to_vec());

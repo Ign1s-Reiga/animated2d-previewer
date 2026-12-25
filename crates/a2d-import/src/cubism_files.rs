@@ -243,6 +243,9 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     model.hit_areas = hit_areas(&listed, &model.drawable_ids, report);
     let lip_sync = mouth_parameters(&listed.lip_sync, &model, report);
     (model.motions, model.default_motion) = motions(dir, &listed.motions, &lip_sync, report);
+    if listed.hit_areas.is_empty() {
+        model.hit_areas = named_hit_areas(&model.drawable_ids, &model.motions, report);
+    }
     let physics = listed.physics.as_deref().and_then(|file| physics(dir, file, report));
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
@@ -318,6 +321,51 @@ fn hit_areas(listed: &Model3, drawable_ids: &[String], report: &mut LoadReport) 
             }),
         }
     }
+    areas
+}
+
+/// For a `model3` that lists no hit area: a drawable drawn for clicking is named
+/// like the motion it plays. Once there is one, every other drawable with a
+/// touch name is an area under its own id, because a model with areas reacts
+/// nowhere else.
+fn named_hit_areas(drawable_ids: &[String], motions: &[Motion], report: &mut LoadReport) -> Vec<HitArea> {
+    let key =
+        |name: &str| name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    // Exact names go in first, so that `touch_1_1` is not taken for `touch_11`.
+    let mut names: HashMap<String, &String> = HashMap::new();
+    for motion in motions {
+        names.entry(motion.name.clone()).or_insert(&motion.name);
+    }
+    for motion in motions {
+        names.entry(key(&motion.name)).or_insert(&motion.name);
+    }
+    let (mut areas, mut matched, mut unmatched) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, id) in drawable_ids.iter().enumerate() {
+        let key = key(id);
+        // The prefix keeps a visible mesh such as `Effect` from being the only clickable spot.
+        if !["touch", "tap", "click"].iter().any(|word| key.starts_with(word)) {
+            continue;
+        }
+        let motion = names.get(id).or_else(|| names.get(&key)).copied();
+        match motion {
+            Some(name) => matched.push(format!("{id:?} for {name:?}")),
+            None => unmatched.push(format!("{id:?}")),
+        }
+        let name = motion.unwrap_or(id).clone();
+        areas.push(HitArea { name, drawable: index as u32, precision: HitPrecision::BoundingBox });
+    }
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let rest = match unmatched.is_empty() {
+        true => String::new(),
+        false => format!("; also clickable, with no motion of that name: {}", unmatched.join(", ")),
+    };
+    report.info(format!(
+        "hit areas inferred from drawables named like a motion ({}): the model3 lists no usable one; \
+         tested as bounding boxes{rest}",
+        matched.join(", ")
+    ));
     areas
 }
 
@@ -726,6 +774,60 @@ mod tests {
         let areas = hit_areas(&listed, &["B".into(), "A".into(), "A".into()], &mut report);
         assert_eq!(areas[0].drawable, 1);
         assert!(report.to_string().contains("2 drawables share the id \"A\""), "{report}");
+    }
+
+    #[test]
+    fn a_model3_without_hit_areas_takes_them_from_drawables_named_like_motions() {
+        let folder = Folder::complete("touch");
+        folder.write("m.moc3", Builder::new().drawable_ids(&["TouchBody", "ArtMesh1", "TouchHead"]).build());
+        folder.write("touch_head.motion3.json", MOTION);
+        folder.write("touch_body.motion3.json", MOTION);
+        let import = |hit_areas: &str| {
+            folder.write(
+                "hero.model3.json",
+                format!(
+                    r#"{{"Version":3,"FileReferences":{{"Moc":"m.moc3","Motions":{{
+                        "a":[{{"File":"touch_head.motion3.json"}},{{"File":"touch_body.motion3.json"}}]}}}},
+                        "HitAreas":[{hit_areas}]}}"#
+                ),
+            );
+            let (found, report) = folder.import();
+            (found.package.model.as_cubism().expect("cubism").hit_areas.clone(), report)
+        };
+        let area = |name: &str, drawable| HitArea { name: name.into(), drawable, precision: HitPrecision::BoundingBox };
+
+        let (areas, report) = import("");
+        assert_eq!(areas, [area("touch_body", 0), area("touch_head", 2)]);
+        assert!(report.contains(r#"("TouchBody" for "touch_body", "TouchHead" for "touch_head")"#), "{report}");
+        assert!(!report.contains("also clickable"), "{report}");
+
+        let (areas, report) = import(r#"{"Id":"ArtMesh1","Name":"Listed"}"#);
+        assert_eq!(areas, [area("Listed", 1)]);
+        assert!(!report.contains("inferred"), "{report}");
+    }
+
+    #[test]
+    fn touch_drawables_are_areas_once_one_is_named_like_a_motion() {
+        let motion = |name: &str| Motion { name: name.into(), ..Motion::default() };
+        let infer = |ids: &[&str], motions: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            let motions: Vec<Motion> = motions.iter().map(|s| motion(s)).collect();
+            let mut report = LoadReport::new();
+            let areas = named_hit_areas(&ids, &motions, &mut report);
+            (areas.into_iter().map(|a| (a.name, a.drawable)).collect::<Vec<_>>(), report.to_string())
+        };
+        // Case and separators do not count; the first motion of a name is taken, but an exact one before it.
+        let (areas, _) = infer(&["TAP_Body", "Click Me"], &["tap-body", "tapBody", "clickme"]);
+        assert_eq!(areas, [("tap-body".to_string(), 0), ("clickme".to_string(), 1)]);
+        assert_eq!(infer(&["touch_1_1"], &["touch_11", "touch_1_1"]).0, [("touch_1_1".to_string(), 0)]);
+        // A touch drawable without a motion stays clickable beside one that has its own.
+        let (areas, report) = infer(&["TouchHead", "ArtMesh1", "TouchBody"], &["touch_head", "touch_body_1"]);
+        assert_eq!(areas, [("touch_head".to_string(), 0), ("TouchBody".to_string(), 2)]);
+        assert!(report.contains("no motion of that name: \"TouchBody\""), "{report}");
+        // Alone it is no area, and neither is a shared name without the prefix.
+        let (areas, report) = infer(&["Effect", "TouchHead"], &["effect", "touch_head_2"]);
+        assert!(areas.is_empty());
+        assert!(!report.contains("inferred"), "{report}");
     }
 
     #[test]
