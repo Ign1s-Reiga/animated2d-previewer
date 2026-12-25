@@ -1024,6 +1024,18 @@ names.
   the parameters it drives. The same note mechanism covers eye blink, mouth,
   harmonic motion, breath, an expression list and pose parts, which none of the
   six models carries (their blinks, breath and mouth are keyed in the clips).
+- **Eye blink of a loose folder: the motions' own.** The `EyeBlink` group of a
+  `model3.json` names parameters, for two uses: a host may blink them by itself,
+  and a motion's `EyeBlink` curve scales them. No blink is added here. The group
+  states targets and no blink, so nothing in the file is dropped, and a model
+  with motions reports it as information; one without stays a problem, since
+  nothing else could move its eyes. In practice the motions carry the blinks: of
+  270 real models with such a group, 257 have an idle motion that moves at least
+  one of its parameters, and the idle motions of the other 13 key them all still.
+  Whether the source application blinked those 13 is not known. A motion's own
+  `EyeBlink` curve is not applied and stays a problem in the report, although all
+  179 real ones are constant at 1. Packages keep the report of their import, so
+  older ones must be imported again.
 - **Draw order: what is unverified.** Painting follows the rule in §6 and
   matches the official runtime's recorded order at rest on four models, but not
   yet anywhere a draw order is fractional or animated. Unchecked: whether Core
