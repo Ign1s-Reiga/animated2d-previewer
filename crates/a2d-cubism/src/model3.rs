@@ -210,6 +210,14 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
     let mut lip_sync: Vec<String> = Vec::new();
     for (_, group) in groups.iter().filter(|(_, g)| !g.ids.is_empty()) {
         let what = match group.name.as_str() {
+            // It states targets, not a blink; without motions nothing else could move the eyes.
+            "EyeBlink" if !motions.is_empty() => {
+                report.info(format!(
+                    "the EyeBlink group names {} parameter(s) a host may blink by itself; none is",
+                    group.ids.len()
+                ));
+                continue;
+            }
             "EyeBlink" => "eye blink",
             "LipSync" => {
                 for id in &group.ids {
@@ -300,13 +308,27 @@ mod tests {
             "expressions are not supported): 2 listed",
             "a pose file",
             "a user data file",
-            "eye blink parameter group \"EyeBlink\" is present and not applied: 2",
+            "the EyeBlink group names 2 parameter(s) a host may blink by itself",
             "1 motion sound(s)",
         ] {
             assert!(notes.iter().any(|n| n.contains(wanted)), "{wanted}: {notes:?}");
         }
         assert_eq!(model.lip_sync, ["M"]);
         assert_eq!(notes.len(), 8, "{notes:?}");
+    }
+
+    #[test]
+    fn an_eye_blink_group_is_a_loss_only_without_motions() {
+        for (motions, lost) in [(r#"{"a":[{"File":"a.json"}]}"#, false), ("{}", true)] {
+            let mut report = LoadReport::new();
+            let text = format!(
+                r#"{{"Version":3,"FileReferences":{{"Moc":"m","Motions":{motions}}},
+                    "Groups":[{{"Name":"EyeBlink","Ids":["L","R"]}}]}}"#
+            );
+            parse(&text, &mut report).expect("parses");
+            let [only] = report.warnings() else { panic!("{report}") };
+            assert_eq!(matches!(only, a2d_core::Degradation::Note(_)), lost, "{report}");
+        }
     }
 
     #[test]
@@ -376,7 +398,7 @@ mod tests {
             assert!(notes.iter().any(|n| n.starts_with(&wanted)), "{wanted}: {notes:?}");
         }
         assert!(notes.iter().any(|n| n.contains("Motions \"a\"[2] FadeInTime is not finite")), "{notes:?}");
-        assert!(notes.iter().any(|n| n.contains("eye blink parameter group")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("the EyeBlink group names 1")), "{notes:?}");
         // Those, and nothing for the negative fade.
         assert_eq!(notes.len(), ignored.len() + 2, "{notes:?}");
     }
