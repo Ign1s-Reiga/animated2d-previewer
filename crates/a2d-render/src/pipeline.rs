@@ -113,14 +113,15 @@ impl Pipelines {
         clip: Clip,
     ) -> &wgpu::RenderPipeline {
         let key = MeshKey { format, blend, premultiplied, clip };
-        let mut constants = vec![("premultiplied_page", f64::from(u8::from(premultiplied)))];
-        let (entry_point, layout) = match clip {
-            Clip::Coverage { inverted } => {
-                constants.push(("mask_inverted", f64::from(u8::from(inverted))));
-                ("fs_covered", &self.covered_layout)
-            }
-            Clip::None | Clip::Outline => ("fs_main", &self.mesh_layout),
+        let entry_point = match (clip, premultiplied) {
+            (Clip::None | Clip::Outline, false) => "fs_straight",
+            (Clip::None | Clip::Outline, true) => "fs_premultiplied",
+            (Clip::Coverage { inverted: false }, false) => "fs_straight_covered",
+            (Clip::Coverage { inverted: false }, true) => "fs_premultiplied_covered",
+            (Clip::Coverage { inverted: true }, false) => "fs_straight_uncovered",
+            (Clip::Coverage { inverted: true }, true) => "fs_premultiplied_uncovered",
         };
+        let layout = if matches!(clip, Clip::Coverage { .. }) { &self.covered_layout } else { &self.mesh_layout };
         self.mesh.entry(key).or_insert_with(|| {
             gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("a2d mesh pipeline"),
@@ -134,10 +135,7 @@ impl Pipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
                     entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: Some(blend_state(blend)),

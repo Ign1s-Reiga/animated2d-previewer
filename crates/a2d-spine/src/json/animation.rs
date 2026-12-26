@@ -43,8 +43,9 @@ pub fn read_animations(
 ) -> Result<(), DecodeError> {
     let animations = Fields::new(value, "animations");
     let mut out = Vec::with_capacity(animations.len());
+    let mut draw_order_entries = 0;
     for (name, body) in animations.entries() {
-        out.push(read_animation(name, body, ir, family, report)?);
+        out.push(read_animation(name, body, ir, family, &mut draw_order_entries, report)?);
     }
     ir.animations = out;
     Ok(())
@@ -55,6 +56,7 @@ fn read_animation(
     value: &Value,
     ir: &SpineIr,
     family: SpineFamily,
+    draw_order_entries: &mut usize,
     report: &mut LoadReport,
 ) -> Result<Animation, DecodeError> {
     let context = format!("animations.{name}");
@@ -85,7 +87,7 @@ fn read_animation(
         read_deform_timelines(attachments, true, &context, ir, family, &mut anim, report)?;
     }
     if let Some(order) = f.get("drawOrder").or_else(|| f.get("draworder")) {
-        read_draw_order(order, &context, ir, &mut anim, report);
+        read_draw_order(order, &context, ir, &mut anim, draw_order_entries, report)?;
     }
     if let Some(events) = f.get("events") {
         read_events(events, &context, ir, &mut anim, report);
@@ -560,17 +562,47 @@ fn read_deform_keys(
 
 // ---------------------------------------------------------------- draw order & events
 
-fn read_draw_order(value: &Value, context: &str, ir: &SpineIr, anim: &mut Animation, report: &mut LoadReport) {
+fn read_draw_order(
+    value: &Value,
+    context: &str,
+    ir: &SpineIr,
+    anim: &mut Animation,
+    draw_order_entries: &mut usize,
+    report: &mut LoadReport,
+) -> Result<(), DecodeError> {
     let mut keys = Vec::new();
     for (i, key) in array_of(value).iter().enumerate() {
         let mut f = Fields::new(key, format!("{context}.drawOrder[{i}]"));
         let time = f.f32("time", 0.0);
-        let order = f.get("offsets").map(|offsets| apply_draw_order_offsets(offsets, ir, context, report));
+        let order = match f.get("offsets") {
+            Some(offsets) => {
+                count_draw_order_key(draw_order_entries, ir.slots.len())?;
+                Some(apply_draw_order_offsets(offsets, ir, context, report))
+            }
+            None => None,
+        };
         f.finish(report);
         keys.push(DrawOrderKey { time, order });
     }
     sort_by_time(&mut keys, |k| k.time);
     anim.timelines.push(Timeline::DrawOrder { keys });
+    Ok(())
+}
+
+/// The most slot entries that a file's draw-order keys may expand to. The
+/// largest of 555 real packages holds about 25,000.
+const MAX_DRAW_ORDER_ENTRIES: usize = 1 << 24;
+
+/// Counts one key's expansion, before it is allocated: a key that moves one
+/// slot still lists every slot. `total` runs over the whole file.
+pub(crate) fn count_draw_order_key(total: &mut usize, slots: usize) -> Result<(), DecodeError> {
+    *total = total.saturating_add(slots);
+    if *total > MAX_DRAW_ORDER_ENTRIES {
+        return Err(DecodeError::corrupt(format!(
+            "draw-order keys list more than {MAX_DRAW_ORDER_ENTRIES} slots between them"
+        )));
+    }
+    Ok(())
 }
 
 /// Turns Spine's sparse `{slot, offset}` list into an explicit draw order.
@@ -1322,5 +1354,24 @@ mod tests {
         assert!(draw_order_from_offsets(3, &[(SlotId(0), 1), (SlotId(2), -1)]).is_none());
         assert!(draw_order_from_offsets(3, &[(SlotId(0), 9)]).is_none());
         assert_eq!(draw_order_from_offsets(3, &[(SlotId(2), -2)]), Some(vec![SlotId(2), SlotId(0), SlotId(1)]));
+    }
+
+    #[test]
+    fn draw_order_keys_past_the_limit_are_refused_across_animations() {
+        // 4,096 slots, so 4,096 keys are exactly the limit.
+        let slots = (0..4096).map(|i| Slot::new(format!("s{i}"), BoneId(0))).collect();
+        let mut ir = SpineIr { slots, ..base_ir() };
+        let keys = |n: usize| {
+            let mut keys = vec![json!({ "offsets": [] }); n];
+            keys.push(json!({})); // no offsets, so nothing to expand
+            json!({ "drawOrder": keys })
+        };
+        let mut read = |second: usize| {
+            let json = json!({ "a": keys(2048), "b": keys(second) });
+            read_animations(&json, &mut ir, SpineFamily::V3, &mut LoadReport::new())
+        };
+        read(2048).unwrap();
+        let err = read(2049).unwrap_err().to_string();
+        assert!(err.contains("draw-order keys"), "{err}");
     }
 }

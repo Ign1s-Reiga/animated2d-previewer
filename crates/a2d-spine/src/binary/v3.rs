@@ -28,8 +28,9 @@ use a2d_core::ir::spine::{
 use a2d_core::math::Bezier;
 use a2d_core::{BlendMode, DecodeError, Degradation, Interpolation, LoadReport, ModelKind, Rgba, Vec2};
 
+use super::StringTable;
 use crate::detect::SpineDetection;
-use crate::json::animation::draw_order_from_offsets;
+use crate::json::animation::{count_draw_order_key, draw_order_from_offsets};
 use crate::json::attachment::parse_vertices;
 use crate::reader::BinaryReader;
 
@@ -55,7 +56,7 @@ pub fn decode(
     let mut r = BinaryReader::new(bytes);
     let mut ir = SpineIr { atlas, ..Default::default() };
     let nonessential = read_header(&mut r, detection, &mut ir)?;
-    let strings = read_string_table(&mut r)?;
+    let strings = StringTable::read(&mut r)?;
     let mut ctx = Ctx { strings, nonessential, has_default_skin: true };
 
     read_bones(&mut r, &ctx, &mut ir, report)?;
@@ -69,29 +70,21 @@ pub fn decode(
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
 
-    crate::normalize::finish(&mut ir, report);
+    crate::normalize::finish(&mut ir, report)?;
     Ok(ir)
 }
 
 /// Decode-wide context: the string table and the editor-data flag.
 struct Ctx {
-    strings: Vec<Option<String>>,
+    strings: StringTable,
     nonessential: bool,
     /// False when the file's default skin is empty; the official runtimes then omit it from the skin list.
     has_default_skin: bool,
 }
 
 impl Ctx {
-    /// Resolves a one-based string-table reference; index 0 means `null`.
     fn string_ref(&self, r: &mut BinaryReader<'_>) -> Result<Option<String>, DecodeError> {
-        let index = r.varint()? as usize;
-        if index == 0 {
-            return Ok(None);
-        }
-        self.strings
-            .get(index - 1)
-            .cloned()
-            .ok_or_else(|| DecodeError::corrupt_at(format!("string reference {index} is out of range"), 0))
+        self.strings.resolve(r)
     }
 }
 
@@ -114,15 +107,6 @@ fn read_header(r: &mut BinaryReader<'_>, detection: &SpineDetection, ir: &mut Sp
         audio_path,
     };
     Ok(nonessential)
-}
-
-fn read_string_table(r: &mut BinaryReader<'_>) -> Result<Vec<Option<String>>, DecodeError> {
-    let n = r.count("string table")?;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        out.push(r.string_opt()?);
-    }
-    Ok(out)
 }
 
 fn read_bones(
@@ -672,9 +656,10 @@ fn read_animations(
 ) -> Result<(), DecodeError> {
     let n = r.count("animation")?;
     let mut animations = Vec::with_capacity(n);
+    let mut draw_order_entries = 0;
     for _ in 0..n {
         let name = r.string()?;
-        animations.push(read_animation(r, ctx, ir, name, report)?);
+        animations.push(read_animation(r, ctx, ir, name, &mut draw_order_entries, report)?);
     }
     ir.animations = animations;
     Ok(())
@@ -685,6 +670,7 @@ fn read_animation(
     ctx: &Ctx,
     ir: &SpineIr,
     name: String,
+    draw_order_entries: &mut usize,
     report: &mut LoadReport,
 ) -> Result<Animation, DecodeError> {
     let mut anim = Animation::new(name);
@@ -934,6 +920,7 @@ fn read_animation(
             let order = if moves.is_empty() {
                 None
             } else {
+                count_draw_order_key(draw_order_entries, ir.slots.len())?;
                 let resolved = draw_order_from_offsets(ir.slots.len(), &moves);
                 if resolved.is_none() {
                     report.warn(Degradation::ClampedValue {

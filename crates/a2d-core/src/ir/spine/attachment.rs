@@ -41,6 +41,14 @@ impl VertexData {
         }
     }
 
+    /// What posing walks: the vertices, plus every bone's pull on them.
+    pub fn posed_len(&self) -> usize {
+        match self {
+            VertexData::Rigid(v) => v.len(),
+            VertexData::Weighted(w) => w.vertex_count() + w.influences.len(),
+        }
+    }
+
     pub fn is_weighted(&self) -> bool {
         matches!(self, VertexData::Weighted(_))
     }

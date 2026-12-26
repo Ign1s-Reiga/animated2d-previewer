@@ -3,11 +3,53 @@
 pub mod v3;
 pub mod v4;
 
+use std::cell::Cell;
+
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::spine::SpineIr;
 use a2d_core::{DecodeError, LoadReport, ModelKind};
 
 use crate::detect::{SpineDetection, SpineFamily};
+use crate::reader::BinaryReader;
+
+/// The most text that references into the string table may copy, in bytes. The
+/// most in 555 real packages is about 98,000.
+const MAX_STRING_COPY: usize = 1 << 26;
+
+/// The strings a file stores once and refers to by number.
+struct StringTable {
+    strings: Vec<Option<String>>,
+    /// Bytes copied so far: a two-byte reference can copy a string of any size.
+    copied: Cell<usize>,
+}
+
+impl StringTable {
+    fn read(r: &mut BinaryReader<'_>) -> Result<StringTable, DecodeError> {
+        let n = r.count("string table")?;
+        let mut strings = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            strings.push(r.string_opt()?);
+        }
+        Ok(StringTable { strings, copied: Cell::new(0) })
+    }
+
+    /// Resolves a one-based reference; index 0 means `null`.
+    fn resolve(&self, r: &mut BinaryReader<'_>) -> Result<Option<String>, DecodeError> {
+        let index = r.varint()? as usize;
+        if index == 0 {
+            return Ok(None);
+        }
+        let fail = |message| DecodeError::corrupt_at(message, r.position() as u64);
+        let string = self.strings.get(index - 1).ok_or_else(|| {
+            fail(format!("string reference {index} is out of range ({} in the table)", self.strings.len()))
+        })?;
+        self.copied.set(self.copied.get().saturating_add(string.as_ref().map_or(0, String::len)));
+        if self.copied.get() > MAX_STRING_COPY {
+            return Err(fail(format!("string references copy more than {MAX_STRING_COPY} bytes")));
+        }
+        Ok(string.clone())
+    }
+}
 
 /// Decodes a binary skeleton using the decoder for its version family.
 pub fn decode(
@@ -163,7 +205,16 @@ pub(crate) mod tests {
         fixture_with(nonessential, write_idle_animation)
     }
 
-    fn fixture_with(nonessential: bool, animation: impl FnOnce(&mut SkelWriter)) -> Vec<u8> {
+    fn fixture_with(nonessential: bool, animation: impl Fn(&mut SkelWriter)) -> Vec<u8> {
+        fixture_sized(nonessential, 0, 1, animation)
+    }
+
+    fn fixture_sized(
+        nonessential: bool,
+        extra_slots: u32,
+        animations: u32,
+        animation: impl Fn(&mut SkelWriter),
+    ) -> Vec<u8> {
         let mut w = SkelWriter::new();
 
         // Header.
@@ -221,8 +272,8 @@ pub(crate) mod tests {
             w.u32(0);
         }
 
-        // Slots: body, clip.
-        w.varint(2);
+        // Slots: body, clip, then any extra ones.
+        w.varint(2 + extra_slots);
         w.string(Some("body"));
         w.varint(1); // bone: torso
         w.u32(0xff00_00ff); // colour
@@ -235,6 +286,9 @@ pub(crate) mod tests {
         w.u32(0xffff_ffff); // no dark colour
         w.string_ref(None);
         w.varint(0);
+        for _ in 0..extra_slots {
+            w.string(Some("extra")).varint(0).u32(0xffff_ffff).u32(0xffff_ffff).string_ref(None).varint(0);
+        }
 
         // IK constraint.
         w.varint(1);
@@ -329,9 +383,11 @@ pub(crate) mod tests {
         w.string(None); // no audio
 
         // Animations.
-        w.varint(1);
-        w.string(Some("idle"));
-        animation(&mut w);
+        w.varint(animations);
+        for _ in 0..animations {
+            w.string(Some("idle"));
+            animation(&mut w);
+        }
         w.finish()
     }
 
@@ -421,6 +477,41 @@ pub(crate) mod tests {
         let mut report = LoadReport::new();
         let ir = decode(&bytes, &detection, Atlas::default(), &mut report).expect("fixture should decode");
         (ir, report)
+    }
+
+    #[test]
+    fn string_references_past_the_limit_are_refused() {
+        let strings = vec![Some("x".repeat(MAX_STRING_COPY / 4)), None, Some("y".into())];
+        let table = StringTable { strings, copied: Cell::new(0) };
+        let resolve = |index: u8| table.resolve(&mut BinaryReader::new(&[index]));
+        for _ in 0..4 {
+            assert!(resolve(1).unwrap().is_some());
+        }
+        assert_eq!((resolve(0).unwrap(), resolve(2).unwrap()), (None, None), "nothing is copied");
+        let err = resolve(3).unwrap_err().to_string();
+        assert!(err.contains("string references copy"), "{err}");
+    }
+
+    #[test]
+    fn draw_order_keys_past_the_limit_are_refused_across_animations() {
+        // 4,096 slots and two animations of `keys` keys, each moving one slot.
+        let decode_keys = |keys: u32| {
+            let bytes = fixture_sized(false, 4094, 2, |w| {
+                for _ in 0..6 {
+                    w.varint(0);
+                }
+                w.varint(keys);
+                for _ in 0..keys {
+                    w.f32(0.0).varint(1).varint(0).varint_i32(0);
+                }
+                w.varint(0); // events
+            });
+            let detection = crate::detect::detect(&bytes).expect("fixture should be detected");
+            decode(&bytes, &detection, Atlas::default(), &mut LoadReport::new())
+        };
+        decode_keys(2048).unwrap();
+        let err = decode_keys(2049).unwrap_err().to_string();
+        assert!(err.contains("draw-order keys"), "{err}");
     }
 
     #[test]

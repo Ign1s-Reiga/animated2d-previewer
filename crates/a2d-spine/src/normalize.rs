@@ -7,15 +7,23 @@
 
 use a2d_core::ir::ids::AttachmentId;
 use a2d_core::ir::spine::{AttachmentKind, ScalarKey, SpineIr, DEFAULT_SKIN};
-use a2d_core::{Degradation, LoadReport};
+use a2d_core::{DecodeError, Degradation, LoadReport};
+
+/// The most mesh data that linked meshes may copy from their parents, in total.
+/// The largest of 555 real packages copies about 35,000.
+const MAX_LINKED_COPY: usize = 1 << 24;
 
 /// Resolves linked meshes and atlas regions, then rebuilds sorted invariants.
-pub fn finish(ir: &mut SpineIr, report: &mut LoadReport) {
+pub fn finish(ir: &mut SpineIr, report: &mut LoadReport) -> Result<(), DecodeError> {
     note_repeated_skin_names(ir, report);
     ir.rebuild_derived();
-    resolve_linked_meshes(ir, report);
+    resolve_linked_meshes(ir, report)?;
     resolve_regions(ir, report);
     ir.rebuild_derived();
+    match ir.frame_geometry_problem() {
+        Some(problem) => Err(DecodeError::corrupt(problem)),
+        None => Ok(()),
+    }
 }
 
 /// Notes skin names that repeat, once for all of them: each such skin is kept,
@@ -81,7 +89,7 @@ pub(crate) fn unwrap_rotate_keys(keys: &mut [ScalarKey]) {
 /// A linked mesh stores only its own colour, path and deform timelines; its
 /// vertices, UVs and triangles belong to the mesh it points at. Resolution runs
 /// in two passes so the source and destination borrows never overlap.
-fn resolve_linked_meshes(ir: &mut SpineIr, report: &mut LoadReport) {
+fn resolve_linked_meshes(ir: &mut SpineIr, report: &mut LoadReport) -> Result<(), DecodeError> {
     let mut jobs: Vec<(usize, Option<AttachmentId>)> = Vec::new();
     for (i, att) in ir.attachments.iter().enumerate() {
         let AttachmentKind::Mesh(m) = &att.kind else { continue };
@@ -97,6 +105,7 @@ fn resolve_linked_meshes(ir: &mut SpineIr, report: &mut LoadReport) {
         jobs.push((i, parent));
     }
 
+    let mut copied = 0usize;
     for (i, parent) in jobs {
         let Some(parent_id) = parent else {
             let name = ir.attachments[i].name.clone();
@@ -111,6 +120,13 @@ fn resolve_linked_meshes(ir: &mut SpineIr, report: &mut LoadReport) {
         // Take a copy rather than a borrow so the destination can be mutated.
         let source = match &ir.attachments[parent_id.index()].kind {
             AttachmentKind::Mesh(m) => {
+                let size = m.uvs.len() + m.triangles.len() + m.edges.len() + m.vertices.posed_len();
+                copied = copied.saturating_add(size);
+                if copied > MAX_LINKED_COPY {
+                    return Err(DecodeError::corrupt(format!(
+                        "linked meshes copy more than {MAX_LINKED_COPY} values from their parents"
+                    )));
+                }
                 Some((m.uvs.clone(), m.triangles.clone(), m.vertices.clone(), m.hull_length, m.edges.clone()))
             }
             _ => None,
@@ -131,6 +147,7 @@ fn resolve_linked_meshes(ir: &mut SpineIr, report: &mut LoadReport) {
             }
         }
     }
+    Ok(())
 }
 
 /// Binds every textured attachment to its atlas region.
@@ -169,7 +186,8 @@ mod tests {
     use a2d_core::ir::atlas::{Atlas, AtlasPage, AtlasRegion};
     use a2d_core::ir::ids::{AtlasPageId, BoneId, SkinId, SlotId};
     use a2d_core::ir::spine::{
-        Attachment, LinkedMesh, MeshAttachment, RegionAttachment, Skin, SkinEntry, Slot, VertexData,
+        Attachment, LinkedMesh, MeshAttachment, RegionAttachment, Skin, SkinEntry, Slot, VertexData, VertexInfluence,
+        WeightedVertices,
     };
     use a2d_core::Interpolation;
     use a2d_core::{Rgba, Vec2};
@@ -191,7 +209,7 @@ mod tests {
         let skins = ["default", "a", "a", "a", "b", "default", "b", "c"];
         let mut ir = SpineIr { skins: skins.iter().map(|n| Skin::new(*n)).collect(), ..Default::default() };
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert_eq!(ir.skins.len(), 8, "every skin is kept");
         let text = report.to_string();
         assert!(text.contains("3 repeated skin name(s) (\"a\", \"default\", \"b\")"), "{text}");
@@ -199,7 +217,7 @@ mod tests {
 
         let mut ir = SpineIr { skins: vec![Skin::new("default"), Skin::new("a")], ..Default::default() };
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert!(report.is_empty(), "{report}");
     }
 
@@ -333,7 +351,7 @@ mod tests {
             LinkedMesh { skin: None, slot: SlotId(0), parent: "body".into(), inherit_timelines: true, resolved: None };
         let mut ir = ir_with_link(link);
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
 
         assert_eq!(geometry(&ir, AttachmentId(1)), (2, 3, 2));
         match &ir.attachment(AttachmentId(1)).unwrap().kind {
@@ -358,7 +376,7 @@ mod tests {
         };
         let mut ir = ir_with_link(link);
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert_eq!(geometry(&ir, AttachmentId(1)), (2, 3, 2));
     }
 
@@ -373,7 +391,7 @@ mod tests {
         };
         let mut ir = ir_with_link(link);
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert_eq!(geometry(&ir, AttachmentId(1)), (0, 0, 0));
         assert!(report.to_string().contains("linked mesh parent"), "{report}");
     }
@@ -389,7 +407,7 @@ mod tests {
         };
         let mut ir = ir_with_link(link);
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert!(report.to_string().contains("linked mesh parent"), "{report}");
     }
 
@@ -399,9 +417,9 @@ mod tests {
             LinkedMesh { skin: None, slot: SlotId(0), parent: "body".into(), inherit_timelines: true, resolved: None };
         let mut ir = ir_with_link(link);
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         let snapshot = ir.clone();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert_eq!(ir, snapshot);
     }
 
@@ -448,7 +466,7 @@ mod tests {
             ..Default::default()
         };
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert!(ir.attachments[0].kind.region().is_some());
         assert!(report.is_empty(), "{report}");
     }
@@ -461,7 +479,7 @@ mod tests {
             ..Default::default()
         };
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert!(ir.attachments[0].kind.region().is_none());
         assert!(report.to_string().contains("not_in_atlas"), "{report}");
     }
@@ -470,7 +488,7 @@ mod tests {
     fn region_resolution_is_skipped_when_no_atlas_was_supplied() {
         let mut ir = SpineIr { attachments: vec![mesh("body", "body", None)], ..Default::default() };
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         // No atlas means no claim either way, so nothing is reported.
         assert!(report.is_empty(), "{report}");
     }
@@ -495,7 +513,7 @@ mod tests {
         };
         ir.skins[0].entries.push(SkinEntry { slot: SlotId(0), name: "body".into(), attachment: AttachmentId(0) });
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert!(report.to_string().contains("self-reference"), "{report}");
     }
 
@@ -505,7 +523,33 @@ mod tests {
             LinkedMesh { skin: None, slot: SlotId(0), parent: "body".into(), inherit_timelines: true, resolved: None };
         let mut ir = ir_with_link(link);
         let mut report = LoadReport::new();
-        finish(&mut ir, &mut report);
+        finish(&mut ir, &mut report).unwrap();
         assert_eq!(ir.resolve_attachment(SkinId(1), SlotId(0), "body"), Some(AttachmentId(1)));
+    }
+
+    /// One weighted parent of `each` copied values, and `links` linked to it.
+    fn many_links(links: usize, each: usize, edges: usize) -> SpineIr {
+        let link =
+            LinkedMesh { skin: None, slot: SlotId(0), parent: "body".into(), inherit_timelines: true, resolved: None };
+        let mut ir = ir_with_link(link);
+        if let AttachmentKind::Mesh(m) = &mut ir.attachments[0].kind {
+            let pull = VertexInfluence { bone: BoneId(0), position: Vec2::ZERO, weight: 1.0 };
+            m.vertices = VertexData::Weighted(WeightedVertices { offsets: vec![0, 1, 3], influences: vec![pull; 3] });
+            m.edges = vec![0; edges];
+            // 2 UVs, 2 vertices, 3 influences and 2 edges make up the rest.
+            m.triangles = vec![0; each - 9];
+        }
+        let linked = ir.attachments[1].clone();
+        ir.attachments.extend(std::iter::repeat_with(|| linked.clone()).take(links - 1));
+        ir
+    }
+
+    #[test]
+    fn linked_copies_past_the_limit_are_refused() {
+        // Sixteen copies of a sixteenth of the limit each.
+        let each = MAX_LINKED_COPY / 16;
+        finish(&mut many_links(16, each, 2), &mut LoadReport::new()).unwrap();
+        let err = finish(&mut many_links(16, each, 3), &mut LoadReport::new()).unwrap_err().to_string();
+        assert!(err.contains("linked meshes copy"), "{err}");
     }
 }

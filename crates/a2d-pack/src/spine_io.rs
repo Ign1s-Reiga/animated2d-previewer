@@ -53,6 +53,9 @@ pub fn read(r: &mut Reader<'_>) -> Result<SpineIr, DecodeError> {
     ir.check_handles()?;
     ir.rebuild_derived();
     validate_references(&ir)?;
+    if let Some(problem) = ir.frame_geometry_problem() {
+        return Err(DecodeError::corrupt(problem));
+    }
     Ok(ir)
 }
 

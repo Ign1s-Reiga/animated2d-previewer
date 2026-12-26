@@ -39,6 +39,10 @@ use crate::ir::ids::{
 };
 use crate::DecodeError;
 
+/// The most geometry that one frame may pose and draw. The largest of 555
+/// real packages holds about 96,000.
+pub const MAX_FRAME_GEOMETRY: usize = 1 << 20;
+
 /// A fully normalised Spine skeleton.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpineIr {
@@ -139,6 +143,49 @@ impl SpineIr {
             }
         }
         Ok(())
+    }
+
+    /// Why one frame cannot be drawn, if it cannot: more than
+    /// [`MAX_FRAME_GEOMETRY`]. Slots and draw-order keys repeat geometry the
+    /// file stores once, so a crafted file could ask for far more than it holds.
+    pub fn frame_geometry_problem(&self) -> Option<String> {
+        let size = |a: &Attachment| {
+            // Boxes and paths are never drawn, but each slot still poses its own.
+            let posed = a.kind.deformable_vertices().map_or(0, VertexData::posed_len);
+            let drawn = match &a.kind {
+                AttachmentKind::Region(_) => 10,
+                AttachmentKind::Mesh(m) => m.triangles.len(),
+                AttachmentKind::Clipping(c) => c.vertices.vertex_count().saturating_mul(3),
+                _ => 0,
+            };
+            posed.saturating_add(drawn)
+        };
+        let sizes: Vec<usize> = self.attachments.iter().map(size).collect();
+        // A slot shows one attachment at a time, so it counts its largest.
+        let mut largest = vec![0; self.slots.len()];
+        for entry in self.skins.iter().flat_map(|s| &s.entries) {
+            if let (Some(slot), Some(&n)) = (largest.get_mut(entry.slot.index()), sizes.get(entry.attachment.index())) {
+                *slot = n.max(*slot);
+            }
+        }
+        let every_slot = largest.iter().copied().fold(0, usize::saturating_add);
+        let total = self
+            .animations
+            .iter()
+            .flat_map(|a| &a.timelines)
+            .filter_map(|t| match t {
+                Timeline::DrawOrder { keys } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|k| k.order.as_ref())
+            .map(|order| {
+                order.iter().map(|s| largest.get(s.index()).copied().unwrap_or(0)).fold(0, usize::saturating_add)
+            })
+            .fold(every_slot, usize::max);
+        (total > MAX_FRAME_GEOMETRY).then(|| {
+            format!("one frame can hold {total} vertices, weights and indices, more than {MAX_FRAME_GEOMETRY}")
+        })
     }
 
     /// Restores every sorted-order invariant and rebuilds the constraint order.
@@ -276,5 +323,128 @@ mod tests {
         let mut model = ir();
         model.bones = (0..65_537).map(|i| Bone::new(format!("b{i}"), None)).collect();
         assert!(model.check_handles().unwrap_err().to_string().contains("65537 bones"));
+    }
+
+    /// A mesh with `triangles` indices and no vertices.
+    fn indices(triangles: usize) -> Attachment {
+        Attachment {
+            name: "m".into(),
+            kind: AttachmentKind::Mesh(MeshAttachment {
+                path: "m".into(),
+                region: None,
+                uvs: vec![],
+                triangles: vec![0; triangles],
+                vertices: VertexData::Rigid(vec![]),
+                hull_length: 0,
+                edges: vec![],
+                size: Vec2::ZERO,
+                color: crate::math::Rgba::WHITE,
+                linked_to: None,
+                sequence: None,
+            }),
+        }
+    }
+
+    /// One skin binding `attachments[a]` to slot `s` for each `(s, a)`.
+    fn bound(slots: usize, attachments: Vec<Attachment>, entries: &[(u16, u16)]) -> SpineIr {
+        let mut skin = Skin::new("default");
+        for &(s, a) in entries {
+            skin.entries.push(SkinEntry { slot: SlotId(s), name: format!("{a}"), attachment: AttachmentId(a.into()) });
+        }
+        SpineIr {
+            slots: (0..slots).map(|i| Slot::new(format!("s{i}"), BoneId(0))).collect(),
+            skins: vec![skin],
+            attachments,
+            ..Default::default()
+        }
+    }
+
+    fn with_order(mut ir: SpineIr, order: &[u16]) -> SpineIr {
+        let mut anim = Animation::new("a");
+        let order = order.iter().map(|&s| SlotId(s)).collect();
+        anim.timelines.push(Timeline::DrawOrder { keys: vec![DrawOrderKey { time: 0.0, order: Some(order) }] });
+        ir.animations.push(anim);
+        ir
+    }
+
+    #[test]
+    fn slots_sharing_a_mesh_each_count_it() {
+        let attachments = vec![indices(MAX_FRAME_GEOMETRY / 16), indices(1)];
+        let mut entries: Vec<(u16, u16)> = (0..16).map(|s| (s, 0)).collect();
+        assert_eq!(bound(17, attachments.clone(), &entries).frame_geometry_problem(), None);
+        entries.push((16, 1));
+        let problem = bound(17, attachments, &entries).frame_geometry_problem().unwrap();
+        assert!(problem.contains("1048577"), "{problem}");
+    }
+
+    #[test]
+    fn alternates_on_one_slot_count_once_at_the_largest() {
+        let mut ir = bound(1, vec![indices(MAX_FRAME_GEOMETRY), indices(5)], &[(0, 1), (0, 0), (0, 1)]);
+        ir.skins.push(ir.skins[0].clone());
+        assert_eq!(ir.frame_geometry_problem(), None);
+        ir.attachments[0] = indices(MAX_FRAME_GEOMETRY + 1);
+        assert!(ir.frame_geometry_problem().is_some());
+    }
+
+    #[test]
+    fn a_draw_order_counts_a_repeated_slot_every_time() {
+        let ir = bound(1, vec![indices(MAX_FRAME_GEOMETRY / 2)], &[(0, 0)]);
+        assert_eq!(with_order(ir.clone(), &[0, 0]).frame_geometry_problem(), None);
+        assert!(with_order(ir, &[0, 0, 0]).frame_geometry_problem().is_some());
+    }
+
+    #[test]
+    fn each_attachment_kind_counts_its_own_geometry() {
+        let square = || VertexData::Rigid(vec![Vec2::ZERO; 4]);
+        let pull = VertexInfluence { bone: BoneId(0), position: Vec2::ZERO, weight: 1.0 };
+        let weighted = || VertexData::Weighted(WeightedVertices { offsets: vec![0; 5], influences: vec![pull; 8] });
+        let white = crate::math::Rgba::WHITE;
+        let mesh = |vertices| {
+            let mut a = indices(6);
+            if let AttachmentKind::Mesh(m) = &mut a.kind {
+                m.vertices = vertices;
+            }
+            a.kind
+        };
+        let region = AttachmentKind::Region(RegionAttachment {
+            path: "r".into(),
+            region: None,
+            position: Vec2::ZERO,
+            rotation: 0.0,
+            scale: Vec2::ONE,
+            size: Vec2::ONE,
+            color: white,
+            sequence: None,
+        });
+        let clip = |vertices| AttachmentKind::Clipping(ClippingAttachment { end_slot: None, vertices, color: white });
+        let boxed = AttachmentKind::BoundingBox(BoundingBoxAttachment { vertices: square(), color: white });
+        let path = AttachmentKind::Path(PathAttachment {
+            closed: false,
+            constant_speed: false,
+            lengths: vec![],
+            vertices: square(),
+            color: white,
+        });
+        for (kind, size) in [
+            (mesh(weighted()), 18),
+            (mesh(square()), 10),
+            (region, 10),
+            (clip(square()), 16),
+            (clip(weighted()), 24),
+            (boxed, 4),
+            (path, 4),
+        ] {
+            let times = MAX_FRAME_GEOMETRY / size + 1;
+            let attachment = Attachment { name: "a".into(), kind };
+            let ir = with_order(bound(1, vec![attachment], &[(0, 0)]), &vec![0; times]);
+            let problem = ir.frame_geometry_problem().unwrap();
+            assert!(problem.contains(&format!("hold {} ", times * size)), "{size}: {problem}");
+        }
+    }
+
+    #[test]
+    fn dangling_handles_count_nothing_rather_than_panicking() {
+        let ir = bound(1, vec![indices(3)], &[(9, 0), (0, 9)]);
+        assert_eq!(with_order(ir, &[9]).frame_geometry_problem(), None);
     }
 }

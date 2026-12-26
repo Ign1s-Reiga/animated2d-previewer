@@ -73,6 +73,22 @@ fn render(gpu: &GpuContext, renderer: &mut Renderer, target: &OffscreenTarget, l
 }
 
 #[test]
+fn a_page_larger_than_the_device_takes_is_an_error_not_a_panic() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, _) = setup(&gpu);
+    let most = gpu.device.limits().max_texture_dimension_2d;
+    let mut upload = |w, h| {
+        let page = Rgba8Image::solid(w, h, [255; 4]);
+        renderer.textures_mut().upload(&gpu, "page", &page, false, SamplerConfig::default())
+    };
+    for (w, h) in [(most + 1, 1), (1, most + 1)] {
+        let e = upload(w, h).unwrap_err().to_string();
+        assert!(e.contains("larger than this GPU"), "{e}");
+    }
+    assert_eq!(upload(most, 1).expect("the largest side still fits"), TextureId(1), "a refused page takes no slot");
+}
+
+#[test]
 fn headless_contexts_share_one_device() {
     let (Some(a), Some(b)) = (gpu(), gpu()) else { return };
     assert!(std::sync::Arc::ptr_eq(&a.device, &b.device));
@@ -594,6 +610,41 @@ fn straight_and_premultiplied_pages_of_one_colour_draw_the_same_pixel() {
         let mesh = || full_quad(Rgba::WHITE, blend);
         assert_near(over_grey(&gpu, [255, 188, 0, 128], false, 0.25, mesh()), want, &format!("{blend:?} straight"));
         assert_near(over_grey(&gpu, [188, 138, 0, 128], true, 0.25, mesh()), want, &format!("{blend:?} premultiplied"));
+    }
+}
+
+#[test]
+fn one_renderer_draws_every_page_kind_under_every_clip() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    // The same half-transparent colour, stored both ways.
+    let pages = [([255, 188, 0, 128], false), ([188, 138, 0, 128], true)].map(|(texel, premultiplied)| {
+        let page = Rgba8Image::solid(1, 1, texel);
+        renderer
+            .textures_mut()
+            .upload(&gpu, "page", &page, premultiplied, SamplerConfig::default())
+            .expect("a 1x1 page should upload")
+    });
+    let mut list = RenderList::new();
+    let mask = textured(&mut list, &[(Vec2::ZERO, FULL, QUARTER)]);
+    // No clip, the mask, and the rest of the mask: 0.502 of 1, 0.251 and 0.749.
+    let clips = [(None, false, 128), (Some(mask), false, 32), (Some(mask), true, 96)];
+    let mut columns = Vec::new();
+    for (clipping_mask, clip_inverted, alpha) in clips {
+        for page in pages {
+            let x = columns.len() as f32 * 10.0;
+            let mut mesh = quad(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 64.0), Rgba::WHITE, BlendMode::Normal);
+            (mesh.texture, mesh.clipping_mask, mesh.clip_inverted) = (page, clipping_mask, clip_inverted);
+            list.push_mesh(mesh);
+            columns.push(alpha);
+        }
+    }
+    renderer.render(target.view(), target.format(), settings(), &list).expect("render should succeed");
+    let image = target.read_pixels(&gpu).expect("read-back should succeed");
+    for (i, alpha) in columns.into_iter().enumerate() {
+        let got = pixel(&image, i as u32 * 10 + 5, 32);
+        let near = got.iter().zip([255, 188, 0, alpha]).all(|(g, w)| g.abs_diff(w) <= 2);
+        assert!(near, "column {i}: got {got:?}, want alpha {alpha}");
     }
 }
 
