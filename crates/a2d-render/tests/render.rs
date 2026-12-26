@@ -612,3 +612,30 @@ fn straight_and_premultiplied_pages_of_one_colour_draw_the_same_pixel() {
         assert_near(over_grey(&gpu, [188, 138, 0, 128], true, 0.25, mesh()), want, &format!("{blend:?} premultiplied"));
     }
 }
+
+#[test]
+fn one_renderer_draws_straight_and_premultiplied_pages() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    // The same half-transparent colour, stored both ways.
+    for (texel, premultiplied) in [([255, 188, 0, 128], false), ([188, 138, 0, 128], true)] {
+        let page = Rgba8Image::solid(1, 1, texel);
+        renderer
+            .textures_mut()
+            .upload(&gpu, "page", &page, premultiplied, SamplerConfig::default())
+            .expect("a 1x1 page should upload");
+    }
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let mut list = RenderList::new();
+    for i in 0..2 {
+        let left = i as f32 * 32.0;
+        let mut mesh = quad(Vec2::new(left, 0.0), Vec2::new(left + 32.0, 64.0), Rgba::WHITE, BlendMode::Normal);
+        mesh.texture = TextureId(i);
+        list.push_mesh(mesh);
+    }
+    renderer.render(target.view(), target.format(), settings(), &list).expect("render should succeed");
+    let image = target.read_pixels(&gpu).expect("read-back should succeed");
+    for x in [16, 48] {
+        assert_near(pixel(&image, x, 32), [255, 188, 0, 128], &format!("page at {x}"));
+    }
+}
