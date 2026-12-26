@@ -527,6 +527,7 @@ impl Viewer {
             return Ok(());
         }
         self.renderer.textures_mut().clear();
+        self.uploaded = None; // no model's pages are there until all of these are
         let pages = &self.models[self.active].pages;
         for (name, image, premultiplied, sampler) in pages {
             match image {
@@ -1687,6 +1688,26 @@ mod tests {
             ViewerError::NoModels.to_string()
         });
         assert_eq!(err.unwrap(), "no models were loaded");
+    }
+
+    #[test]
+    fn switching_back_after_a_page_failed_to_upload_restores_the_model() {
+        let gpu = match GpuContext::headless() {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var("A2D_REQUIRE_GPU").is_ok() => panic!("no GPU adapter: {e}"),
+            Err(_) => return,
+        };
+        let too_wide = gpu.device.limits().max_texture_dimension_2d + 1;
+        let model = |width| {
+            let page = Rgba8Image::solid(width, 1, [255; 4]);
+            let pages = vec![("page".to_string(), Some(page), false, SamplerConfig::default())];
+            LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages, &mut LoadReport::new())
+        };
+        let mut viewer = Viewer::new(gpu, vec![model(1), model(too_wide)]).unwrap();
+        let pages = viewer.renderer.textures_mut().len();
+        assert!(viewer.set_active(1).is_err());
+        assert!(viewer.set_active(0).unwrap());
+        assert_eq!(viewer.renderer.textures_mut().len(), pages);
     }
 
     #[test]

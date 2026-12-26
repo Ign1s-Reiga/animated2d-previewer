@@ -79,6 +79,10 @@ impl Rgba8Image {
     }
 }
 
+/// The longest side a decoded page may have: the largest texture Direct3D 12
+/// takes.
+const MAX_PAGE_SIDE: u32 = 16_384;
+
 /// Decodes a PNG into RGBA8.
 ///
 /// Paletted, greyscale and 16-bit sources are all normalised up to 8-bit RGBA,
@@ -95,6 +99,11 @@ pub fn decode_png(bytes: &[u8], label: &str) -> Result<Rgba8Image, RenderError> 
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
 
     let mut reader = decoder.read_info().map_err(|e| fail(e.to_string()))?;
+    // The header alone sets the buffer's size, so check it before allocating.
+    let (width, height) = reader.info().size();
+    if width.max(height) > MAX_PAGE_SIDE {
+        return Err(fail(format!("{width}x{height} is larger than {MAX_PAGE_SIDE} pixels a side")));
+    }
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| fail("image dimensions overflow the addressable buffer size".into()))?;
@@ -311,6 +320,14 @@ impl TextureCache {
         sampler: SamplerConfig,
     ) -> Result<TextureId, RenderError> {
         image.validate(label)?;
+        // The device would panic instead of refusing.
+        let max_side = gpu.device.limits().max_texture_dimension_2d;
+        if image.width.max(image.height) > max_side {
+            return Err(RenderError::Texture {
+                label: label.to_string(),
+                message: format!("{}x{} is larger than this GPU's {max_side} pixels a side", image.width, image.height),
+            });
+        }
 
         let size = wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 };
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -433,6 +450,23 @@ mod tests {
             writer.write_image_data(&data).expect("image data should write");
         }
         out
+    }
+
+    #[test]
+    fn a_page_larger_than_any_texture_is_refused_before_it_is_decoded() {
+        let page = |w, h| decode_png(&png(w, h, png::ColorType::Grayscale), "page");
+        assert_eq!(page(MAX_PAGE_SIDE, 1).unwrap().width, MAX_PAGE_SIDE);
+        for (w, h) in [(MAX_PAGE_SIDE + 1, 1), (1, MAX_PAGE_SIDE + 1)] {
+            let e = page(w, h).unwrap_err().to_string();
+            assert!(e.contains(&format!("{w}x{h} is larger than 16384")), "{e}");
+        }
+        // Only a header: decoding it would first ask for 40 GB.
+        let mut huge = Vec::new();
+        let mut encoder = png::Encoder::new(&mut huge, 100_000, 100_000);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_chunk(png::chunk::IDAT, &[]).unwrap();
+        let e = decode_png(&huge, "page").unwrap_err().to_string();
+        assert!(e.contains("100000x100000 is larger"), "{e}");
     }
 
     #[test]
