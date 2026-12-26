@@ -73,6 +73,22 @@ fn render(gpu: &GpuContext, renderer: &mut Renderer, target: &OffscreenTarget, l
 }
 
 #[test]
+fn a_page_larger_than_the_device_takes_is_an_error_not_a_panic() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, _) = setup(&gpu);
+    let most = gpu.device.limits().max_texture_dimension_2d;
+    let mut upload = |w, h| {
+        let page = Rgba8Image::solid(w, h, [255; 4]);
+        renderer.textures_mut().upload(&gpu, "page", &page, false, SamplerConfig::default())
+    };
+    for (w, h) in [(most + 1, 1), (1, most + 1)] {
+        let e = upload(w, h).unwrap_err().to_string();
+        assert!(e.contains("larger than this GPU"), "{e}");
+    }
+    assert_eq!(upload(most, 1).expect("the largest side still fits"), TextureId(1), "a refused page takes no slot");
+}
+
+#[test]
 fn headless_contexts_share_one_device() {
     let (Some(a), Some(b)) = (gpu(), gpu()) else { return };
     assert!(std::sync::Arc::ptr_eq(&a.device, &b.device));
