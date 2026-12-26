@@ -1247,6 +1247,10 @@ fn read_deformers(
         )));
     }
 
+    if let Some(shape) = Deformer::shared_shape(&out) {
+        return Err(DecodeError::corrupt(format!("more than one deformer is {shape:?}")));
+    }
+
     // A cycle would hang every walk of the tree, so it is refused here rather
     // than guarded at every use.
     for i in 0..n {
@@ -3356,6 +3360,29 @@ pub(crate) mod tests {
         bytes[counts_at + count::WARP_DEFORMERS * 4] = 9;
         let err = Moc3::parse(&bytes).unwrap_err();
         assert!(err.to_string().contains("deformers"), "{err}");
+    }
+
+    #[test]
+    fn a_warp_two_deformers_share_is_refused() {
+        // Two warps and no rotation, so that the counts add up, with both
+        // deformers naming the first.
+        let mut bytes = Builder::new().build();
+        patch_u32(&mut bytes, section::COUNTS, count::WARP_DEFORMERS, 2);
+        patch_u32(&mut bytes, section::COUNTS, count::ROTATION_DEFORMERS, 0);
+        for (table, values) in [
+            (section::WARP_KEYFORM_BEGIN, [0u32, 3]),
+            (section::WARP_KEYFORM_COUNT, [3, 0]),
+            (section::WARP_GRID_POINTS, [4, 4]),
+            (section::WARP_DIVISIONS_A, [1, 1]),
+            (section::WARP_DIVISIONS_B, [1, 1]),
+            (section::DEFORMER_TYPE, [0, 0]),
+        ] {
+            let at = bytes.len() as u32;
+            bytes.extend(values.map(u32::to_le_bytes).concat());
+            bytes[0x40 + table * 4..][..4].copy_from_slice(&at.to_le_bytes());
+        }
+        let err = Moc3::parse(&bytes).unwrap_err();
+        assert!(err.to_string().contains("more than one deformer is Warp(0)"), "{err}");
     }
 
     #[test]
