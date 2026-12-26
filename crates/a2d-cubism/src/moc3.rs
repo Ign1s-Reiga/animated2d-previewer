@@ -544,6 +544,9 @@ impl Moc3 {
         };
         // Checked against the assembled model, so the package reader and this
         // share one rule.
+        if let Some(problem) = moc.model.mask_problem() {
+            return Err(DecodeError::corrupt(problem));
+        }
         if let Some(problem) = moc.model.part_parent_problem() {
             moc.model.part_parents.clear();
             moc.notes.push(format!("{NO_PART_PARENTS}: {problem}"));
@@ -819,8 +822,10 @@ fn read_drawables(
     let mask_list = {
         let closes = mask_begin.len() == n
             && mask_count.len() == n
-            && (0..n - 1).all(|i| mask_begin[i] + mask_count[i] == mask_begin[i + 1])
-            && mask_begin[n - 1] + mask_count[n - 1] == declared_masks;
+            && (0..n).all(|i| {
+                let next = mask_begin.get(i + 1).copied().unwrap_or(declared_masks);
+                mask_begin[i].checked_add(mask_count[i]) == Some(next)
+            });
         if !closes {
             Vec::new()
         } else {
@@ -837,6 +842,10 @@ fn read_drawables(
             }
         }
     };
+
+    if declared_masks > 0 && mask_list.is_empty() {
+        notes.push("the clipping masks cannot be read, so nothing is clipped".to_string());
+    }
 
     // Coordinates are `x, y` pairs, so a vertex costs two floats.
     let mut expect_vertex = 0u64;
@@ -1231,13 +1240,7 @@ fn read_deformers(
             }
             other => return Err(DecodeError::corrupt(format!("deformer {i} declares type {other}"))),
         };
-        let parent = if parent[i] == u32::MAX {
-            None
-        } else if (parent[i] as usize) < n {
-            Some(parent[i])
-        } else {
-            return Err(DecodeError::corrupt(format!("deformer {i} names parent {} of {n}", parent[i])));
-        };
+        let parent = (parent[i] != u32::MAX).then_some(parent[i]);
         out.push(Deformer { id: ids.get(i).cloned().unwrap_or_default(), parent, kind });
     }
     if warps != counts.warp_deformers as usize || rotations != counts.rotation_deformers as usize {
@@ -1247,22 +1250,8 @@ fn read_deformers(
         )));
     }
 
-    if let Some(shape) = Deformer::shared_shape(&out) {
-        return Err(DecodeError::corrupt(format!("more than one deformer is {shape:?}")));
-    }
-
-    // A cycle would hang every walk of the tree, so it is refused here rather
-    // than guarded at every use.
-    for i in 0..n {
-        let mut steps = 0usize;
-        let mut at = out[i].parent;
-        while let Some(p) = at {
-            steps += 1;
-            if steps > n {
-                return Err(DecodeError::corrupt(format!("the deformer tree has a cycle through {i}")));
-            }
-            at = out[p as usize].parent;
-        }
+    if let Some(problem) = Deformer::tree_problem(&out) {
+        return Err(DecodeError::corrupt(problem));
     }
     Ok(out)
 }
@@ -2754,6 +2743,35 @@ pub(crate) mod tests {
         assert_eq!(moc.drawables[1].blend_mode(), a2d_core::BlendMode::Multiply);
     }
 
+    #[test]
+    fn mask_ranges_that_close_only_by_overflowing_are_reported_and_not_believed() {
+        // The second range runs from 2 past 32 bits to the third's 0. The other
+        // two would each take the whole list.
+        let mut bytes = Builder::new().masked().drawables(3).build();
+        for (i, (begin, count)) in [(0, 2), (2, u32::MAX - 1), (0, 2)].into_iter().enumerate() {
+            patch_u32(&mut bytes, section::DRAWABLE_MASK_BEGIN, i, begin);
+            patch_u32(&mut bytes, section::DRAWABLE_MASK_COUNT, i, count);
+        }
+        let moc = Moc3::parse(&bytes).expect("should parse");
+        assert!(moc.drawables.iter().all(|d| d.masks.is_empty()));
+        assert!(moc.notes.iter().any(|n| n.contains("clipping masks")), "{:?}", moc.notes);
+    }
+
+    #[test]
+    fn clipping_masks_far_larger_than_the_file_are_refused() {
+        // The second drawable names the first one's mesh, six vertices and
+        // indices, over and over.
+        let mut bytes = Builder::new().masked().build();
+        let times = (a2d_core::ir::cubism::MAX_MASK_GEOMETRY / 6 + 1) as u32;
+        patch_u32(&mut bytes, section::DRAWABLE_MASK_COUNT, 1, times);
+        patch_u32(&mut bytes, section::COUNTS, count::DRAWABLE_MASKS, times);
+        let at = bytes.len() as u32;
+        bytes.resize(bytes.len() + times as usize * 4, 0);
+        bytes[0x40 + section::DRAWABLE_MASKS * 4..][..4].copy_from_slice(&at.to_le_bytes());
+        let err = Moc3::parse(&bytes).unwrap_err();
+        assert!(err.to_string().contains("the clipping masks hold"), "{err}");
+    }
+
     /// Parses a three-drawable model with the given group shape.
     fn with_shape(objects: &[(u32, u32, u32)], groups: &[(u32, u32)]) -> Moc3 {
         Moc3::parse(&Builder::new().drawables(3).group_shape(objects, groups).build()).expect("fixture")
@@ -3431,11 +3449,15 @@ pub(crate) mod tests {
             ("two axis", Builder::new().two_axis().build()),
             ("glued", Builder::new().glued(&[1.0; 3]).build()),
             ("repeating", Builder::new().repeating(&[1]).build()),
+            ("masked", Builder::new().masked().build()),
         ];
         for (name, bytes) in variants {
             assert!(Moc3::parse(&bytes).is_ok(), "{name}: baseline must parse");
             a2d_core::sweep::sweep(&format!("moc3 {name}"), &bytes, |b| {
-                let _ = Moc3::parse(b).map(|moc| crate::CubismEval::pose(&*moc, &[]));
+                let _ = Moc3::parse(b).map(|moc| {
+                    let pose = crate::CubismEval::pose(&*moc, &[]);
+                    crate::CubismEmit::emit(&*moc, &pose, &mut a2d_core::RenderList::new());
+                });
             });
         }
     }

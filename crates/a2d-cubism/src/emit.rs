@@ -4,6 +4,8 @@
 //! coordinates and a draw order; `a2d-render` draws them, exactly as it draws
 //! the Spine side, and never learns which of the two it is looking at.
 
+use std::collections::HashMap;
+
 use a2d_core::{MaskId, RenderList, Rgba, TextureId, Vec2};
 
 use crate::eval::Pose;
@@ -151,7 +153,7 @@ impl CubismEmit for CubismIr {
 
         // Masks are shared: a face's worth of drawables usually clip to the
         // same one or two meshes, so identical lists are registered once.
-        let mut masks: Vec<(Vec<u32>, MaskId)> = Vec::new();
+        let mut masks: HashMap<&[u32], Option<MaskId>> = HashMap::new();
 
         for (z, index) in order.into_iter().enumerate() {
             let Some(drawable) = self.drawables.get(index) else { continue };
@@ -172,33 +174,24 @@ impl CubismEmit for CubismIr {
             let clip = if drawable.masks.is_empty() {
                 None
             } else {
-                match masks.iter().find(|(list, _)| *list == drawable.masks) {
-                    Some((_, id)) => Some(*id),
-                    None => {
-                        let mut shape = out.take_mask();
-                        for source in &drawable.masks {
-                            let at = *source as usize;
-                            let (Some(points), Some(mask)) = (pose.drawables.get(at), self.drawables.get(at)) else {
-                                continue;
-                            };
-                            if points.len() != mask.uvs.len() {
-                                continue;
-                            }
-                            let corners: Vec<Vec2> =
-                                points.iter().map(|(x, y)| Vec2::new(*x * scale.x, *y * scale.y)).collect();
-                            shape.push_mesh(&corners, &mask.indices);
+                *masks.entry(&drawable.masks).or_insert_with(|| {
+                    let mut shape = out.take_mask();
+                    for source in &drawable.masks {
+                        let at = *source as usize;
+                        let (Some(points), Some(mask)) = (pose.drawables.get(at), self.drawables.get(at)) else {
+                            continue;
+                        };
+                        if points.len() != mask.uvs.len() {
+                            continue;
                         }
-                        // An empty shape would clip everything away, so a mask
-                        // that produced no triangles is treated as no mask.
-                        if shape.indices.len() < 3 {
-                            None
-                        } else {
-                            let id = out.push_mask_shape(shape);
-                            masks.push((drawable.masks.clone(), id));
-                            Some(id)
-                        }
+                        let corners: Vec<Vec2> =
+                            points.iter().map(|(x, y)| Vec2::new(*x * scale.x, *y * scale.y)).collect();
+                        shape.push_mesh(&corners, &mask.indices);
                     }
-                }
+                    // An empty shape would clip everything away, so a mask
+                    // that produced no triangles is treated as no mask.
+                    (shape.indices.len() >= 3).then(|| out.push_mask_shape(shape))
+                })
             };
 
             let mut mesh = out.take_mesh();
@@ -416,6 +409,22 @@ mod tests {
         // The mask carries the masking drawable's own triangles, not a bounding box.
         let mask = list.mask(clipped[0].clipping_mask.expect("present")).expect("registered");
         assert_eq!(mask.indices.len(), moc.drawables[0].indices.len());
+    }
+
+    #[test]
+    fn drawables_with_the_same_mask_list_share_one_clip() {
+        let moc = Moc3::parse(&crate::moc3::tests::Builder::new().drawables(4).build()).expect("should parse");
+        let mut ir = (*moc).clone();
+        for (drawable, masks) in [(1, vec![0]), (2, vec![0, 3]), (3, vec![0])] {
+            ir.drawables[drawable].masks = masks;
+        }
+        let mut list = RenderList::new();
+        ir.emit(&ir.pose(&[]), &mut list);
+        // Painted in the fixture's order: 1, 2, 3, 0.
+        let clips: Vec<_> = list.meshes().iter().map(|m| m.clipping_mask).collect();
+        assert_eq!(clips, [Some(MaskId(0)), Some(MaskId(1)), Some(MaskId(0)), None]);
+        let triangles: Vec<_> = list.masks().iter().map(|m| m.indices.len() / 3).collect();
+        assert_eq!(triangles, [1, 2]);
     }
 
     #[test]

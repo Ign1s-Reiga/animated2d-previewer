@@ -768,6 +768,33 @@ fn validate_drawable_parts(ir: &CubismIr) -> Result<(), DecodeError> {
     Ok(())
 }
 
+/// Blending visits every keyform an element's parameters imply, at every point
+/// of its mesh. All of that together must fit what is stored, or a crafted
+/// package could ask for far more work than its size. In a decoded MOC3 it does:
+/// each of those keyforms has its own coordinates.
+fn validate_blend_work(ir: &CubismIr) -> Result<(), DecodeError> {
+    let grids = ir.keyform_grids();
+    let warps = ir.warp_deformers.iter().map(|w| (w.keyform_binding, w.point_count as usize));
+    let drawables = ir.drawables.iter().map(|d| (d.keyform_binding, d.vertex_count()));
+    let rotations = ir.rotation_deformers.iter().map(|r| (r.keyform_binding, 0));
+    let glues = ir.glues.iter().map(|g| (g.keyform_binding, 0));
+    let (mut keyforms, mut floats) = (0usize, 0usize);
+    for (binding, points) in warps.chain(drawables).chain(rotations).chain(glues) {
+        let grid = grids.get(binding as usize).copied().unwrap_or(1);
+        keyforms = keyforms.saturating_add(grid);
+        floats = floats.saturating_add(grid.saturating_mul(points).saturating_mul(2));
+    }
+    let stored = &ir.keyforms;
+    let tables = stored.warp_offsets.len() + stored.drawable_offsets.len();
+    let other = ir.rotation_keyforms.len() + ir.glue_intensities.len();
+    if floats > stored.positions.len() || keyforms > stored.positions.len() + tables + other {
+        return Err(DecodeError::corrupt(format!(
+            "the parameters imply {keyforms} keyforms with {floats} coordinates, more than the package stores"
+        )));
+    }
+    Ok(())
+}
+
 /// Rejects indices that point outside the table they name.
 fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
     let out_of_range = |what: &str, index: usize, len: usize| DecodeError::corrupt(format!("{what} {index} of {len}"));
@@ -810,11 +837,6 @@ fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
     }
 
     for d in &ir.deformers {
-        if let Some(parent) = d.parent {
-            if parent as usize >= ir.deformers.len() {
-                return Err(out_of_range("deformer parent", parent as usize, ir.deformers.len()));
-            }
-        }
         match d.kind {
             DeformerKind::Warp(w) if w as usize >= ir.warp_deformers.len() => {
                 return Err(out_of_range("warp deformer", w as usize, ir.warp_deformers.len()))
@@ -826,18 +848,10 @@ fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
         }
     }
 
-    if let Some(shape) = Deformer::shared_shape(&ir.deformers) {
-        return Err(DecodeError::corrupt(format!("more than one deformer is {shape:?}")));
+    if let Some(problem) = Deformer::tree_problem(&ir.deformers).or_else(|| ir.mask_problem()) {
+        return Err(DecodeError::corrupt(problem));
     }
-
-    // Posing allocates every grid, and a grid has at least one keyform of its own.
-    let points: u64 = ir.warp_deformers.iter().map(|w| u64::from(w.point_count)).sum();
-    if points * 2 > ir.keyforms.positions.len() as u64 {
-        return Err(DecodeError::corrupt(format!(
-            "the warp grids have {points} points, more than the {} stored coordinates hold",
-            ir.keyforms.positions.len()
-        )));
-    }
+    validate_blend_work(ir)?;
 
     for b in &ir.parameter_bindings {
         if b.parameter as usize >= ir.parameters.len() {
@@ -1155,6 +1169,9 @@ fn write_parameter_binding(w: &mut Writer, b: &ParameterBinding) {
 fn read_parameter_binding(r: &mut Reader<'_>) -> Result<ParameterBinding, DecodeError> {
     let b = ParameterBinding { parameter: r.u32()?, keys: r.f32_seq()? };
     // Keys are a lookup axis, so they have to be usable as one.
+    if b.keys.is_empty() {
+        return Err(DecodeError::corrupt(format!("the binding of parameter {} has no keys", b.parameter)));
+    }
     if b.keys.windows(2).any(|w| w[0] >= w[1] || !w[0].is_finite()) {
         return Err(DecodeError::corrupt(format!("parameter binding keys are not strictly increasing: {:?}", b.keys)));
     }
@@ -1260,6 +1277,70 @@ mod tests {
             let bytes = Package::from_cubism(ir, "test", "x").encode_model().unwrap();
             assert!(Package::decode_model(&bytes).is_err(), "{divisions} divisions, {points} points");
         }
+    }
+
+    /// Changes the model, and says why its package cannot be read.
+    fn refusal(change: impl Fn(&mut CubismIr)) -> String {
+        let mut ir = with_glue();
+        change(&mut ir);
+        let bytes = Package::from_cubism(ir, "test", "x").encode_model().expect("writes");
+        Package::decode_model(&bytes).expect_err("should be refused").to_string()
+    }
+
+    #[test]
+    fn a_deformer_that_is_its_own_ancestor_is_refused() {
+        let why = refusal(|ir| ir.deformers[0].parent = Some(1));
+        assert!(why.contains("deformer 0 is its own ancestor"), "{why}");
+    }
+
+    #[test]
+    fn clipping_masks_far_larger_than_the_package_are_refused() {
+        let why = refusal(|ir| ir.drawables[1].masks = vec![0; MAX_MASK_GEOMETRY / 6 + 1]);
+        assert!(why.contains("the clipping masks hold"), "{why}");
+    }
+
+    #[test]
+    fn blending_far_more_than_the_package_stores_is_refused() {
+        // Sixteen axes of two keys each, a grid of 65,536.
+        let wide = |ir: &mut CubismIr| {
+            ir.keyform_bindings.push(KeyformBinding { axes: vec![1; 16] });
+            ir.keyform_bindings.len() as u32 - 1
+        };
+        type Change = fn(&mut CubismIr, u32);
+        let elements: [(&str, Change); 5] = [
+            ("a warp", |ir, wide| ir.warp_deformers[0].keyform_binding = wide),
+            ("a drawable", |ir, wide| ir.drawables[0].keyform_binding = wide),
+            ("an empty drawable", |ir, wide| {
+                ir.drawables[1].masks.clear();
+                ir.glues[0].pairs.clear();
+                (ir.drawables[0].uvs, ir.drawables[0].indices) = (vec![], vec![]);
+                ir.drawables[0].keyform_binding = wide;
+            }),
+            ("a rotation", |ir, wide| ir.rotation_deformers[0].keyform_binding = wide),
+            ("a glue", |ir, wide| {
+                ir.glues[0].keyform_binding = wide;
+                ir.glues[0].keyform_count = 65_536;
+                // Its own keyforms are stored; a second glue shares them.
+                ir.glue_intensities = vec![1.0; 65_536];
+                ir.glue_ids.push("Glue2".into());
+                ir.glues.push(ir.glues[0].clone());
+            }),
+        ];
+        for (what, change) in elements {
+            let why = refusal(|ir| {
+                let binding = wide(ir);
+                change(ir, binding);
+            });
+            assert!(why.contains("more than the package stores"), "{what}: {why}");
+        }
+        // A parameter without keys would hide the sixteen from that count.
+        let why = refusal(|ir| {
+            ir.parameter_bindings.push(ParameterBinding { parameter: 0, keys: vec![] });
+            let binding = wide(ir);
+            ir.keyform_bindings[binding as usize].axes.push(2);
+            ir.rotation_deformers[0].keyform_binding = binding;
+        });
+        assert!(why.contains("the binding of parameter 0 has no keys"), "{why}");
     }
 
     #[test]

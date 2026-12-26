@@ -166,8 +166,9 @@ impl Renderer {
             ..Default::default()
         };
 
+        self.upload_geometry()?;
+        // Only once the frame is sure to be submitted: a write waits for that.
         self.gpu.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&settings.camera.transform(viewport)));
-        self.upload_geometry();
         self.ensure_depth(viewport);
 
         let depth_view = match &self.depth {
@@ -291,15 +292,14 @@ impl Renderer {
         }
     }
 
-    fn upload_geometry(&mut self) {
+    fn upload_geometry(&mut self) -> Result<(), RenderError> {
+        let max_bytes = self.gpu.device.limits().max_buffer_size;
         if self.geometry.vertices.len() > self.vertex_capacity {
-            // Doubling keeps reallocation amortised as a model's mesh count
-            // settles, rather than growing once per frame.
-            self.vertex_capacity = self.geometry.vertices.len().next_power_of_two();
+            self.vertex_capacity = grown(self.geometry.vertices.len(), std::mem::size_of::<Vertex>(), max_bytes)?;
             self.vertices = new_vertex_buffer(&self.gpu, self.vertex_capacity);
         }
         if self.geometry.indices.len() > self.index_capacity {
-            self.index_capacity = self.geometry.indices.len().next_power_of_two();
+            self.index_capacity = grown(self.geometry.indices.len(), std::mem::size_of::<u32>(), max_bytes)?;
             self.indices = new_index_buffer(&self.gpu, self.index_capacity);
         }
         if !self.geometry.vertices.is_empty() {
@@ -308,7 +308,21 @@ impl Renderer {
         if !self.geometry.indices.is_empty() {
             self.gpu.queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(&self.geometry.indices));
         }
+        Ok(())
     }
+}
+
+/// The capacity to give a buffer that must hold `len` items. Doubling keeps
+/// reallocation amortised as a model's mesh count settles, rather than growing
+/// once per frame. Asking the device for more than it allows would panic.
+fn grown(len: usize, item_bytes: usize, max_bytes: u64) -> Result<usize, RenderError> {
+    let most = usize::try_from(max_bytes).unwrap_or(usize::MAX) / item_bytes;
+    if len > most {
+        return Err(RenderError::Unsupported(format!(
+            "a frame's geometry needs a larger buffer than the GPU's {max_bytes} bytes"
+        )));
+    }
+    Ok(len.next_power_of_two().min(most))
 }
 
 /// A contiguous span of batches sharing one clipping mask.
@@ -380,6 +394,14 @@ mod tests {
         let mut geometry = FrameGeometry::default();
         batch::build(&list, &mut geometry);
         geometry
+    }
+
+    #[test]
+    fn a_buffer_grows_by_doubling_up_to_what_the_device_allows() {
+        assert_eq!(grown(1025, 48, 1 << 28).unwrap(), 2048);
+        // Doubling 2^22 vertices would pass 256 MiB; as many as fit still do.
+        assert_eq!(grown((1 << 22) + 1, 48, 1 << 28).unwrap(), 5_592_405);
+        assert!(grown(5_592_406, 48, 1 << 28).is_err());
     }
 
     #[test]

@@ -17,6 +17,8 @@
 //! the space of whatever deforms it. Evaluating that is `a2d-cubism`'s job;
 //! this module is the data it works from.
 
+use std::collections::HashSet;
+
 use crate::{BlendMode, Handover};
 
 /// How many of each element the model declares.
@@ -189,13 +191,44 @@ pub struct Deformer {
 }
 
 impl Deformer {
-    /// The first warp or rotation that a second one of `deformers` names too.
-    /// The readers refuse that: posing works out a grid per deformer, so a
-    /// crafted file could ask for far more of them than it stores.
-    pub fn shared_shape(deformers: &[Deformer]) -> Option<DeformerKind> {
-        let mut seen = std::collections::HashSet::new();
-        deformers.iter().map(|d| d.kind).find(|kind| !seen.insert(*kind))
+    /// Why `deformers` cannot be posed, if they cannot: a parent out of range, a
+    /// cycle, or a warp or rotation that two of them name. Posing works out a
+    /// grid per deformer, so a crafted file could otherwise ask for far more of
+    /// them than it stores.
+    pub fn tree_problem(deformers: &[Deformer]) -> Option<String> {
+        let mut seen = HashSet::new();
+        if let Some(d) = deformers.iter().find(|d| !seen.insert(d.kind)) {
+            return Some(format!("more than one deformer is {:?}", d.kind));
+        }
+        parent_problem("deformer", &deformers.iter().map(|d| d.parent).collect::<Vec<_>>())
     }
+}
+
+/// Why following `parents` from some element does not end at a root, if so: a
+/// parent out of range or a cycle.
+fn parent_problem(what: &str, parents: &[Option<u32>]) -> Option<String> {
+    // 0 unvisited, 1 on the path being walked, 2 known to reach a root.
+    let mut state = vec![0u8; parents.len()];
+    let mut path = Vec::new();
+    for start in 0..parents.len() {
+        let mut at = Some(start);
+        while let Some(i) = at {
+            match state.get(i) {
+                None => return Some(format!("a {what} names parent {i} of {}", parents.len())),
+                Some(1) => return Some(format!("{what} {i} is its own ancestor")),
+                Some(2) => break,
+                Some(_) => {
+                    state[i] = 1;
+                    path.push(i);
+                    at = parents[i].map(|p| p as usize);
+                }
+            }
+        }
+        for i in path.drain(..) {
+            state[i] = 2;
+        }
+    }
+    None
 }
 
 /// A rotation deformer: a rigid frame driven by its keyforms.
@@ -436,6 +469,10 @@ pub struct CubismIr {
 /// How many parameters of one keyform binding are blended at once; see
 /// [`CubismIr::blend_degradations`].
 pub const MAX_BLEND_AXES: usize = 16;
+
+/// The most vertices and indices that the masks of all a model's drawables may
+/// hold together. The largest of eight real models holds about 14,000.
+pub const MAX_MASK_GEOMETRY: usize = 1 << 20;
 
 /// One draw-order group: its objects in list order, which settles ties (the
 /// earlier one is painted first).
@@ -895,6 +932,25 @@ impl CubismIr {
         ))]
     }
 
+    /// How many keyforms each of [`CubismIr::keyform_bindings`] implies: the
+    /// product of its parameters' key counts. Worked out once per binding,
+    /// because many elements can share one with a great many axes.
+    pub fn keyform_grids(&self) -> Vec<usize> {
+        let keys = |axis: &u32| self.parameter_bindings.get(*axis as usize).map_or(0, |p| p.keys.len());
+        self.keyform_bindings.iter().map(|b| b.axes.iter().map(keys).fold(1, usize::saturating_mul)).collect()
+    }
+
+    /// Why the clipping masks cannot be drawn, if they cannot: more than
+    /// [`MAX_MASK_GEOMETRY`]. The meshes a list names are drawn again for each
+    /// drawable they clip, so a crafted file could otherwise ask for far more
+    /// than it stores.
+    pub fn mask_problem(&self) -> Option<String> {
+        let size = |i: &u32| self.drawables.get(*i as usize).map_or(0, |d| d.vertex_count() + d.indices.len());
+        let total = self.drawables.iter().flat_map(|d| &d.masks).map(size).fold(0, usize::saturating_add);
+        (total > MAX_MASK_GEOMETRY)
+            .then(|| format!("the clipping masks hold {total} vertices and indices, more than {MAX_MASK_GEOMETRY}"))
+    }
+
     /// The first reason [`CubismIr::draw_groups`] cannot be painted from, or
     /// `None` when it can (an empty list is the flat case). Every drawable must
     /// be listed exactly once, every group but the root opened exactly once and
@@ -906,16 +962,7 @@ impl CubismIr {
         }
         let mut listed = vec![false; drawables];
         let mut opened = vec![false; groups];
-        // Once per binding: many groups can share one with a great many axes.
-        let grids: Vec<usize> = self
-            .keyform_bindings
-            .iter()
-            .map(|b| {
-                b.axes.iter().fold(1usize, |n, axis| {
-                    n.saturating_mul(self.parameter_bindings.get(*axis as usize).map_or(0, |p| p.keys.len()))
-                })
-            })
-            .collect();
+        let grids = self.keyform_grids();
         for object in self.draw_groups.iter().flat_map(|g| &g.objects) {
             match object {
                 DrawOrderObject::Drawable(i) => match listed.get_mut(*i as usize) {
@@ -987,28 +1034,7 @@ impl CubismIr {
         if parents.len() != parts {
             return Some(format!("{} part parents for {parts} parts", parents.len()));
         }
-        // 0 unvisited, 1 on the path being walked, 2 known to reach a root.
-        let mut state = vec![0u8; parts];
-        let mut path = Vec::new();
-        for start in 0..parts {
-            let mut at = Some(start);
-            while let Some(i) = at {
-                match state.get(i) {
-                    None => return Some(format!("a part names parent {i} of {parts}")),
-                    Some(1) => return Some(format!("part {i} is its own ancestor")),
-                    Some(2) => break,
-                    Some(_) => {
-                        state[i] = 1;
-                        path.push(i);
-                        at = parents[i].map(|p| p as usize);
-                    }
-                }
-            }
-            for i in path.drain(..) {
-                state[i] = 2;
-            }
-        }
-        None
+        parent_problem("part", parents)
     }
 
     /// The index of the part a part curve with this target drives.
@@ -1189,16 +1215,47 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_two_deformers_name_is_found() {
-        let named = |kinds: &[DeformerKind]| {
-            let deformers: Vec<_> =
-                kinds.iter().map(|kind| Deformer { id: String::new(), parent: None, kind: *kind }).collect();
-            Deformer::shared_shape(&deformers)
+    fn a_deformer_tree_has_a_shape_each_and_ends_at_a_root() {
+        let problem = |deformers: &[(DeformerKind, Option<u32>)]| {
+            let deformers: Vec<_> = deformers
+                .iter()
+                .map(|(kind, parent)| Deformer { id: String::new(), parent: *parent, kind: *kind })
+                .collect();
+            Deformer::tree_problem(&deformers).unwrap_or_default()
         };
         let (warp, rotation) = (DeformerKind::Warp, DeformerKind::Rotation);
-        assert_eq!(named(&[warp(0), rotation(0), warp(1), rotation(1)]), None);
-        assert_eq!(named(&[warp(0), rotation(0), warp(1), warp(0)]), Some(warp(0)));
-        assert_eq!(named(&[rotation(1), warp(1), rotation(1)]), Some(rotation(1)));
+        assert_eq!(problem(&[(warp(0), Some(2)), (rotation(0), None), (warp(1), Some(1)), (rotation(1), Some(2))]), "");
+        assert_eq!(problem(&[(warp(0), None), (warp(1), None), (warp(0), None)]), "more than one deformer is Warp(0)");
+        assert_eq!(
+            problem(&[(rotation(1), None), (warp(1), None), (rotation(1), None)]),
+            "more than one deformer is Rotation(1)"
+        );
+        assert_eq!(problem(&[(warp(0), None), (warp(1), Some(2))]), "a deformer names parent 2 of 2");
+        assert_eq!(problem(&[(warp(0), None), (warp(1), Some(1))]), "deformer 1 is its own ancestor");
+        assert_eq!(problem(&[(warp(0), Some(1)), (warp(1), Some(0))]), "deformer 0 is its own ancestor");
+    }
+
+    #[test]
+    fn mask_geometry_is_counted_for_every_drawable_it_clips() {
+        let mesh = |masks: &[u32]| Drawable {
+            uvs: vec![(0.0, 0.0); 3],
+            indices: vec![0; MAX_MASK_GEOMETRY / 2 - 3],
+            masks: masks.to_vec(),
+            id: String::new(),
+            parent_deformer: None,
+            keyform_begin: 0,
+            keyform_count: 0,
+            keyform_binding: 0,
+            flags: 0,
+            part: None,
+            texture: 0,
+        };
+        let problem = |masks: &[&[u32]]| {
+            CubismIr { drawables: masks.iter().map(|m| mesh(m)).collect(), ..CubismIr::default() }.mask_problem()
+        };
+        assert_eq!(problem(&[&[1], &[], &[0]]), None);
+        assert!(problem(&[&[1], &[], &[0], &[0]]).is_some());
+        assert!(problem(&[&[], &[0, 0, 0]]).is_some());
     }
 
     #[test]
