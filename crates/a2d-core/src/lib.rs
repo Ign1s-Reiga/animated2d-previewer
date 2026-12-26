@@ -22,5 +22,5 @@ pub mod sweep;
 pub use error::{DecodeError, ModelKind, RuntimeError};
 pub use math::{Aabb, Affine2, Bezier, Interpolation, Rgb, Rgba, Vec2};
 pub use model::{preferred_animation, AnimatedModel, AnimationInfo, ExpressionInfo, Handover, PlayOptions};
-pub use render::{BlendMode, HitAreaId, MaskId, RenderList, RenderMask, RenderMesh, TextureId};
+pub use render::{BlendMode, HitAreaId, MaskId, MaskLayer, RenderList, RenderMask, RenderMesh, TextureId};
 pub use report::{Degradation, LoadReport};

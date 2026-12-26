@@ -186,7 +186,8 @@ impl CubismEmit for CubismIr {
                         }
                         let corners: Vec<Vec2> =
                             points.iter().map(|(x, y)| Vec2::new(*x * scale.x, *y * scale.y)).collect();
-                        shape.push_mesh(&corners, &mask.indices);
+                        let uvs: Vec<Vec2> = mask.uvs.iter().map(|(u, v)| Vec2::new(*u, *v)).collect();
+                        shape.push_layer(&corners, &uvs, &mask.indices, TextureId(mask.texture));
                     }
                     // An empty shape would clip everything away, so a mask
                     // that produced no triangles is treated as no mask.
@@ -202,6 +203,7 @@ impl CubismEmit for CubismIr {
             mesh.color = Rgba::new(1.0, 1.0, 1.0, opacity);
             mesh.blend_mode = drawable.blend_mode();
             mesh.clipping_mask = clip;
+            mesh.clip_inverted = clip.is_some() && drawable.inverted_mask();
             mesh.z_order = z as u32;
             if mesh.is_well_formed() {
                 out.push_mesh(mesh);
@@ -409,6 +411,7 @@ mod tests {
         // The mask carries the masking drawable's own triangles, not a bounding box.
         let mask = list.mask(clipped[0].clipping_mask.expect("present")).expect("registered");
         assert_eq!(mask.indices.len(), moc.drawables[0].indices.len());
+        assert!(!clipped[0].clip_inverted);
     }
 
     #[test]
@@ -425,6 +428,39 @@ mod tests {
         assert_eq!(clips, [Some(MaskId(0)), Some(MaskId(1)), Some(MaskId(0)), None]);
         let triangles: Vec<_> = list.masks().iter().map(|m| m.indices.len() / 3).collect();
         assert_eq!(triangles, [1, 2]);
+    }
+
+    #[test]
+    fn a_mask_samples_the_page_of_the_drawable_it_comes_from() {
+        let moc = Moc3::parse(&crate::moc3::tests::Builder::new().drawables(3).build()).expect("should parse");
+        let mut ir = (*moc).clone();
+        ir.drawables[0].texture = 1;
+        ir.drawables[0].uvs = vec![(0.25, 0.5), (0.75, 0.5), (0.5, 1.0)];
+        ir.drawables[2].masks = vec![0, 1];
+        let mut list = RenderList::new();
+        ir.emit(&ir.pose(&[]), &mut list);
+
+        let mask = &list.masks()[0];
+        let pages: Vec<_> = mask.layers.iter().map(|l| (l.texture, l.indices.clone())).collect();
+        assert_eq!(pages, [(TextureId(1), 0..3), (TextureId(0), 3..6)]);
+        assert_eq!(mask.uvs[..3], [Vec2::new(0.25, 0.5), Vec2::new(0.75, 0.5), Vec2::new(0.5, 1.0)]);
+    }
+
+    #[test]
+    fn an_inverted_drawable_shares_the_mask_of_a_normal_one() {
+        let moc = Moc3::parse(&crate::moc3::tests::Builder::new().drawables(4).build()).expect("should parse");
+        let mut ir = (*moc).clone();
+        ir.drawables[1].masks = vec![0];
+        ir.drawables[2].masks = vec![0];
+        ir.drawables[2].flags |= 0b1000;
+        // Without a mask there is nothing to invert.
+        ir.drawables[3].flags |= 0b1000;
+        let mut list = RenderList::new();
+        ir.emit(&ir.pose(&[]), &mut list);
+
+        // Painted in the fixture's order: 1, 2, 3, 0.
+        let clips: Vec<_> = list.meshes().iter().map(|m| (m.clipping_mask, m.clip_inverted)).collect();
+        assert_eq!(clips, [(Some(MaskId(0)), false), (Some(MaskId(0)), true), (None, false), (None, false)]);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use a2d_core::{MaskId, RenderList, Rgba};
 use crate::batch::{self, FrameGeometry, Vertex};
 use crate::camera::{Camera, Viewport};
 use crate::gpu::{GpuContext, RenderError};
-use crate::pipeline::{Pipelines, STENCIL_REFERENCE};
-use crate::target::DepthStencil;
+use crate::pipeline::{Clip, Pipelines, STENCIL_REFERENCE};
+use crate::target::{Coverage, DepthStencil};
 use crate::texture::TextureCache;
 
 /// What one frame should look like.
@@ -67,6 +67,9 @@ pub struct Renderer {
     index_capacity: usize,
 
     depth: Option<DepthStencil>,
+    coverage_layout: wgpu::BindGroupLayout,
+    /// Created by the first textured mask drawn.
+    coverage: Option<Coverage>,
 }
 
 impl Renderer {
@@ -97,12 +100,15 @@ impl Renderer {
         });
 
         let textures = TextureCache::new(&gpu);
-        let pipelines = Pipelines::new(&gpu, &camera_layout, textures.layout());
+        let coverage_layout = Coverage::layout(&gpu);
+        let pipelines = Pipelines::new(&gpu, &camera_layout, textures.layout(), &coverage_layout);
 
         let vertices = new_vertex_buffer(&gpu, 1024);
         let indices = new_index_buffer(&gpu, 2048);
 
         Renderer {
+            coverage_layout,
+            coverage: None,
             gpu,
             pipelines,
             textures,
@@ -180,9 +186,10 @@ impl Renderer {
         let mut encoder =
             self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("a2d frame") });
 
-        // Each contiguous run of batches sharing a mask becomes one pass, so
-        // the stencil can be cleared between masks. A model with no clipping —
-        // the common case — is a single pass.
+        // Each run of batches that needs no more than one mask becomes one pass,
+        // so the stencil can be cleared between masks. A textured mask adds a
+        // pass before it that rebuilds the coverage target. A model with no
+        // clipping — the common case — is a single pass.
         let runs = mask_runs(&self.geometry);
         let mut first_pass = true;
 
@@ -192,6 +199,45 @@ impl Renderer {
         }
 
         for run in &runs {
+            let shape = run.mask.and_then(|id| self.geometry.masks.iter().find(|s| s.id == id));
+            let textured = shape.is_some_and(|s| !s.layers.is_empty());
+            if let Some(shape) = shape.filter(|_| textured) {
+                if self.coverage.as_ref().map(Coverage::size) != Some((viewport.width, viewport.height)) {
+                    self.coverage =
+                        Some(Coverage::new(&self.gpu, &self.coverage_layout, viewport.width, viewport.height));
+                }
+                let Some(coverage) = &self.coverage else { continue };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("a2d coverage pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: coverage.view(),
+                        depth_slice: None,
+                        resolve_target: None,
+                        // Clearing per run is what isolates one mask from the next.
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_pipeline(self.pipelines.coverage(&self.gpu));
+                for layer in &shape.layers {
+                    let Some(texture) = self.textures.resolve(layer.texture) else {
+                        stats.missing_textures += 1;
+                        continue;
+                    };
+                    pass.set_bind_group(1, texture.bind_group(), &[]);
+                    pass.draw_indexed(layer.indices.clone(), 0, 0..1);
+                    stats.draw_calls += 1;
+                }
+            }
+
             let load =
                 if first_pass { wgpu::LoadOp::Clear(clear_color(settings.clear_color)) } else { wgpu::LoadOp::Load };
             first_pass = false;
@@ -226,12 +272,14 @@ impl Renderer {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_stencil_reference(STENCIL_REFERENCE);
 
-            if let Some(mask) = run.mask {
-                if let Some(shape) = self.geometry.masks.iter().find(|s| s.id == mask) {
+            match (shape, &self.coverage) {
+                (Some(_), Some(coverage)) if textured => pass.set_bind_group(2, coverage.bind_group(), &[]),
+                (Some(shape), _) => {
                     pass.set_pipeline(self.pipelines.mask(&self.gpu, format));
                     pass.draw_indexed(shape.indices.clone(), 0, 0..1);
                     stats.draw_calls += 1;
                 }
+                (None, _) => {}
             }
 
             for batch in &self.geometry.batches[run.range.clone()] {
@@ -239,13 +287,17 @@ impl Renderer {
                     stats.missing_textures += 1;
                     continue;
                 };
-                let pipeline = self.pipelines.mesh(
-                    &self.gpu,
-                    format,
-                    batch.blend_mode,
-                    texture.premultiplied_alpha,
-                    run.mask.is_some(),
-                );
+                let clip = if batch.mask.is_none() {
+                    Clip::None
+                } else if textured {
+                    Clip::Coverage { inverted: batch.clip_inverted }
+                } else {
+                    // A dangling id has no shape: the stencil test then rejects everything.
+                    debug_assert!(shape.is_none() || !batch.clip_inverted, "an outline mask cannot be inverted");
+                    Clip::Outline
+                };
+                let pipeline =
+                    self.pipelines.mesh(&self.gpu, format, batch.blend_mode, texture.premultiplied_alpha, clip);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, texture.bind_group(), &[]);
                 pass.draw_indexed(batch.indices.clone(), 0, 0..1);
@@ -325,19 +377,23 @@ fn grown(len: usize, item_bytes: usize, max_bytes: u64) -> Result<usize, RenderE
     Ok(len.next_power_of_two().min(most))
 }
 
-/// A contiguous span of batches sharing one clipping mask.
+/// A contiguous span of batches that needs at most one clipping mask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MaskRun {
     mask: Option<MaskId>,
     range: std::ops::Range<usize>,
 }
 
-/// Splits batches into runs at every mask change.
+/// Splits batches into runs where a second mask is needed. An unmasked batch
+/// fits in any run, because it reads neither the stencil nor the coverage.
 fn mask_runs(geometry: &FrameGeometry) -> Vec<MaskRun> {
     let mut runs: Vec<MaskRun> = Vec::new();
     for (i, batch) in geometry.batches.iter().enumerate() {
         match runs.last_mut() {
-            Some(last) if last.mask == batch.mask => last.range.end = i + 1,
+            Some(last) if batch.mask.is_none() || last.mask.is_none() || last.mask == batch.mask => {
+                last.mask = last.mask.or(batch.mask);
+                last.range.end = i + 1;
+            }
             _ => runs.push(MaskRun { mask: batch.mask, range: i..i + 1 }),
         }
     }
@@ -413,12 +469,10 @@ mod tests {
     }
 
     #[test]
-    fn a_mask_change_starts_a_new_pass() {
-        let runs = mask_runs(&geometry_with(&[None, Some(0), None]));
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs[0].mask, None);
-        assert_eq!(runs[1].mask, Some(MaskId(0)));
-        assert_eq!(runs[2].mask, None);
+    fn only_a_different_mask_starts_a_new_pass() {
+        let runs = mask_runs(&geometry_with(&[None, Some(0), None, Some(0), Some(1), None, Some(0)]));
+        let run = |mask, range| MaskRun { mask: Some(MaskId(mask)), range };
+        assert_eq!(runs, [run(0, 0..4), run(1, 4..6), run(0, 6..7)]);
     }
 
     #[test]

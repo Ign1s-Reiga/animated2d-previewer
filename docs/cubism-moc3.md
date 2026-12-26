@@ -833,6 +833,39 @@ Unverified:
   deliberate divergence; with the flag read it now also applies to the six
   parameters the inference missed. See the motions entry in section 8.
 
+### Clipping masks
+
+A drawable's masks (sections 47, 48 and 80) clip it by what they draw, not by
+the outline of their meshes. The rule, as implemented:
+
+1. every fragment of a mask mesh covers its pixel by the alpha `a` of its own
+   texture there. Several masks in one list, and triangles of one mask that
+   overlap, join as `m = 1 - product(1 - a)`. There is no threshold;
+2. the clipped drawable's premultiplied colour and alpha are multiplied by `m`,
+   or by `1 - m` when bit 3 of the *clipped* drawable's flags (section 42) is
+   set. Its blend mode then applies as usual;
+3. a mask's own opacity, blend mode, masks and visibility do not matter.
+
+*Read in a source*: all of it in Live2D's open-source Native framework, whose
+mask shaders have worked this way since the first Cubism 3 beta; the Web
+framework has the same rules 1 and 2 for a mask that is not inverted. The Unity
+components added the alphas up to SDK 5 R5 and multiply since R6, which their
+changelog calls a fix; the two differ only where translucent masks overlap. The
+size of the mask buffer is the renderer's choice, so ours is drawn at the
+window's own resolution.
+
+*Measured in real files*: in eight models, up to 40% of a mask's area is nearly
+transparent texture (alpha under 2%), and more than 5% in most masks. Filling
+the outline, as this project did before, drew the clipped drawable there too.
+One model's five-mesh mask also overlaps itself on 11% of its area.
+
+*Not verified*: anything against the official runtime. No model examined has bit
+3 set. The editor manual warns that a hidden mask can misbehave in the SDK,
+which rule 3 does not explain. A mask list without a single triangle leaves the
+drawable unclipped here, where the frameworks would hide it. The frameworks also
+cull a mask that is not double-sided; nothing is culled here, and every mask
+measured is double-sided.
+
 ## 7. How correctness is judged without a reference runtime
 
 No reference *runtime* has been compared against. What the chain is judged by
