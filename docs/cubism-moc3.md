@@ -1030,6 +1030,28 @@ names.
   the parameters it drives. The same note mechanism covers eye blink, mouth,
   harmonic motion, breath, an expression list and pose parts, which none of the
   six models carries (their blinks, breath and mouth are keyed in the clips).
+- **Look-at rig of a loose folder: inferred.** None of its files states one; the
+  source application sets the look up in code. The import builds one over the
+  standard parameters the MOC3 has, with the native sample's numbers:
+  `ParamAngleX` and `ParamAngleY` reach 30, `ParamBodyAngleX` 10,
+  `ParamEyeBallX` and `ParamEyeBallY` 1 when the point is half a canvas height
+  away (the sample draws a model 2 units high in a view from -1 to 1; that the
+  view ends where the window does is inferred). They are added to what the
+  motion wrote, before physics, as the native framework does. Established by
+  reading the sample and the framework for understanding (nothing copied). Three
+  things differ on purpose. The centre is not the middle of the canvas but the
+  mean of the visible vertices, in the default pose, that move with the first of
+  eye X, eye Y, head X, head Y and body X to move any: on both real models
+  loaded that is eye X, and it lies 5.8 and 2.4 units from the middle of
+  canvases 20 and 21 units high, and within 0.3 units of the eyes at the start
+  and the middle of the idle motion. The smoothing is that of the Unity rigs
+  (0.15 s), not the framework's limited speed and acceleration. The sample's
+  head tilt, -30 times the product of both axes on `ParamAngleZ`, is left out.
+  The rig rests at its centre, so nothing moves until the host drives it: both
+  models play every motion exactly as before. In one motion read for each of 271
+  real models, 264 key `ParamAngleX` and 259 `ParamEyeBallX`. Packages made
+  before this must be imported again. Nothing was compared with the official
+  runtime.
 - **Eye blink of a loose folder: the motions' own.** The `EyeBlink` group of a
   `model3.json` names parameters, for two uses: a host may blink them by itself,
   and a motion's `EyeBlink` curve scales them. No blink is added here. The group
