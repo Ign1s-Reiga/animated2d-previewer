@@ -81,7 +81,7 @@ impl Pipelines {
         masked: bool,
     ) -> &wgpu::RenderPipeline {
         let key = MeshKey { format, blend, premultiplied, masked };
-        let constants = [("premultiplied_page", f64::from(u8::from(premultiplied)))];
+        let entry_point = if premultiplied { "fs_premultiplied" } else { "fs_straight" };
         self.mesh.entry(key).or_insert_with(|| {
             gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("a2d mesh pipeline"),
@@ -94,11 +94,8 @@ impl Pipelines {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: Some(blend_state(blend)),
