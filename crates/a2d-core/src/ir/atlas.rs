@@ -44,7 +44,7 @@ pub struct AtlasPage {
     pub mag_filter: TextureFilter,
     pub u_wrap: TextureWrap,
     pub v_wrap: TextureWrap,
-    /// Whether the page stores premultiplied alpha. Changes the blend equation.
+    /// Whether the page stores premultiplied alpha.
     pub premultiplied_alpha: bool,
 }
 

@@ -1,9 +1,9 @@
-//! Render pipelines, one per distinct piece of fixed-function state.
+//! Render pipelines, one per distinct piece of fixed state.
 //!
 //! Everything that varies per draw and *can* live in a buffer does — tint
 //! travels per vertex, the camera lives in a uniform. What is left here is only
 //! what the pipeline object genuinely has to encode: blend factors, stencil
-//! state, and the target format.
+//! state, the target format, and whether the page is premultiplied.
 
 use std::collections::HashMap;
 
@@ -81,6 +81,7 @@ impl Pipelines {
         masked: bool,
     ) -> &wgpu::RenderPipeline {
         let key = MeshKey { format, blend, premultiplied, masked };
+        let constants = [("premultiplied_page", f64::from(u8::from(premultiplied)))];
         self.mesh.entry(key).or_insert_with(|| {
             gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("a2d mesh pipeline"),
@@ -94,10 +95,13 @@ impl Pipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
                     entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(blend_state(blend, premultiplied)),
+                        blend: Some(blend_state(blend)),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -202,26 +206,24 @@ fn depth_stencil_state(use_: StencilUse) -> wgpu::DepthStencilState {
 
 /// Blend factors for a mode.
 ///
-/// The premultiplied variants differ only in the source colour factor: the
-/// texture has already been multiplied by its alpha, so multiplying again would
-/// darken every edge pixel.
+/// The shader's output is always premultiplied, so no factor multiplies by the
+/// source alpha again.
 ///
-/// Alpha is always composited with `One, OneMinusSrcAlpha` regardless of mode,
-/// so the destination alpha accumulates correctly. That matters for the
+/// Every mode but Additive composites alpha with `One, OneMinusSrcAlpha`, so
+/// the destination alpha accumulates correctly. That matters for the
 /// transparent desktop window, where the alpha channel is what the compositor
 /// uses to decide what shows through.
-pub fn blend_state(mode: BlendMode, premultiplied: bool) -> wgpu::BlendState {
+pub fn blend_state(mode: BlendMode) -> wgpu::BlendState {
     use wgpu::BlendFactor as F;
-    let src = if premultiplied { F::One } else { F::SrcAlpha };
 
     let color = match mode {
         BlendMode::Normal => wgpu::BlendComponent {
-            src_factor: src,
+            src_factor: F::One,
             dst_factor: F::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         },
         BlendMode::Additive => {
-            wgpu::BlendComponent { src_factor: src, dst_factor: F::One, operation: wgpu::BlendOperation::Add }
+            wgpu::BlendComponent { src_factor: F::One, dst_factor: F::One, operation: wgpu::BlendOperation::Add }
         }
         BlendMode::Multiply => wgpu::BlendComponent {
             src_factor: F::Dst,
@@ -256,44 +258,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn straight_alpha_multiplies_the_source_by_its_alpha() {
-        let b = blend_state(BlendMode::Normal, false);
-        assert_eq!(b.color.src_factor, wgpu::BlendFactor::SrcAlpha);
-        assert_eq!(b.color.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
-    }
-
-    #[test]
-    fn premultiplied_alpha_does_not_multiply_again() {
-        let b = blend_state(BlendMode::Normal, true);
+    fn normal_takes_the_premultiplied_source_as_is() {
+        let b = blend_state(BlendMode::Normal);
         assert_eq!(b.color.src_factor, wgpu::BlendFactor::One);
         assert_eq!(b.color.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
     }
 
     #[test]
     fn additive_accumulates_colour() {
-        for premultiplied in [false, true] {
-            let b = blend_state(BlendMode::Additive, premultiplied);
-            assert_eq!(b.color.dst_factor, wgpu::BlendFactor::One);
-        }
+        let b = blend_state(BlendMode::Additive);
+        assert_eq!(b.color.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(b.color.dst_factor, wgpu::BlendFactor::One);
     }
 
     #[test]
     fn additive_leaves_destination_alpha_alone() {
         // Otherwise a glow would turn a transparent window opaque.
-        let b = blend_state(BlendMode::Additive, false);
+        let b = blend_state(BlendMode::Additive);
         assert_eq!(b.alpha.src_factor, wgpu::BlendFactor::Zero);
         assert_eq!(b.alpha.dst_factor, wgpu::BlendFactor::One);
     }
 
     #[test]
     fn multiply_scales_the_destination() {
-        let b = blend_state(BlendMode::Multiply, false);
+        let b = blend_state(BlendMode::Multiply);
         assert_eq!(b.color.src_factor, wgpu::BlendFactor::Dst);
     }
 
     #[test]
     fn screen_inverts_the_source_for_the_destination_factor() {
-        let b = blend_state(BlendMode::Screen, false);
+        let b = blend_state(BlendMode::Screen);
         assert_eq!(b.color.src_factor, wgpu::BlendFactor::One);
         assert_eq!(b.color.dst_factor, wgpu::BlendFactor::OneMinusSrc);
     }
@@ -301,7 +295,7 @@ mod tests {
     #[test]
     fn every_mode_composites_alpha_as_over_except_additive() {
         for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
-            let b = blend_state(mode, false);
+            let b = blend_state(mode);
             assert_eq!(b.alpha.src_factor, wgpu::BlendFactor::One, "{mode:?}");
             assert_eq!(b.alpha.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha, "{mode:?}");
         }
