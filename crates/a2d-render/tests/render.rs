@@ -596,3 +596,260 @@ fn straight_and_premultiplied_pages_of_one_colour_draw_the_same_pixel() {
         assert_near(over_grey(&gpu, [188, 138, 0, 128], true, 0.25, mesh()), want, &format!("{blend:?} premultiplied"));
     }
 }
+
+/// Pages for the textured-mask tests: 0 is opaque white, then by alpha.
+const HALF: TextureId = TextureId(1);
+const CLEAR: TextureId = TextureId(2);
+const QUARTER: TextureId = TextureId(3);
+const OPAQUE: TextureId = TextureId(0);
+
+fn setup_masks(gpu: &GpuContext) -> (Renderer, OffscreenTarget) {
+    let (mut renderer, target) = setup(gpu);
+    for alpha in [128, 0, 64] {
+        let page = Rgba8Image::solid(1, 1, [255, 255, 255, alpha]);
+        renderer
+            .textures_mut()
+            .upload(gpu, "mask", &page, false, SamplerConfig::default())
+            .expect("a 1x1 page should upload");
+    }
+    (renderer, target)
+}
+
+/// A textured mask made of one quad per `(min, max, page)`.
+fn textured(list: &mut RenderList, quads: &[(Vec2, Vec2, TextureId)]) -> MaskId {
+    let mut mask = list.take_mask();
+    for &(min, max, page) in quads {
+        let q = quad(min, max, Rgba::WHITE, BlendMode::Normal);
+        mask.push_layer(&q.vertices, &q.uvs, &q.indices, page);
+    }
+    list.push_mask_shape(mask)
+}
+
+fn clipped(mask: MaskId, min: Vec2, max: Vec2, inverted: bool) -> RenderMesh {
+    let mut mesh = quad(min, max, Rgba::WHITE, BlendMode::Normal);
+    mesh.clipping_mask = Some(mask);
+    mesh.clip_inverted = inverted;
+    mesh
+}
+
+const FULL: Vec2 = Vec2::new(64.0, 64.0);
+const LEFT: Vec2 = Vec2::new(32.0, 64.0);
+
+#[track_caller]
+fn assert_alpha(image: &Rgba8Image, x: u32, y: u32, want: u8) {
+    let got = pixel(image, x, y)[3];
+    assert!(got.abs_diff(want) <= 1, "alpha at ({x},{y}): got {got}, want {want}");
+}
+
+#[test]
+fn a_textured_mask_clips_by_the_union_of_its_alpha() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let all = |page| (Vec2::ZERO, FULL, page);
+    for (mask, inverted, want) in [
+        (vec![all(HALF)], false, 128),                // a
+        (vec![all(HALF), all(HALF)], false, 192),     // 1 - (127/255)^2
+        (vec![all(OPAQUE), all(OPAQUE)], false, 255), // union, not even-odd
+        (vec![all(CLEAR)], false, 0),
+        (vec![all(HALF)], true, 127), // 1 - m
+        (vec![all(HALF), all(HALF)], true, 63),
+    ] {
+        let mut list = RenderList::new();
+        let id = textured(&mut list, &mask);
+        list.push_mesh(clipped(id, Vec2::ZERO, FULL, inverted));
+        assert_alpha(&render(&gpu, &mut renderer, &target, &list), 32, 32, want);
+    }
+}
+
+#[test]
+fn overlapping_triangles_in_one_mask_mesh_unite() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut list = RenderList::new();
+    let q = quad(Vec2::ZERO, FULL, Rgba::WHITE, BlendMode::Normal);
+    let mut mask = list.take_mask();
+    mask.push_layer(&q.vertices, &q.uvs, &[0, 1, 2, 2, 3, 0, 0, 1, 2, 2, 3, 0], HALF);
+    let id = list.push_mask_shape(mask);
+    list.push_mesh(clipped(id, Vec2::ZERO, FULL, false));
+    assert_alpha(&render(&gpu, &mut renderer, &target, &list), 32, 32, 192);
+}
+
+#[test]
+fn one_mask_serves_normal_and_inverted_meshes() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut list = RenderList::new();
+    let id = textured(&mut list, &[(Vec2::ZERO, LEFT, HALF)]);
+    list.push_mesh(clipped(id, Vec2::ZERO, Vec2::new(64.0, 32.0), false));
+    list.push_mesh(clipped(id, Vec2::new(0.0, 32.0), FULL, true));
+    let stats = renderer.render(target.view(), target.format(), settings(), &list).expect("render should succeed");
+    assert_eq!(stats.draw_calls, 3, "one coverage draw and two clipped batches");
+    let image = target.read_pixels(&gpu).expect("read-back should succeed");
+    // Image rows 48 are the bottom (normal) mesh, rows 16 the inverted one.
+    assert_alpha(&image, 8, 48, 128);
+    assert_alpha(&image, 48, 48, 0);
+    assert_alpha(&image, 8, 16, 127);
+    assert_alpha(&image, 48, 16, 255); // inverted, outside the mask
+}
+
+#[test]
+fn a_textured_mask_fades_each_blend_mode_before_it_blends() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    for (blend, grey, want) in [
+        // white*m*d + d*(1-m) = d: 0.25 linear = sRGB 137.
+        (BlendMode::Multiply, 0.25, [137, 137, 137, 255]),
+        // m = 0.502 linear = sRGB 188 over black; alpha untouched.
+        (BlendMode::Additive, 0.0, [188, 188, 188, 255]),
+    ] {
+        let mut list = RenderList::new();
+        let id = textured(&mut list, &[(Vec2::ZERO, FULL, HALF)]);
+        let mut mesh = clipped(id, Vec2::ZERO, FULL, false);
+        mesh.blend_mode = blend;
+        list.push_mesh(mesh);
+        renderer
+            .render(
+                target.view(),
+                target.format(),
+                settings().with_clear_color(Rgba::new(grey, grey, grey, 1.0)),
+                &list,
+            )
+            .expect("render should succeed");
+        let image = target.read_pixels(&gpu).expect("read-back should succeed");
+        assert_near(pixel(&image, 32, 32), want, &format!("{blend:?}"));
+    }
+}
+
+#[test]
+fn two_textured_masks_do_not_leak_into_each_other_or_the_next_frame() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut list = RenderList::new();
+    let left = textured(&mut list, &[(Vec2::ZERO, LEFT, HALF)]);
+    let right = textured(&mut list, &[(Vec2::new(32.0, 0.0), FULL, OPAQUE)]);
+    list.push_mesh(clipped(left, Vec2::ZERO, Vec2::new(64.0, 32.0), false));
+    list.push_mesh(clipped(right, Vec2::new(0.0, 32.0), FULL, false));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    assert_alpha(&image, 8, 48, 128);
+    assert_alpha(&image, 48, 48, 0);
+    assert_alpha(&image, 8, 16, 0);
+    assert_alpha(&image, 48, 16, 255);
+
+    // The last coverage drawn was the right half; the next frame must not see it.
+    let mut next = RenderList::new();
+    let id = textured(&mut next, &[(Vec2::ZERO, LEFT, HALF)]);
+    next.push_mesh(clipped(id, Vec2::ZERO, FULL, false));
+    let image = render(&gpu, &mut renderer, &target, &next);
+    assert_alpha(&image, 8, 32, 128);
+    assert_alpha(&image, 48, 32, 0);
+}
+
+#[test]
+fn mask_layers_can_sample_different_pages() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut list = RenderList::new();
+    let id = textured(&mut list, &[(Vec2::ZERO, LEFT, HALF), (Vec2::new(16.0, 0.0), FULL, QUARTER)]);
+    list.push_mesh(clipped(id, Vec2::ZERO, FULL, false));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    assert_alpha(&image, 8, 32, 128);
+    assert_alpha(&image, 24, 32, 160); // 1 - (127/255)(191/255)
+    assert_alpha(&image, 48, 32, 64);
+}
+
+#[test]
+fn an_outline_mask_and_a_textured_mask_share_a_frame() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut list = RenderList::new();
+    let outline = list.push_mask(vec![Vec2::ZERO, Vec2::new(32.0, 0.0), LEFT, Vec2::new(0.0, 64.0)]);
+    let soft = textured(&mut list, &[(Vec2::new(32.0, 0.0), FULL, HALF)]);
+    list.push_mesh(clipped(outline, Vec2::ZERO, Vec2::new(64.0, 32.0), false));
+    list.push_mesh(clipped(soft, Vec2::new(0.0, 32.0), FULL, false));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    assert_alpha(&image, 8, 48, 255);
+    assert_alpha(&image, 48, 48, 0);
+    assert_alpha(&image, 8, 16, 0);
+    assert_alpha(&image, 48, 16, 128);
+}
+
+#[test]
+fn only_a_textured_mask_builds_the_coverage_pipeline_and_its_target_follows_a_resize() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut outline = RenderList::new();
+    let id = outline.push_mask(vec![Vec2::ZERO, Vec2::new(64.0, 0.0), FULL]);
+    outline.push_mesh(clipped(id, Vec2::ZERO, FULL, false));
+    render(&gpu, &mut renderer, &target, &outline);
+    assert_eq!(renderer.pipelines().compiled_count(), 2, "stencil and clipped mesh only");
+
+    for (w, h) in [(64u32, 32u32), (128, 64), (16, 48)] {
+        let target = OffscreenTarget::new(&gpu, w, h).expect("target should be creatable");
+        let (full, half) = (Vec2::new(w as f32, h as f32), Vec2::new(w as f32 / 2.0, h as f32 / 2.0));
+        let settings = FrameSettings::new(Viewport::new(w, h), Camera::new(half, 1.0));
+        let mut list = RenderList::new();
+        // The lower left quarter.
+        let id = textured(&mut list, &[(Vec2::ZERO, half, HALF)]);
+        list.push_mesh(clipped(id, Vec2::ZERO, full, false));
+        renderer.render(target.view(), target.format(), settings, &list).expect("render should succeed");
+        let image = target.read_pixels(&gpu).expect("read-back should succeed");
+        assert_alpha(&image, w / 4, h * 3 / 4, 128);
+        assert_alpha(&image, w / 4, h / 4, 0);
+        assert_alpha(&image, w * 3 / 4, h * 3 / 4, 0);
+    }
+}
+
+#[test]
+fn unmasked_meshes_and_repeats_share_the_pass_of_a_mask() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    // An outline drawn twice in one pass would cancel itself.
+    for (outline, inside) in [(false, 128), (true, 255)] {
+        let mut list = RenderList::new();
+        let id = if outline {
+            list.push_mask(quad(Vec2::ZERO, FULL, Rgba::WHITE, BlendMode::Normal).vertices)
+        } else {
+            textured(&mut list, &[(Vec2::ZERO, FULL, HALF)])
+        };
+        for i in 0..4 {
+            let x = i as f32 * 16.0;
+            let mut mesh = clipped(id, Vec2::new(x, 0.0), Vec2::new(x + 16.0, 64.0), false);
+            mesh.clipping_mask = (i % 2 == 1).then_some(id);
+            mesh.z_order = i;
+            list.push_mesh(mesh);
+        }
+        let stats = renderer.render(target.view(), target.format(), settings(), &list).expect("render should succeed");
+        assert_eq!(stats.draw_calls, 5, "the mask once, and four meshes");
+        let image = target.read_pixels(&gpu).expect("read-back should succeed");
+        for (x, want) in [(8, 255), (24, inside), (40, 255), (56, inside)] {
+            assert_alpha(&image, x, 32, want);
+        }
+    }
+}
+
+#[test]
+fn a_mask_page_that_was_never_uploaded_is_counted() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    let mut list = RenderList::new();
+    let id = textured(&mut list, &[(Vec2::ZERO, FULL, TextureId(9))]);
+    list.push_mesh(clipped(id, Vec2::ZERO, FULL, false));
+    let stats = renderer.render(target.view(), target.format(), settings(), &list).expect("render should succeed");
+    assert_eq!(stats.missing_textures, 1);
+    assert_alpha(&target.read_pixels(&gpu).expect("read-back should succeed"), 32, 32, 0);
+}
+
+#[test]
+fn a_textured_mask_with_no_triangles_covers_nothing() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    // m = 0: a normal mesh vanishes, an inverted one is whole.
+    for (inverted, want) in [(false, 0), (true, 255)] {
+        let mut list = RenderList::new();
+        let mut mask = list.take_mask();
+        mask.push_layer(&[], &[], &[], HALF);
+        let id = list.push_mask_shape(mask);
+        list.push_mesh(clipped(id, Vec2::ZERO, FULL, inverted));
+        assert_alpha(&render(&gpu, &mut renderer, &target, &list), 32, 32, want);
+    }
+}

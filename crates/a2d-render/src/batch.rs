@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use a2d_core::{BlendMode, MaskId, RenderList, RenderMesh, Rgba, TextureId, Vec2};
+use a2d_core::{BlendMode, MaskId, MaskLayer, RenderList, RenderMesh, Rgba, TextureId, Vec2};
 
 /// One vertex as the shader consumes it.
 ///
@@ -47,9 +47,9 @@ impl Vertex {
         }
     }
 
-    /// A position-only vertex, for mask outlines. The shader ignores the rest.
-    fn position_only(position: Vec2) -> Vertex {
-        Vertex { position: [position.x, position.y], uv: [0.0; 2], light: [0.0; 4], dark: [0.0; 4] }
+    /// A mask vertex. The mask shaders ignore the tints.
+    fn for_mask(position: Vec2, uv: Vec2) -> Vertex {
+        Vertex { position: [position.x, position.y], uv: [uv.x, uv.y], light: [0.0; 4], dark: [0.0; 4] }
     }
 }
 
@@ -60,15 +60,19 @@ pub struct DrawBatch {
     pub blend_mode: BlendMode,
     /// Clipping mask in force for this batch, if any.
     pub mask: Option<MaskId>,
+    /// Keep what is outside `mask`. Always false without one.
+    pub clip_inverted: bool,
     /// Range into [`FrameGeometry::indices`].
     pub indices: Range<u32>,
 }
 
-/// A clipping outline, stored as geometry alongside the meshes.
+/// A clipping mask, stored as geometry alongside the meshes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskShape {
     pub id: MaskId,
     pub indices: Range<u32>,
+    /// Empty for an outline. Ranges are into [`FrameGeometry::indices`].
+    pub layers: Vec<MaskLayer>,
 }
 
 /// One frame's geometry, ready to upload.
@@ -79,7 +83,7 @@ pub struct FrameGeometry {
     /// 16-bit index could address, even though each source mesh is 16-bit.
     pub indices: Vec<u32>,
     pub batches: Vec<DrawBatch>,
-    /// Mask outlines, in the order the render list declared them.
+    /// Masks, in the order the render list declared them.
     pub masks: Vec<MaskShape>,
     /// Meshes dropped for being malformed. Non-zero means an emitter bug.
     pub skipped_meshes: usize,
@@ -120,8 +124,20 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
         let start = out.indices.len() as u32;
         append_mask(mask, out);
         let end = out.indices.len() as u32;
-        if end > start {
-            out.masks.push(MaskShape { id: MaskId(i as u32), indices: start..end });
+        let layers: Vec<MaskLayer> = mask
+            .layers
+            .iter()
+            .filter(|l| {
+                // The fields are public, and a bad range would fail GPU validation.
+                let ok = l.indices.start <= l.indices.end && l.indices.end <= end - start;
+                debug_assert!(ok, "mask layer out of range");
+                ok
+            })
+            .map(|l| MaskLayer { texture: l.texture, indices: start + l.indices.start..start + l.indices.end })
+            .collect();
+        // A textured mask with no triangles still exists: its coverage is zero.
+        if end > start || !layers.is_empty() {
+            out.masks.push(MaskShape { id: MaskId(i as u32), indices: start..end, layers });
         }
     }
 
@@ -143,6 +159,7 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
         let base = out.vertices.len() as u32;
         append_mesh(mesh, out);
         let end = out.indices.len() as u32;
+        let clip_inverted = mesh.clip_inverted && mesh.clipping_mask.is_some();
 
         match out.batches.last_mut() {
             // Extend the batch in progress when nothing about the draw state
@@ -151,7 +168,8 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
             Some(last)
                 if last.texture == mesh.texture
                     && last.blend_mode == mesh.blend_mode
-                    && last.mask == mesh.clipping_mask =>
+                    && last.mask == mesh.clipping_mask
+                    && last.clip_inverted == clip_inverted =>
             {
                 last.indices.end = end;
             }
@@ -159,6 +177,7 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
                 texture: mesh.texture,
                 blend_mode: mesh.blend_mode,
                 mask: mesh.clipping_mask,
+                clip_inverted,
                 indices: (end - mesh.indices.len() as u32)..end,
             }),
         }
@@ -176,16 +195,16 @@ fn append_mesh(mesh: &RenderMesh, out: &mut FrameGeometry) {
 
 /// Appends a mask's triangles.
 ///
-/// The mask pipeline inverts stencil rather than writing it, so overlapping
-/// triangles cancel and the result is an even-odd fill. That is what lets a
-/// concave outline work without being triangulated properly.
+/// For an outline, the mask pipeline inverts stencil rather than writing it, so
+/// overlapping triangles cancel and the result is an even-odd fill. That is what
+/// lets a concave outline work without being triangulated properly.
 fn append_mask(mask: &a2d_core::RenderMask, out: &mut FrameGeometry) {
     if mask.indices.len() < 3 {
         return;
     }
     let base = out.vertices.len() as u32;
-    for point in &mask.vertices {
-        out.vertices.push(Vertex::position_only(*point));
+    for (i, point) in mask.vertices.iter().enumerate() {
+        out.vertices.push(Vertex::for_mask(*point, mask.uvs.get(i).copied().unwrap_or(Vec2::ZERO)));
     }
     out.indices.extend(mask.indices.iter().map(|i| base + *i));
 }
@@ -282,6 +301,25 @@ mod tests {
         assert_eq!(g.batches.len(), 2);
         assert_eq!(g.batches[0].mask, Some(mask));
         assert_eq!(g.batches[1].mask, None);
+    }
+
+    #[test]
+    fn inversion_splits_the_batch_only_under_a_mask() {
+        let mut list = RenderList::new();
+        let mut mask = list.take_mask();
+        mask.push_layer(&[Vec2::ZERO; 3], &[Vec2::ZERO; 3], &[0, 1, 2], TextureId(3));
+        let mask = list.push_mask_shape(mask);
+        for (z, (clipping_mask, clip_inverted)) in
+            [(Some(mask), false), (Some(mask), true), (Some(mask), true), (None, false), (None, true)]
+                .into_iter()
+                .enumerate()
+        {
+            list.push_mesh(RenderMesh { clipping_mask, clip_inverted, ..quad(0, z as u32) });
+        }
+        let g = build_list(&list);
+        let got: Vec<bool> = g.batches.iter().map(|b| b.clip_inverted).collect();
+        assert_eq!(got, [false, true, false], "the two unmasked meshes merge");
+        assert_eq!(g.masks[0].layers, [MaskLayer { texture: TextureId(3), indices: 0..3 }]);
     }
 
     #[test]
