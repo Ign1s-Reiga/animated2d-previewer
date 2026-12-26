@@ -426,7 +426,7 @@ fn standard_look(model: &CubismIr, report: &mut LoadReport) -> Option<LookRig> {
                 }
             }
         }
-        (count > 0.0).then(|| (x / count, y / count, 0.0))
+        (count > 0.0).then_some((x / count, y / count, 0.0))
     };
     let half_height = model.canvas.size.1 / model.canvas.pixels_per_unit / 2.0;
     let rig = driven
