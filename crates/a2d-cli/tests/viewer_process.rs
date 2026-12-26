@@ -22,8 +22,8 @@
 //! deliberately gathered into as few runs as possible rather than spread one
 //! per test.
 //!
-//! They skip when there is no GPU or no desktop session — a headless CI box has
-//! neither — unless `A2D_REQUIRE_GPU` is set, which turns the skip into a
+//! They skip when there is no GPU or no desktop session — a CI box has no
+//! desktop — unless `A2D_REQUIRE_GPU` is set, which turns the skip into a
 //! failure.
 
 use std::path::{Path, PathBuf};
