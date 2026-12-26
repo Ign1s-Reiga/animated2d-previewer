@@ -826,6 +826,10 @@ fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
         }
     }
 
+    if let Some(shape) = Deformer::shared_shape(&ir.deformers) {
+        return Err(DecodeError::corrupt(format!("more than one deformer is {shape:?}")));
+    }
+
     // Posing allocates every grid, and a grid has at least one keyform of its own.
     let points: u64 = ir.warp_deformers.iter().map(|w| u64::from(w.point_count)).sum();
     if points * 2 > ir.keyforms.positions.len() as u64 {
@@ -1256,6 +1260,16 @@ mod tests {
             let bytes = Package::from_cubism(ir, "test", "x").encode_model().unwrap();
             assert!(Package::decode_model(&bytes).is_err(), "{divisions} divisions, {points} points");
         }
+    }
+
+    #[test]
+    fn a_warp_two_deformers_share_is_refused() {
+        let mut ir = model();
+        let warp = ir.deformers.iter().find(|d| matches!(d.kind, DeformerKind::Warp(_))).expect("a warp").clone();
+        ir.deformers.push(warp);
+        let bytes = Package::from_cubism(ir, "test", "x").encode_model().unwrap();
+        let err = Package::decode_model(&bytes).expect_err("a shared warp should be refused");
+        assert!(format!("{err}").contains("more than one deformer is Warp"), "{err}");
     }
 
     #[test]

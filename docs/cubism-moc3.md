@@ -85,6 +85,11 @@ used by the parser:
 | 42 | drawable flags (**bytes**) | | 47 | drawable mask begin |
 | 48 | drawable mask count | | 80 | drawable mask list |
 
+Sections 17 and 18 together name every warp and every rotation exactly once. The
+declared counts agree with that and all eight real models loaded satisfy it. The
+readers refuse a file that breaks it: a grid is worked out per deformer, so a
+shared one would let a file ask for far more memory than it stores.
+
 Draw-order groups, sections 81 to 88, sit beside it. Per group (count slot 18):
 
 | # | Contents |

@@ -171,7 +171,7 @@ pub struct KeyformBinding {
 }
 
 /// Which kind of deformer, and where to find it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeformerKind {
     /// Bends its children through a grid of control points.
     Warp(u32),
@@ -186,6 +186,16 @@ pub struct Deformer {
     /// `None` at the root of a tree.
     pub parent: Option<u32>,
     pub kind: DeformerKind,
+}
+
+impl Deformer {
+    /// The first warp or rotation that a second one of `deformers` names too.
+    /// The readers refuse that: posing works out a grid per deformer, so a
+    /// crafted file could ask for far more of them than it stores.
+    pub fn shared_shape(deformers: &[Deformer]) -> Option<DeformerKind> {
+        let mut seen = std::collections::HashSet::new();
+        deformers.iter().map(|d| d.kind).find(|kind| !seen.insert(*kind))
+    }
 }
 
 /// A rotation deformer: a rigid frame driven by its keyforms.
@@ -1176,6 +1186,19 @@ mod tests {
             ..Motion::default()
         };
         CubismIr { parameters: vec![param("A"), param("B")], motions: vec![motion], ..CubismIr::default() }
+    }
+
+    #[test]
+    fn a_shape_two_deformers_name_is_found() {
+        let named = |kinds: &[DeformerKind]| {
+            let deformers: Vec<_> =
+                kinds.iter().map(|kind| Deformer { id: String::new(), parent: None, kind: *kind }).collect();
+            Deformer::shared_shape(&deformers)
+        };
+        let (warp, rotation) = (DeformerKind::Warp, DeformerKind::Rotation);
+        assert_eq!(named(&[warp(0), rotation(0), warp(1), rotation(1)]), None);
+        assert_eq!(named(&[warp(0), rotation(0), warp(1), warp(0)]), Some(warp(0)));
+        assert_eq!(named(&[rotation(1), warp(1), rotation(1)]), Some(rotation(1)));
     }
 
     #[test]
