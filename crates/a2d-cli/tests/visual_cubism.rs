@@ -348,6 +348,37 @@ fn a_tie_in_draw_order_is_settled_by_the_object_list_when_rendered() {
 }
 
 #[test]
+fn a_mask_clips_by_the_alpha_of_its_texture_and_an_inverted_one_by_the_rest() {
+    let Some(gpu) = gpu() else { return };
+    // B, opaque blue, is clipped to A, whose half of the page is red at alpha
+    // 128 (0.502). At 0 s A is behind B. In the overlap B keeps m = 0.502, or
+    // 1 - m = 0.498 inverted, over A's own 0.502 of red:
+    //   alpha = m + 0.502 * (1 - m), red = 0.502 * (1 - m) / alpha, blue = m / alpha
+    let nothing = [0, 0, 0, 0];
+    for (inverted, b_alone, overlap) in [(false, nothing, [156, 0, 213, 192]), (true, BLUE, [157, 0, 213, 191])] {
+        let mut package = support::cubism_draw_order_package(vec![0, 1]);
+        let a2d_pack::package::PackageModel::Cubism(ir) = &mut package.model else { panic!("fixture is Cubism") };
+        ir.drawables[1].masks = vec![0];
+        ir.drawables[1].flags |= if inverted { 0b1000 } else { 0 };
+        let page = &mut package.textures[0];
+        let mut image = a2d_render::decode_png(&page.bytes, "page").expect("the page should decode");
+        for texel in image.pixels.chunks_exact_mut(4).filter(|t| t[0] == 255) {
+            texel[3] = 128;
+        }
+        page.bytes = a2d_render::encode_png(&image).expect("the page should encode");
+
+        let mut harness = Harness::from_loaded(gpu.clone(), load_package("mask", package));
+        let image = harness.frame(0.0);
+        assert_eq!(harness.pixel_at(&image, B_ONLY.0, B_ONLY.1), b_alone, "inverted {inverted}: B alone");
+        let got = harness.pixel_at(&image, OVERLAP.0, OVERLAP.1);
+        assert!(
+            got.iter().zip(overlap).all(|(a, b)| a.abs_diff(b) <= 1),
+            "inverted {inverted}: {got:?}, not {overlap:?}"
+        );
+    }
+}
+
+#[test]
 fn a_mirrored_model_renders_as_the_horizontally_flipped_image() {
     let Some(gpu) = gpu() else { return };
     let mut plain = Harness::build(gpu.clone(), "mirror-plain");

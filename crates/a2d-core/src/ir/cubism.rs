@@ -113,10 +113,8 @@ pub struct Drawable {
     pub keyform_begin: u32,
     pub keyform_count: u32,
     pub keyform_binding: u32,
-    /// Drawables this one is clipped to. Empty when it is not masked.
-    ///
-    /// The stencil is even-odd, so masks overlapping each other cancel where
-    /// they do; a model's masks are normally disjoint.
+    /// Drawables this one is clipped to, by the alpha of their textures and
+    /// joined where they overlap. Empty when it is not masked.
     pub masks: Vec<u32>,
     /// Constant flags: bit 0 additive, bit 1 multiply, bit 2 double sided,
     /// bit 3 inverted mask.
@@ -139,6 +137,11 @@ impl Drawable {
         } else {
             BlendMode::Normal
         }
+    }
+
+    /// Whether this drawable shows where its masks are not.
+    pub fn inverted_mask(&self) -> bool {
+        self.flags & 0b0000_1000 != 0
     }
 
     pub fn vertex_count(&self) -> usize {

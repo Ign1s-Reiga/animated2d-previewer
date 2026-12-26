@@ -2,8 +2,8 @@
 //!
 //! Everything that varies per draw and *can* live in a buffer does — tint
 //! travels per vertex, the camera lives in a uniform. What is left here is only
-//! what the pipeline object genuinely has to encode: blend factors, stencil
-//! state, the target format, and whether the page is premultiplied.
+//! what the pipeline object genuinely has to encode: blend factors, how a mesh
+//! is clipped, the target format, and whether the page is premultiplied.
 
 use std::collections::HashMap;
 
@@ -19,6 +19,9 @@ use crate::gpu::GpuContext;
 /// nothing here because depth writes and tests are both disabled.
 pub const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
+/// Format of the textured-mask coverage target.
+pub(crate) const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
 /// Reference value the stencil test compares against. Masked geometry draws
 /// where the stencil is *not* this, i.e. wherever the mask polygon covered.
 pub const STENCIL_REFERENCE: u32 = 0;
@@ -28,7 +31,19 @@ struct MeshKey {
     format: wgpu::TextureFormat,
     blend: BlendMode,
     premultiplied: bool,
-    masked: bool,
+    clip: Clip,
+}
+
+/// How a mesh pipeline is clipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Clip {
+    None,
+    /// By the stencil an outline mask filled.
+    Outline,
+    /// By a textured mask's coverage.
+    Coverage {
+        inverted: bool,
+    },
 }
 
 /// Compiled pipelines, created on first use and kept for the renderer's life.
@@ -36,11 +51,14 @@ struct MeshKey {
 pub struct Pipelines {
     shader: wgpu::ShaderModule,
     mesh_layout: wgpu::PipelineLayout,
+    /// A mesh clipped by a textured mask also reads its coverage.
+    covered_layout: wgpu::PipelineLayout,
     /// The mask pass binds no texture, so it needs a layout that does not
     /// declare one — a pipeline must set every group its layout declares.
     mask_layout: wgpu::PipelineLayout,
     mesh: HashMap<MeshKey, wgpu::RenderPipeline>,
     mask: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    coverage: Option<wgpu::RenderPipeline>,
 }
 
 impl Pipelines {
@@ -48,6 +66,7 @@ impl Pipelines {
         gpu: &GpuContext,
         camera_layout: &wgpu::BindGroupLayout,
         texture_layout: &wgpu::BindGroupLayout,
+        coverage_layout: &wgpu::BindGroupLayout,
     ) -> Pipelines {
         let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("a2d character shader"),
@@ -58,18 +77,31 @@ impl Pipelines {
             bind_group_layouts: &[camera_layout, texture_layout],
             push_constant_ranges: &[],
         });
+        let covered_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("a2d covered mesh layout"),
+            bind_group_layouts: &[camera_layout, texture_layout, coverage_layout],
+            push_constant_ranges: &[],
+        });
         let mask_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("a2d mask layout"),
             bind_group_layouts: &[camera_layout],
             push_constant_ranges: &[],
         });
-        Pipelines { shader, mesh_layout, mask_layout, mesh: HashMap::new(), mask: HashMap::new() }
+        Pipelines {
+            shader,
+            mesh_layout,
+            covered_layout,
+            mask_layout,
+            mesh: HashMap::new(),
+            mask: HashMap::new(),
+            coverage: None,
+        }
     }
 
     /// Number of pipelines compiled so far. Used by tests to prove that state
     /// which should not require a new pipeline does not create one.
     pub fn compiled_count(&self) -> usize {
-        self.mesh.len() + self.mask.len()
+        self.mesh.len() + self.mask.len() + usize::from(self.coverage.is_some())
     }
 
     pub(crate) fn mesh(
@@ -78,14 +110,21 @@ impl Pipelines {
         format: wgpu::TextureFormat,
         blend: BlendMode,
         premultiplied: bool,
-        masked: bool,
+        clip: Clip,
     ) -> &wgpu::RenderPipeline {
-        let key = MeshKey { format, blend, premultiplied, masked };
-        let constants = [("premultiplied_page", f64::from(u8::from(premultiplied)))];
+        let key = MeshKey { format, blend, premultiplied, clip };
+        let mut constants = vec![("premultiplied_page", f64::from(u8::from(premultiplied)))];
+        let (entry_point, layout) = match clip {
+            Clip::Coverage { inverted } => {
+                constants.push(("mask_inverted", f64::from(u8::from(inverted))));
+                ("fs_covered", &self.covered_layout)
+            }
+            Clip::None | Clip::Outline => ("fs_main", &self.mesh_layout),
+        };
         self.mesh.entry(key).or_insert_with(|| {
             gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("a2d mesh pipeline"),
-                layout: Some(&self.mesh_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
                     entry_point: Some("vs_main"),
@@ -94,7 +133,7 @@ impl Pipelines {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(entry_point),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
                         ..Default::default()
@@ -113,11 +152,51 @@ impl Pipelines {
                     cull_mode: None,
                     ..Default::default()
                 },
-                depth_stencil: Some(depth_stencil_state(if masked {
+                depth_stencil: Some(depth_stencil_state(if clip == Clip::Outline {
                     StencilUse::TestAgainstMask
                 } else {
                     StencilUse::Ignore
                 })),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// Draws textured mask layers into the coverage target.
+    pub(crate) fn coverage(&mut self, gpu: &GpuContext) -> &wgpu::RenderPipeline {
+        self.coverage.get_or_insert_with(|| {
+            let union = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
+            };
+            gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("a2d coverage pipeline"),
+                layout: Some(&self.mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Vertex::layout()],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs_coverage"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COVERAGE_FORMAT,
+                        blend: Some(wgpu::BlendState { color: union, alpha: union }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
                 cache: None,

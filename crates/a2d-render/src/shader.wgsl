@@ -22,7 +22,11 @@ struct Camera {
 @group(1) @binding(0) var page: texture_2d<f32>;
 @group(1) @binding(1) var page_sampler: sampler;
 
+// Coverage of the textured mask in force, one linear channel, target-sized.
+@group(2) @binding(0) var mask_coverage: texture_2d<f32>;
+
 override premultiplied_page: bool;
+override mask_inverted: bool;
 
 struct VertexIn {
     @location(0) position: vec2<f32>,
@@ -49,8 +53,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn shade(in: VertexOut) -> vec4<f32> {
     var tex = textureSample(page, page_sampler, in.uv);
     if (!premultiplied_page) {
         tex = vec4<f32>(tex.rgb * tex.a, tex.a);
@@ -62,7 +65,28 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, tex.a) * in.light.a;
 }
 
-// Clipping masks. Shares the vertex format so masks and meshes can live in one
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return shade(in);
+}
+
+// Clipping by a textured mask. Same colour and alpha conventions as `fs_main`;
+// the whole premultiplied output is scaled, so every blend mode fades correctly.
+@fragment
+fn fs_covered(in: VertexOut) -> @location(0) vec4<f32> {
+    let m = textureLoad(mask_coverage, vec2<i32>(in.clip.xy), 0).r;
+    return shade(in) * select(m, 1.0 - m, mask_inverted);
+}
+
+// Textured mask layers. Writes the page's alpha (linear; the same whether the
+// page is straight or premultiplied) into a single-channel linear target, where
+// `One, OneMinusSrc` blending builds the union. Tints do not count.
+@fragment
+fn fs_coverage(in: VertexOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(page, page_sampler, in.uv).a);
+}
+
+// Outline masks. Shares the vertex format so masks and meshes can live in one
 // buffer; everything but the position is ignored. The pipeline writes no colour
 // (so no colour or alpha convention applies) and only inverts stencil, which
 // fills the polygon by the even-odd rule and so handles concave outlines without

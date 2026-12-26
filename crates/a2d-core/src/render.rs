@@ -4,6 +4,8 @@
 //! these; the renderer draws them. Nothing here may mention a source format or a
 //! game — that is what keeps the renderer neutral (spec §2, §11).
 
+use std::ops::Range;
+
 use crate::math::{Aabb, Rgb, Rgba, Vec2};
 
 /// Handle to a texture page owned by the renderer's texture cache.
@@ -64,6 +66,9 @@ pub struct RenderMesh {
     pub dark_color: Option<Rgb>,
     pub blend_mode: BlendMode,
     pub clipping_mask: Option<MaskId>,
+    /// Keep what is outside a textured mask instead of what is inside. On the
+    /// mesh, not the mask, because one mask can serve both kinds.
+    pub clip_inverted: bool,
     /// Painter-order index; lower draws first.
     pub z_order: u32,
 }
@@ -79,6 +84,7 @@ impl RenderMesh {
         self.dark_color = None;
         self.blend_mode = BlendMode::Normal;
         self.clipping_mask = None;
+        self.clip_inverted = false;
         self.z_order = 0;
     }
 
@@ -105,23 +111,53 @@ impl RenderMesh {
     }
 }
 
-/// A clipping shape in world space, as triangles.
+/// A clipping shape in world space, as triangles. It is one of two kinds.
 ///
-/// Triangles rather than an outline because the two source families disagree:
-/// a Spine clipping attachment is a polygon, while a Cubism mask is an ordinary
-/// drawable's mesh. Triangles hold both -- a polygon fans into them -- and the
-/// renderer stays neutral between the two, which is the whole point of this
-/// layer.
+/// Without `layers` it is an outline: the geometry alone clips, filled even-odd.
+/// With `layers` it is textured: each fragment contributes the alpha `a` of its
+/// layer's page, fragments combine as a union (`1 - product(1 - a)`), and the
+/// clipped mesh is multiplied by that coverage.
 #[derive(Debug, Clone, Default)]
 pub struct RenderMask {
     pub vertices: Vec<Vec2>,
     pub indices: Vec<u32>,
+    /// One per vertex for a textured mask; empty for an outline.
+    pub uvs: Vec<Vec2>,
+    pub layers: Vec<MaskLayer>,
+}
+
+/// A run of a textured mask's triangles that sample one page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskLayer {
+    pub texture: TextureId,
+    /// Range into [`RenderMask::indices`].
+    pub indices: Range<u32>,
 }
 
 impl RenderMask {
     fn reset(&mut self) {
         self.vertices.clear();
         self.indices.clear();
+        self.uvs.clear();
+        self.layers.clear();
+    }
+
+    /// Adds a textured triangle mesh, with `indices` local to `vertices`, which
+    /// makes this a textured mask. Do not mix with [`RenderMask::push_polygon`].
+    pub fn push_layer(&mut self, vertices: &[Vec2], uvs: &[Vec2], indices: &[u16], texture: TextureId) {
+        debug_assert_eq!(vertices.len(), uvs.len(), "emitter produced a malformed mask layer");
+        let base = self.vertices.len() as u32;
+        let start = self.indices.len() as u32;
+        self.vertices.extend_from_slice(vertices);
+        self.indices.extend(indices.iter().map(|i| base + *i as u32));
+        let end = self.indices.len() as u32;
+        self.uvs.extend_from_slice(uvs);
+        // Stay parallel to the vertices even if the input was not.
+        self.uvs.resize(self.vertices.len(), Vec2::ZERO);
+        match self.layers.last_mut() {
+            Some(last) if last.texture == texture && last.indices.end == start => last.indices.end = end,
+            _ => self.layers.push(MaskLayer { texture, indices: start..end }),
+        }
     }
 
     /// Adds a polygon as a fan from its first vertex.
@@ -138,17 +174,6 @@ impl RenderMask {
         for i in 1..polygon.len() as u32 - 1 {
             self.indices.extend_from_slice(&[base, base + i, base + i + 1]);
         }
-    }
-
-    /// Adds a triangle mesh, with `indices` local to `vertices`.
-    ///
-    /// Beware that the stencil is even-odd, so two shapes added to the *same*
-    /// mask cancel where they overlap instead of uniting. Disjoint shapes --
-    /// which is what a model's masks normally are -- combine correctly.
-    pub fn push_mesh(&mut self, vertices: &[Vec2], indices: &[u16]) {
-        let base = self.vertices.len() as u32;
-        self.vertices.extend_from_slice(vertices);
-        self.indices.extend(indices.iter().map(|i| base + *i as u32));
     }
 }
 
@@ -336,6 +361,37 @@ mod tests {
         assert_eq!(list.mask(id).unwrap().vertices.len(), 3);
         assert_eq!(list.mask(id).unwrap().indices, [0, 1, 2]);
         assert!(list.mask(MaskId(99)).is_none());
+    }
+
+    #[test]
+    fn push_layer_rebases_indices_and_merges_one_page() {
+        let mut mask = RenderMask::default();
+        let tri = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
+        for page in [1, 1, 2] {
+            mask.push_layer(&tri, &tri, &[0, 1, 2], TextureId(page));
+        }
+        assert_eq!(mask.indices, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(mask.uvs.len(), mask.vertices.len());
+        assert_eq!(
+            mask.layers,
+            [MaskLayer { texture: TextureId(1), indices: 0..6 }, MaskLayer { texture: TextureId(2), indices: 6..9 }]
+        );
+    }
+
+    #[test]
+    fn a_recycled_mask_and_mesh_carry_no_clipping_state() {
+        let mut list = RenderList::new();
+        let mut mask = list.take_mask();
+        mask.push_layer(&[Vec2::ZERO; 3], &[Vec2::ZERO; 3], &[0, 1, 2], TextureId(1));
+        list.push_mask_shape(mask);
+        let mut mesh = quad(0);
+        mesh.clip_inverted = true;
+        list.push_mesh(mesh);
+        list.clear();
+        let mask = list.take_mask();
+        assert!(mask.vertices.is_empty() && mask.indices.is_empty());
+        assert!(mask.uvs.is_empty() && mask.layers.is_empty());
+        assert!(!list.take_mesh().clip_inverted);
     }
 
     #[test]
