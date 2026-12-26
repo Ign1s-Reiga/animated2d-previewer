@@ -7,9 +7,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use a2d_core::ir::cubism::{CubismIr, HitArea, HitPrecision, Motion, Physics};
+use a2d_core::ir::cubism::{
+    CubismIr, HitArea, HitPrecision, LookAxis, LookBlend, LookParameter, LookRig, Motion, Physics,
+};
 use a2d_core::{DecodeError, Degradation, LoadReport};
 use a2d_cubism::model3::{Model3, MotionRef};
+use a2d_cubism::CubismEval;
 use a2d_pack::manifest::TextureEntry;
 use a2d_pack::package::TextureFile;
 use a2d_pack::Package;
@@ -23,6 +26,21 @@ const MODEL3_SUFFIX: &str = ".model3.json";
 const MAX_PAGES: usize = 256;
 /// Files that only a Cubism export holds, by name.
 const SIDECARS: [&str; 6] = [".moc3", ".motion3.json", ".physics3.json", ".cdi3.json", ".pose3.json", ".exp3.json"];
+
+/// The standard parameters that turn a model toward a point, with the axis each
+/// follows and its value when the point is half a canvas height away. These are
+/// the numbers of the native sample; its head tilt (`ParamAngleZ`) is left out,
+/// because it follows the product of both axes. The eyes come first: see
+/// [`standard_look`].
+const LOOK: [(&str, LookAxis, f32); 5] = [
+    ("ParamEyeBallX", LookAxis::X, 1.0),
+    ("ParamEyeBallY", LookAxis::Y, 1.0),
+    ("ParamAngleX", LookAxis::X, 30.0),
+    ("ParamAngleY", LookAxis::Y, 30.0),
+    ("ParamBodyAngleX", LookAxis::X, 10.0),
+];
+/// Smoothing time of the look, in seconds: what every rig found in a Unity bundle states.
+const LOOK_DAMPING: f32 = 0.15;
 
 /// What an import found.
 #[derive(Debug, Clone)]
@@ -252,6 +270,7 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     if listed.hit_areas.is_empty() {
         model.hit_areas = named_hit_areas(&model.drawable_ids, &model.motions, report);
     }
+    model.look = standard_look(&model, report);
     let physics = listed.physics.as_deref().and_then(|file| physics(dir, file, report));
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
@@ -375,6 +394,71 @@ fn named_hit_areas(drawable_ids: &[String], motions: &[Motion], report: &mut Loa
     areas
 }
 
+/// A look-at rig over the [`LOOK`] parameters the model has. No file of a loose
+/// folder states one: the source application sets it up in code. It rests at its
+/// own centre, so it changes nothing until a host drives it.
+///
+/// The centre is the mean of the visible points that move with the first of them
+/// to move any, in the default pose: the eyes, else the head. The native sample
+/// measures from the middle of the canvas, which lies far from the face in a
+/// full-body model.
+fn standard_look(model: &CubismIr, report: &mut LoadReport) -> Option<LookRig> {
+    let driven: Vec<_> =
+        LOOK.iter().filter_map(|look| Some((model.parameters.iter().position(|p| p.id == look.0)?, look))).collect();
+    if driven.is_empty() {
+        return None;
+    }
+    let rest: Vec<f32> = model.parameters.iter().map(|p| p.default).collect();
+    let pose = model.pose(&rest);
+    let middle_of_moved = |index: usize| {
+        let posed = |value: f32| {
+            let mut values = rest.clone();
+            values[index] = value;
+            model.pose(&values).drawables
+        };
+        let (low, high) = (posed(model.parameters[index].minimum), posed(model.parameters[index].maximum));
+        let (mut x, mut y, mut count) = (0.0, 0.0, 0.0);
+        for (drawable, points) in pose.drawables.iter().enumerate() {
+            if pose.opacities[drawable] > 0.0 && !pose.unstable.contains(&drawable) {
+                let ends = low[drawable].iter().zip(&high[drawable]);
+                for (point, _) in points.iter().zip(ends).filter(|(_, (low, high))| low != high) {
+                    (x, y, count) = (x + point.0, y + point.1, count + 1.0);
+                }
+            }
+        }
+        (count > 0.0).then(|| (x / count, y / count, 0.0))
+    };
+    let half_height = model.canvas.size.1 / model.canvas.pixels_per_unit / 2.0;
+    let rig = driven
+        .iter()
+        .find_map(|(index, _)| middle_of_moved(*index))
+        .map(|center| LookRig {
+            blend: LookBlend::Additive,
+            damping: LOOK_DAMPING,
+            rest_target: center,
+            center,
+            parameters: driven
+                .iter()
+                .map(|(_, (id, axis, reach))| LookParameter {
+                    parameter: id.to_string(),
+                    axis: *axis,
+                    factor: reach / half_height,
+                })
+                .collect(),
+        })
+        // A package refuses a rig with a number that is not finite.
+        .filter(|rig| rig.problem(&model.parameters).is_none());
+    let names = driven.iter().map(|(_, look)| look.0).collect::<Vec<_>>().join(", ");
+    report.info(match rig {
+        Some(_) => format!(
+            "look-at rig inferred from the standard parameters {names}: the files state none; it moves nothing until \
+             the viewer follows the cursor"
+        ),
+        None => format!("no look-at rig: the standard parameters {names} move nothing visible"),
+    });
+    rig
+}
+
 /// The `LipSync` ids that are parameters of the model, for the motions' mouth curves.
 fn mouth_parameters(listed: &[String], model: &CubismIr, report: &mut LoadReport) -> Vec<String> {
     let (found, missing): (Vec<String>, Vec<String>) =
@@ -489,7 +573,10 @@ fn physics(dir: &Path, file: &str, report: &mut LoadReport) -> Option<Physics> {
 mod tests {
     use super::*;
     use crate::games::{guess_importer, Importer};
+    use a2d_core::ir::cubism::{Canvas, Drawable, KeyformBinding, Parameter, ParameterBinding};
+    use a2d_core::AnimatedModel;
     use a2d_cubism::moc3::testing::Builder;
+    use a2d_cubism::GenericCubismModel;
 
     const PHYSICS: &str = r#"{"Version":3,"Meta":{"EffectiveForces":{"Gravity":{"X":0,"Y":-1},"Wind":{"X":0,"Y":0}}},
         "PhysicsSettings":[{"Id":"S","Input":[{"Source":{"Target":"Parameter","Id":"ParamAngleX"},"Weight":100,"Type":"X","Reflect":false}],
@@ -744,6 +831,123 @@ mod tests {
         assert_eq!(report.matches("Nope").count(), 1, "{report}");
     }
 
+    /// A canvas 8 units high, and a mesh per parameter: two points that move with
+    /// it, on average at (10 * place + 2, 4), and one that stays at (99, 99), in
+    /// the file's downward y.
+    fn a_mesh_per_parameter(ids: &[&str]) -> CubismIr {
+        let mut ir = CubismIr {
+            canvas: Canvas { pixels_per_unit: 10.0, origin: (0.0, 0.0), size: (100.0, 80.0) },
+            ..CubismIr::default()
+        };
+        for (i, id) in ids.iter().enumerate() {
+            let index = i as u32;
+            ir.parameters.push(Parameter { id: id.to_string(), minimum: -1.0, maximum: 1.0, default: 0.0 });
+            ir.parameter_bindings.push(ParameterBinding { parameter: index, keys: vec![-1.0, 0.0, 1.0] });
+            ir.keyform_bindings.push(KeyformBinding { axes: vec![index] });
+            ir.drawables.push(Drawable {
+                id: format!("mesh of {id}"),
+                parent_deformer: None,
+                uvs: vec![(0.0, 0.0); 3],
+                indices: Vec::new(),
+                keyform_begin: 3 * index,
+                keyform_count: 3,
+                keyform_binding: index,
+                masks: Vec::new(),
+                flags: 0,
+                part: None,
+                texture: 0,
+            });
+            for step in [-1.0, 0.0, 1.0] {
+                ir.keyforms.drawable_offsets.push(ir.keyforms.positions.len() as u32);
+                let x = 10.0 * i as f32 + step;
+                ir.keyforms.positions.extend([x, 2.0, x + 4.0, 6.0, 99.0, 99.0]);
+            }
+        }
+        ir
+    }
+
+    #[test]
+    fn a_look_rig_turns_the_model_only_once_it_is_driven() {
+        let (found, report) = Folder::complete("look").import();
+        let ir = found.package.model.as_cubism().expect("cubism");
+        let rig = ir.look.as_ref().expect("a rig");
+        assert_eq!((rig.blend, rig.damping, rig.rest_target), (LookBlend::Additive, 0.15, rig.center));
+        assert!(report.contains("look-at rig inferred from the standard parameters ParamAngleX:"), "{report}");
+
+        let mut model = GenericCubismModel::load(ir.clone(), "with");
+        let mut without = GenericCubismModel::load(CubismIr { look: None, ..ir.clone() }, "without");
+        let step = std::time::Duration::from_millis(50);
+        for _ in 0..50 {
+            model.update(step).expect("updates");
+            without.update(step).expect("updates");
+            assert_eq!(model.pose(), without.pose());
+        }
+        // The motion keys 0 to 10; half a canvas height to the left takes 30 off.
+        let half_height = ir.canvas.size.1 / ir.canvas.pixels_per_unit / 2.0;
+        model.set_look_target(Some(a2d_core::Vec2::new(rig.center.0 - half_height, rig.center.1)));
+        for _ in 0..50 {
+            model.update(step).expect("updates");
+            without.update(step).expect("updates");
+        }
+        let angle = |m: &GenericCubismModel| m.parameter_value("ParamAngleX").expect("the parameter");
+        assert!((angle(&model) - (angle(&without) - 30.0)).abs() < 1e-2, "{} {}", angle(&model), angle(&without));
+    }
+
+    #[test]
+    fn a_look_rig_is_centred_on_what_the_eyes_move_else_on_the_head() {
+        let mut ir = a_mesh_per_parameter(&[
+            "ParamAngleY",
+            "ParamOther",
+            "ParamEyeBallY",
+            "ParamBodyAngleX",
+            "ParamEyeBallX",
+            "ParamAngleX",
+        ]);
+        let rig = |ir: &CubismIr| standard_look(ir, &mut LoadReport::new());
+        let center = |ir: &CubismIr| rig(ir).map(|r| r.center);
+        let found = rig(&ir).expect("a rig");
+        assert_eq!((found.center, found.rest_target), ((42.0, -4.0, 0.0), (42.0, -4.0, 0.0)));
+        // Half the canvas is 4 units high.
+        let driven: Vec<_> = found.parameters.iter().map(|p| (p.parameter.as_str(), p.axis, p.factor)).collect();
+        let want = [
+            ("ParamEyeBallX", LookAxis::X, 0.25),
+            ("ParamEyeBallY", LookAxis::Y, 0.25),
+            ("ParamAngleX", LookAxis::X, 7.5),
+            ("ParamAngleY", LookAxis::Y, 7.5),
+            ("ParamBodyAngleX", LookAxis::X, 2.5),
+        ];
+        assert_eq!(driven, want);
+
+        // The default pose counts, also at an end of the range.
+        ir.parameters[4].default = 1.0;
+        assert_eq!(center(&ir), Some((43.0, -4.0, 0.0)));
+
+        // Eyes that are hidden, that move nothing or that cannot be posed are passed over.
+        ir.drawable_keyform_opacities = (0..18).map(|k| if k / 3 == 4 { 0.0 } else { 1.0 }).collect();
+        assert_eq!(center(&ir), Some((22.0, -4.0, 0.0)));
+        ir.parameter_bindings[2].parameter = 1;
+        assert_eq!(center(&ir), Some((52.0, -4.0, 0.0)));
+        ir.keyforms.positions[(3 * 5 + 1) * 6] = f32::NAN;
+        assert_eq!(center(&ir), Some((2.0, -4.0, 0.0)));
+    }
+
+    #[test]
+    fn no_look_rig_is_made_where_nothing_would_turn() {
+        let mut report = LoadReport::new();
+        assert_eq!(standard_look(&a_mesh_per_parameter(&["ParamOther"]), &mut report), None);
+        assert!(report.is_empty(), "{report}");
+
+        let mut ir = a_mesh_per_parameter(&["ParamAngleX"]);
+        ir.drawable_keyform_opacities = vec![0.0; 3];
+        assert_eq!(standard_look(&ir, &mut report), None);
+        assert!(report.to_string().contains("ParamAngleX move nothing visible"), "{report}");
+
+        // A rig a package would refuse.
+        ir.drawable_keyform_opacities.clear();
+        ir.canvas.size.1 = 0.0;
+        assert_eq!(standard_look(&ir, &mut report), None);
+    }
+
     #[test]
     fn one_file_listed_with_two_fades_takes_the_first_and_says_so() {
         let folder = Folder::complete("fades");
@@ -828,7 +1032,7 @@ mod tests {
 
         let (areas, report) = import(r#"{"Id":"ArtMesh1","Name":"Listed"}"#);
         assert_eq!(areas, [area("Listed", 1)]);
-        assert!(!report.contains("inferred"), "{report}");
+        assert!(!report.contains("hit areas inferred"), "{report}");
     }
 
     #[test]
@@ -852,7 +1056,7 @@ mod tests {
         // Alone it is no area, and neither is a shared name without the prefix.
         let (areas, report) = infer(&["Effect", "TouchHead"], &["effect", "touch_head_2"]);
         assert!(areas.is_empty());
-        assert!(!report.contains("inferred"), "{report}");
+        assert!(!report.contains("hit areas inferred"), "{report}");
     }
 
     #[test]
