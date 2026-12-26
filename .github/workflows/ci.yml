@@ -57,9 +57,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # A2D_REQUIRE_GPU is deliberately unset: a runner has no adapter, and the
-      # GPU and window tests skip themselves rather than fail.
+      # A2D_REQUIRE_GPU is deliberately unset: a runner has no display, and the
+      # window tests skip themselves rather than fail.
       - run: cargo test --workspace --locked
+
+      # The runner does have an adapter, so its render tests must draw, not skip:
+      # they have caught a fault that Windows did not show.
+      - run: cargo test -p a2d-render --test render --locked
+        env:
+          A2D_REQUIRE_GPU: 1
 
   windows:
     # The DirectComposition surface and the global cursor query are compiled
