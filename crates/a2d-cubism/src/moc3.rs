@@ -324,8 +324,8 @@ mod count {
 /// Every one of the model's keyform offsets is reproduced exactly by this rule,
 /// which is what identified it: the padding is for vectorised evaluation, and
 /// it has to be stepped over rather than read.
-fn padded_points(points: u32) -> u32 {
-    points.div_ceil(8) * 8
+fn padded_points(points: u32) -> u64 {
+    u64::from(points).div_ceil(8) * 8
 }
 
 /// A parsed MOC3 file: the normalized model, plus the container it arrived in.
@@ -1338,7 +1338,7 @@ fn read_warp_deformers(
     for i in 0..n {
         // A grid is a lattice, so its point count follows from its divisions.
         // This is the check that these three arrays belong together.
-        let expected_points = (div_a[i] as u64 + 1) * (div_b[i] as u64 + 1);
+        let expected_points = (div_a[i] as u64 + 1).saturating_mul(div_b[i] as u64 + 1);
         if points[i] as u64 != expected_points {
             return Err(DecodeError::corrupt(format!(
                 "warp deformer {i} declares {} grid points but {}x{} divisions imply {expected_points}",
@@ -1388,7 +1388,9 @@ fn read_keyforms(
     let warp_keyforms = checked_count(counts_at(bytes, sections, count::WARP_KEYFORMS)?, 4, bytes, "warp keyform")?;
     let drawable_keyforms =
         checked_count(counts_at(bytes, sections, count::DRAWABLE_KEYFORMS)?, 4, bytes, "drawable keyform")?;
-    if float_count == 0 {
+    // Only a model with no keyforms may state no coordinates: posing allocates
+    // whatever grid a warp declares.
+    if float_count == 0 && warp_keyforms == 0 && drawable_keyforms == 0 {
         return Ok(Keyforms::default());
     }
 
@@ -1396,7 +1398,7 @@ fn read_keyforms(
     let mut warp_offsets = Vec::with_capacity(warp_keyforms);
     let mut at = 0u64;
     for warp in warps {
-        let stride = padded_points(warp.point_count) as u64 * 2;
+        let stride = padded_points(warp.point_count) * 2;
         for k in 0..warp.keyform_count as usize {
             let index = warp.keyform_begin as usize + k;
             let stored = u32_at(bytes, offsets_at + index * 4)? as u64;
@@ -1419,7 +1421,7 @@ fn read_keyforms(
     // Drawable keyforms are not listed; they continue where the warps stopped.
     let mut drawable_offsets = Vec::with_capacity(drawable_keyforms);
     for drawable in drawables {
-        let stride = padded_points(drawable.vertex_count() as u32) as u64 * 2;
+        let stride = padded_points(drawable.vertex_count() as u32) * 2;
         for _ in 0..drawable.keyform_count {
             drawable_offsets.push(at as u32);
             at += stride;
@@ -3297,6 +3299,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_grid_the_stored_coordinates_do_not_hold_is_refused() {
+        // The first states no coordinates at all. The others state the drawable's
+        // alone, which fits once a size overflows to 0: the second's when it is
+        // padded, the third's when its divisions are multiplied.
+        let drawable_floats = padded_points(3) as u32 * 2 * 3;
+        for (div_a, div_b, points, floats) in [
+            (65_534, 65_534, 65_535 * 65_535, 0),
+            (65_534, 65_536, u32::MAX, drawable_floats),
+            (u32::MAX, u32::MAX, 0, drawable_floats),
+        ] {
+            let mut bytes = Builder::new().build();
+            patch_u32(&mut bytes, section::WARP_DIVISIONS_A, 0, div_a);
+            patch_u32(&mut bytes, section::WARP_DIVISIONS_B, 0, div_b);
+            patch_u32(&mut bytes, section::WARP_GRID_POINTS, 0, points);
+            patch_u32(&mut bytes, section::COUNTS, count::KEYFORM_POSITION_FLOATS, floats);
+            (0..3).for_each(|k| patch_u32(&mut bytes, section::KEYFORM_POSITION_OFFSETS, k, 0));
+            assert!(Moc3::parse(&bytes).is_err(), "{div_a}x{div_b} divisions");
+        }
+    }
+
+    #[test]
     fn a_keyform_offset_that_disagrees_with_the_layout_is_refused() {
         // The pool layout is derived, not read, so a stored offset that does
         // not match it means the derivation is wrong -- which must be loud.
@@ -3385,7 +3408,7 @@ pub(crate) mod tests {
         for (name, bytes) in variants {
             assert!(Moc3::parse(&bytes).is_ok(), "{name}: baseline must parse");
             a2d_core::sweep::sweep(&format!("moc3 {name}"), &bytes, |b| {
-                let _ = Moc3::parse(b);
+                let _ = Moc3::parse(b).map(|moc| crate::CubismEval::pose(&*moc, &[]));
             });
         }
     }

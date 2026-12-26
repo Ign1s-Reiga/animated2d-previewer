@@ -826,6 +826,15 @@ fn validate_references(ir: &CubismIr) -> Result<(), DecodeError> {
         }
     }
 
+    // Posing allocates every grid, and a grid has at least one keyform of its own.
+    let points: u64 = ir.warp_deformers.iter().map(|w| u64::from(w.point_count)).sum();
+    if points * 2 > ir.keyforms.positions.len() as u64 {
+        return Err(DecodeError::corrupt(format!(
+            "the warp grids have {points} points, more than the {} stored coordinates hold",
+            ir.keyforms.positions.len()
+        )));
+    }
+
     for b in &ir.parameter_bindings {
         if b.parameter as usize >= ir.parameters.len() {
             return Err(out_of_range("bound parameter", b.parameter as usize, ir.parameters.len()));
@@ -1066,8 +1075,8 @@ fn read_warp(r: &mut Reader<'_>) -> Result<WarpDeformer, DecodeError> {
     };
     // The grid is a lattice, so its point count is fixed by its divisions. A
     // package disagreeing with itself here would index past the pool.
-    let expected = (d.divisions.0 + 1).saturating_mul(d.divisions.1 + 1);
-    if d.point_count != expected {
+    let expected = (u64::from(d.divisions.0) + 1).saturating_mul(u64::from(d.divisions.1) + 1);
+    if u64::from(d.point_count) != expected {
         return Err(DecodeError::corrupt(format!(
             "warp {:?} declares {} points for a {:?} grid, which needs {expected}",
             d.id, d.point_count, d.divisions
@@ -1235,6 +1244,18 @@ mod tests {
         let bytes = Package::from_cubism(ir, "test", "x").encode_model().unwrap();
         let err = Package::decode_model(&bytes).expect_err("a mismatched grid should be refused");
         assert!(format!("{err}").contains("points for a"), "{err}");
+    }
+
+    #[test]
+    fn a_warp_grid_the_stored_coordinates_do_not_hold_is_refused() {
+        // Each product is wrong or too large in 32 bits.
+        for (divisions, points) in [(65_534, 65_535 * 65_535), (65_535, 0), (65_535, u32::MAX), (u32::MAX, 0)] {
+            let mut ir = model();
+            ir.warp_deformers[0].divisions = (divisions, divisions);
+            ir.warp_deformers[0].point_count = points;
+            let bytes = Package::from_cubism(ir, "test", "x").encode_model().unwrap();
+            assert!(Package::decode_model(&bytes).is_err(), "{divisions} divisions, {points} points");
+        }
     }
 
     #[test]
