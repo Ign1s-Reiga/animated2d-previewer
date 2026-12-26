@@ -223,8 +223,9 @@ fn address_mode(wrap: TextureWrap) -> wgpu::AddressMode {
 pub struct GpuTexture {
     pub width: u32,
     pub height: u32,
-    /// Whether the stored pixels have alpha already multiplied in. Selects the
-    /// blend factors, not a shader branch.
+    /// Whether the stored pixels have alpha already multiplied in. The shader
+    /// premultiplies the pages that do not, so everything it outputs is
+    /// premultiplied.
     pub premultiplied_alpha: bool,
     bind_group: wgpu::BindGroup,
 }
