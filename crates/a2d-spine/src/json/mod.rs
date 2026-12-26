@@ -75,7 +75,7 @@ pub fn decode(
     }
     f.finish(report);
 
-    crate::normalize::finish(&mut ir, report);
+    crate::normalize::finish(&mut ir, report)?;
     Ok(ir)
 }
 
@@ -1211,5 +1211,24 @@ mod tests {
         assert!(ir.resolve_attachment(blue, SlotId(0), "shirt").is_none());
         let text = report.to_string();
         assert!(text.contains("1 repeated JSON key(s) (skeleton.skins.blue)"), "{text}");
+    }
+
+    #[test]
+    fn a_draw_order_that_makes_one_frame_too_big_is_refused() {
+        // One mesh of 30,000 indices, and a key that puts its slot in all 40 places.
+        let indices = vec!["0"; 30_000].join(",");
+        let slots: Vec<String> = (0..40).map(|i| format!("{{\"name\":\"s{i}\",\"bone\":\"root\"}}")).collect();
+        let moves: Vec<String> = (0..40).map(|i| format!("{{\"slot\":\"s0\",\"offset\":{i}}}")).collect();
+        let bytes = skeleton(&format!(
+            "\"bones\":[{{\"name\":\"root\"}}],\"slots\":[{}],\
+             \"skins\":[{{\"name\":\"default\",\"attachments\":{{\"s0\":{{\"m\":{{\"type\":\"mesh\",\
+             \"uvs\":[0,0,1,0,1,1],\"vertices\":[0,0,1,0,1,1],\"triangles\":[{indices}]}}}}}}}}],\
+             \"animations\":{{\"a\":{{\"drawOrder\":[{{\"offsets\":[{}]}}]}}}}",
+            slots.join(","),
+            moves.join(",")
+        ));
+        let d = detect::detect(&bytes).expect("detectable");
+        let err = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).unwrap_err().to_string();
+        assert!(err.contains("one frame can hold"), "{err}");
     }
 }

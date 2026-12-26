@@ -915,6 +915,26 @@ mod tests {
     }
 
     #[test]
+    fn slots_that_make_one_frame_too_big_are_rejected_on_load() {
+        // 17 slots share one mesh of a sixteenth of the limit.
+        let mut ir = rich_ir();
+        let (slot, entry) = (ir.slots[0].clone(), ir.skins[0].entries[0].clone());
+        let id = AttachmentId::from_index(ir.attachments.len()).unwrap();
+        let mut shared = ir.attachments.iter().find(|a| matches!(a.kind, AttachmentKind::Mesh(_))).unwrap().clone();
+        let AttachmentKind::Mesh(mesh) = &mut shared.kind else { unreachable!() };
+        mesh.triangles = vec![0; MAX_FRAME_GEOMETRY / 16 / 3 * 3];
+        ir.attachments.push(shared);
+        for _ in 0..17 {
+            let slot_id = SlotId::from_index(ir.slots.len()).unwrap();
+            ir.slots.push(slot.clone());
+            ir.skins[0].entries.push(SkinEntry { slot: slot_id, attachment: id, ..entry.clone() });
+        }
+        let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
+        let err = Package::decode_model(&bytes).unwrap_err();
+        assert!(err.to_string().contains("one frame can hold"), "{err}");
+    }
+
+    #[test]
     fn the_manifest_is_derived_from_the_model() {
         let package = Package::from_spine(rich_ir(), "Hero");
         assert_eq!(package.manifest.display_name, "Hero");
