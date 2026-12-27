@@ -325,6 +325,11 @@ struct Opened {
     surface_config: wgpu::SurfaceConfiguration,
 }
 
+/// Whether a surface format takes the renderer's colours as they are.
+fn is_plain(format: wgpu::TextureFormat) -> bool {
+    matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm)
+}
+
 /// Picks a format and alpha mode and configures the surface for the first time.
 ///
 /// Errors are captured with error scopes and returned: left alone, wgpu sends
@@ -336,9 +341,9 @@ fn configure_first(target: &Target) -> Result<(wgpu::TextureFormat, wgpu::Surfac
     if caps.formats.is_empty() {
         return Err("the surface offers no usable texture format".into());
     }
-    // An sRGB target keeps on-screen output matching the offscreen path;
-    // without one the character would render noticeably too bright.
-    let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+    // The renderer writes encoded colours, so an sRGB target would encode them
+    // twice, and a floating-point one would be read as linear light.
+    let format = caps.formats.iter().copied().find(|f| is_plain(*f)).unwrap_or(caps.formats[0]);
 
     // The renderer writes premultiplied alpha, so ask the compositor to
     // treat it that way. Falling back to opaque loses transparency but is
@@ -646,8 +651,8 @@ impl App {
         let Opened { target, format, surface_config } = opened;
         let alpha_mode = surface_config.alpha_mode;
 
-        if !format.is_srgb() {
-            self.report.note("this surface offers no sRGB format; colours may look brighter than intended");
+        if !is_plain(format) {
+            self.report.note(format!("this surface offers no plain 8-bit format ({format:?}); colours may be off"));
         }
         if let Some(reason) = &fallback_reason {
             self.report.note(format!("DirectComposition was unavailable ({reason}); using a plain window surface"));

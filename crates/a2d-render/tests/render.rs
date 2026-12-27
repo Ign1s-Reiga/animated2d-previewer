@@ -170,8 +170,9 @@ fn half_alpha_over_nothing_keeps_its_colour_and_halves_its_alpha() {
     let image = render(&gpu, &mut renderer, &target, &list);
 
     let p = pixel(&image, 32, 32);
-    // Alpha is stored linearly, so half really is about half.
-    assert!((120..=136).contains(&p[3]), "alpha should be about half, got {}", p[3]);
+    // Read-back raises alpha to the brightest colour, so this also says that the
+    // frame held no colour above its alpha, which would glow over the desktop.
+    assert!((127..=128).contains(&p[3]), "alpha should be half, got {}", p[3]);
     // Read-back is straight alpha, so the colour is the one that was drawn --
     // white -- rather than the halved value the frame holds premultiplied.
     assert!(p[0] >= 250, "colour should come back white, got {}", p[0]);
@@ -193,8 +194,8 @@ fn half_alpha_blends_towards_the_background() {
 
     let p = pixel(&image, 32, 32);
     assert_eq!(p[3], 255, "an opaque background stays opaque");
-    // Colour is sRGB-encoded, so linear 0.5 lands near 188 rather than 128.
-    assert!(p[0] > 150 && p[0] < 220, "colour should be a blended mid-tone, got {}", p[0]);
+    // Half of the stored value, not of the light, which would be 188.
+    assert!((127..=128).contains(&p[0]), "colour should be halfway, got {}", p[0]);
 }
 
 #[test]
@@ -517,7 +518,7 @@ fn a_mask_id_that_does_not_exist_draws_nothing_rather_than_everything() {
     assert_eq!(pixel(&image, 32, 32)[3], 0, "a dangling mask should clip everything away");
 }
 
-/// Draws `mesh` over an opaque linear grey, sampling a 1x1 page of `texel`, and
+/// Draws `mesh` over an opaque grey, sampling a 1x1 page of `texel`, and
 /// returns the centre pixel.
 fn over_grey(gpu: &GpuContext, texel: [u8; 4], premultiplied: bool, grey: f32, mesh: RenderMesh) -> [u8; 4] {
     let mut renderer = Renderer::new(gpu.clone());
@@ -548,17 +549,17 @@ fn assert_near(got: [u8; 4], want: [u8; 4], what: &str) {
 fn a_faded_white_multiply_leaves_the_background_as_it_is() {
     let Some(gpu) = gpu() else { return };
     let mesh = full_quad(Rgba::new(1.0, 1.0, 1.0, 0.5), BlendMode::Multiply);
-    // src 0.5, a 0.5: 0.5*0.25 + 0.25*(1-0.5) = 0.25 linear = sRGB 137.
-    assert_near(over_grey(&gpu, [255; 4], false, 0.25, mesh), [137, 137, 137, 255], "multiply");
+    // src 0.5, a 0.5: 0.5*0.25 + 0.25*(1-0.5) = 0.25 = 64.
+    assert_near(over_grey(&gpu, [255; 4], false, 0.25, mesh), [64, 64, 64, 255], "multiply");
 }
 
 #[test]
 fn a_fully_transparent_texel_does_not_brighten_multiply_or_screen() {
     let Some(gpu) = gpu() else { return };
     for blend in [BlendMode::Multiply, BlendMode::Screen] {
-        // src 0, a 0: the background, 0.25 linear = sRGB 137.
+        // src 0, a 0: the background, 0.25 = 64.
         let got = over_grey(&gpu, [255, 255, 255, 0], false, 0.25, full_quad(Rgba::WHITE, blend));
-        assert_near(got, [137, 137, 137, 255], &format!("{blend:?}"));
+        assert_near(got, [64, 64, 64, 255], &format!("{blend:?}"));
     }
 }
 
@@ -566,8 +567,8 @@ fn a_fully_transparent_texel_does_not_brighten_multiply_or_screen() {
 fn a_tint_alpha_fades_the_colour_of_a_premultiplied_page() {
     let Some(gpu) = gpu() else { return };
     let mesh = full_quad(Rgba::new(1.0, 1.0, 1.0, 0.5), BlendMode::Normal);
-    // 1.0*0.5 over black = 0.5 linear = sRGB 188.
-    assert_near(over_grey(&gpu, [255; 4], true, 0.0, mesh), [188, 188, 188, 255], "faded");
+    // 1.0*0.5 over black = 0.5 = 128.
+    assert_near(over_grey(&gpu, [255; 4], true, 0.0, mesh), [128, 128, 128, 255], "faded");
 }
 
 #[test]
@@ -575,8 +576,8 @@ fn a_dark_tint_on_a_straight_page_is_scaled_by_the_texel_alpha() {
     let Some(gpu) = gpu() else { return };
     let mut mesh = full_quad(Rgba::WHITE, BlendMode::Normal);
     mesh.dark_color = Some(Rgb::new(0.0, 1.0, 0.5));
-    // c = (1,0,0), a = 128/255: a * ((1-c)*dark + c) = (0.502, 0.502, 0.251) = sRGB (188, 188, 137).
-    assert_near(over_grey(&gpu, [255, 0, 0, 128], false, 0.0, mesh), [188, 188, 137, 255], "dark tint");
+    // c = (1,0,0), a = 128/255: a * ((1-c)*dark + c) = (0.502, 0.502, 0.251) = (128, 128, 64).
+    assert_near(over_grey(&gpu, [255, 0, 0, 128], false, 0.0, mesh), [128, 128, 64, 255], "dark tint");
 }
 
 #[test]
@@ -584,32 +585,40 @@ fn a_tint_alpha_fades_the_dark_tint_too() {
     let Some(gpu) = gpu() else { return };
     let mut mesh = full_quad(Rgba::new(1.0, 1.0, 1.0, 0.5), BlendMode::Normal);
     mesh.dark_color = Some(Rgb::new(0.0, 1.0, 0.5));
-    // c*a = (0.5,0,0), a = 0.5: ((a - c*a)*dark + c*a) * 0.5 = (0.25, 0.25, 0.125) = sRGB (137, 137, 99).
-    assert_near(over_grey(&gpu, [188, 0, 0, 128], true, 0.0, mesh), [137, 137, 99, 255], "faded dark tint");
+    // c*a = (0.5,0,0), a = 0.5: ((a - c*a)*dark + c*a) * 0.5 = (0.25, 0.25, 0.125) = (64, 64, 32).
+    assert_near(over_grey(&gpu, [128, 0, 0, 128], true, 0.0, mesh), [64, 64, 32, 255], "faded dark tint");
 }
 
 #[test]
 fn a_tint_that_overshoots_one_does_not_brighten() {
     let Some(gpu) = gpu() else { return };
     let mesh = full_quad(Rgba::new(1.2, 1.2, 1.2, 1.2), BlendMode::Normal);
-    // The page's own 0.5 linear = sRGB 188; unclamped, 0.5*1.2*1.2 = 221.
-    assert_near(over_grey(&gpu, [188, 188, 188, 255], false, 0.0, mesh), [188, 188, 188, 255], "overshoot");
+    // The page's own 128; unclamped, 128*1.2*1.2 = 184.
+    assert_near(over_grey(&gpu, [128, 128, 128, 255], false, 0.0, mesh), [128, 128, 128, 255], "overshoot");
+}
+
+#[test]
+fn a_tint_scales_the_stored_value_of_a_page() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = full_quad(Rgba::new(0.5, 0.25, 1.0, 1.0), BlendMode::Normal);
+    // 200*0.5, 200*0.25 and 200. Tinting the light instead would give 146 for the first.
+    assert_near(over_grey(&gpu, [200, 200, 200, 255], false, 0.0, mesh), [100, 50, 200, 255], "tint");
 }
 
 #[test]
 fn straight_and_premultiplied_pages_of_one_colour_draw_the_same_pixel() {
     let Some(gpu) = gpu() else { return };
-    // Linear c = (1, 0.5, 0), a = 0.502. The premultiplied page stores c*a
-    // (0.502, 0.252, 0) sRGB-encoded. Over linear d = 0.25:
+    // c = (1, 0.502, 0), a = 0.502. The premultiplied page stores c*a, which is
+    // (0.502, 0.252, 0) or (128, 64, 0). Over d = 0.25:
     for (blend, want) in [
-        (BlendMode::Normal, [207, 165, 99, 255]),    // c*a + d*(1-a)
-        (BlendMode::Additive, [225, 188, 137, 255]), // c*a + d
-        (BlendMode::Multiply, [137, 120, 99, 255]),  // d*(c*a + 1-a)
-        (BlendMode::Screen, [207, 177, 137, 255]),   // c*a + d*(1 - c*a)
+        (BlendMode::Normal, [160, 96, 32, 255]),    // c*a + d*(1-a)
+        (BlendMode::Additive, [192, 128, 64, 255]), // c*a + d
+        (BlendMode::Multiply, [64, 48, 32, 255]),   // d*(c*a + 1-a)
+        (BlendMode::Screen, [160, 112, 64, 255]),   // c*a + d*(1 - c*a)
     ] {
         let mesh = || full_quad(Rgba::WHITE, blend);
-        assert_near(over_grey(&gpu, [255, 188, 0, 128], false, 0.25, mesh()), want, &format!("{blend:?} straight"));
-        assert_near(over_grey(&gpu, [188, 138, 0, 128], true, 0.25, mesh()), want, &format!("{blend:?} premultiplied"));
+        assert_near(over_grey(&gpu, [255, 128, 0, 128], false, 0.25, mesh()), want, &format!("{blend:?} straight"));
+        assert_near(over_grey(&gpu, [128, 64, 0, 128], true, 0.25, mesh()), want, &format!("{blend:?} premultiplied"));
     }
 }
 
@@ -618,7 +627,7 @@ fn one_renderer_draws_every_page_kind_under_every_clip() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, target) = setup_masks(&gpu);
     // The same half-transparent colour, stored both ways.
-    let pages = [([255, 188, 0, 128], false), ([188, 138, 0, 128], true)].map(|(texel, premultiplied)| {
+    let pages = [([255, 128, 0, 128], false), ([128, 64, 0, 128], true)].map(|(texel, premultiplied)| {
         let page = Rgba8Image::solid(1, 1, texel);
         renderer
             .textures_mut()
@@ -643,7 +652,8 @@ fn one_renderer_draws_every_page_kind_under_every_clip() {
     let image = target.read_pixels(&gpu).expect("read-back should succeed");
     for (i, alpha) in columns.into_iter().enumerate() {
         let got = pixel(&image, i as u32 * 10 + 5, 32);
-        let near = got.iter().zip([255, 188, 0, alpha]).all(|(g, w)| g.abs_diff(w) <= 2);
+        // At alpha 32 one step of the frame's 8 bits is 8 steps of colour.
+        let near = got.iter().zip([255, 128, 0, alpha]).all(|(g, w)| g.abs_diff(w) <= 8) && got[3].abs_diff(alpha) <= 1;
         assert!(near, "column {i}: got {got:?}, want alpha {alpha}");
     }
 }
@@ -748,10 +758,10 @@ fn a_textured_mask_fades_each_blend_mode_before_it_blends() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, target) = setup_masks(&gpu);
     for (blend, grey, want) in [
-        // white*m*d + d*(1-m) = d: 0.25 linear = sRGB 137.
-        (BlendMode::Multiply, 0.25, [137, 137, 137, 255]),
-        // m = 0.502 linear = sRGB 188 over black; alpha untouched.
-        (BlendMode::Additive, 0.0, [188, 188, 188, 255]),
+        // white*m*d + d*(1-m) = d: 0.25 = 64.
+        (BlendMode::Multiply, 0.25, [64, 64, 64, 255]),
+        // m = 0.502 = 128 over black; alpha untouched.
+        (BlendMode::Additive, 0.0, [128, 128, 128, 255]),
     ] {
         let mut list = RenderList::new();
         let id = textured(&mut list, &[(Vec2::ZERO, FULL, HALF)]);

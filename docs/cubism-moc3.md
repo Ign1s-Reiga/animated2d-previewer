@@ -866,6 +866,31 @@ drawable unclipped here, where the frameworks would hide it. The frameworks also
 cull a mask that is not double-sided; nothing is culled here, and every mask
 measured is double-sided.
 
+### Colours are blended as stored
+
+Page colours, tints and blending all work on the stored (sRGB-encoded) values.
+Nothing is converted to linear light, for Cubism and Spine alike.
+
+*Stated by the vendors*: Live2D's SDK staff say the editor and the SDK both
+assume Gamma, and the Unity SDK manual says multiply and additive drawables can
+look wrong in any other colour space. Against that, the same staff once called a
+Linear project with sRGB textures "nearly identical". Spine's manual says its
+editor blends in gamma space by default and premultiplies pages there.
+
+*Read in a source*: none of the open-source Cubism Native and Web renderers, nor
+Spine's WebGL and libGDX ones, uses an sRGB format or converts a colour.
+
+*Measured*: Windows puts a transparent window over the desktop the same way:
+a pixel with no red at half alpha, over a magenta window, read back with red at
+128, not 188. White at half alpha must therefore be stored as 128. Blending in
+linear light, as this project did before, stored 188, which glows at every soft
+edge.
+
+*Not verified*: anything against an official viewer. A Unity project can be set
+to linear light, a bundle does not say whether its own was, and such a game
+would show softer blends than its assets' editor does. With HDR on, Windows
+combines windows in linear light, where neither way is exact.
+
 ## 7. How correctness is judged without a reference runtime
 
 No reference *runtime* has been compared against. What the chain is judged by

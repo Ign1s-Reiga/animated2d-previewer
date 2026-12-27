@@ -21,7 +21,8 @@ pub struct FrameSettings {
     pub viewport: Viewport,
     pub camera: Camera,
     /// Cleared before drawing. Alpha 0 gives the transparent background a
-    /// desktop mascot window needs.
+    /// desktop mascot window needs. Written to the target as it is, so unlike
+    /// other colours it must be premultiplied.
     pub clear_color: Rgba,
 }
 
@@ -148,7 +149,8 @@ impl Renderer {
     /// Draws `list` into `view`.
     ///
     /// `format` must match the view's texture format, which the caller knows
-    /// and the view does not expose.
+    /// and the view does not expose. The colours written are premultiplied and
+    /// already encoded, so an sRGB format would encode them twice.
     pub fn render(
         &mut self,
         view: &wgpu::TextureView,

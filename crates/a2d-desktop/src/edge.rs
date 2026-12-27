@@ -20,9 +20,10 @@ use a2d_core::Rgba;
 pub const EDGE_LOGICAL: f64 = 8.0;
 /// Side of the square at each corner, in logical pixels. Corners win over edges.
 pub const CORNER_LOGICAL: f64 = 16.0;
-/// The faint fill shown while the pointer is over the window, premultiplied:
-/// grey 0.5 at 0.12 alpha.
-pub const HOVER_TINT: Rgba = Rgba { r: 0.06, g: 0.06, b: 0.06, a: 0.12 };
+/// The faint fill shown while the pointer is over the window, premultiplied. The
+/// colour is above the alpha on purpose: that adds light, so the fill shows on a
+/// mid-grey desktop too.
+pub const HOVER_TINT: Rgba = Rgba { r: 0.27, g: 0.27, b: 0.27, a: 0.12 };
 
 /// A border zone, named by the side or corner it is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,19 +121,14 @@ pub fn point_in_rect(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) ->
 /// The clear colour for a frame: the faint tint while the pointer is over a
 /// visible, interactive window, otherwise fully transparent.
 ///
-/// [`HOVER_TINT`] is premultiplied, which is only right for a premultiplied
-/// surface; a post-multiplied one gets the straight colour, and an opaque one
-/// no tint (it would be a solid grey rectangle).
+/// [`HOVER_TINT`] is premultiplied. A post-multiplied surface gets it too, at
+/// worst fainter; an opaque one gets no tint (it would be a solid grey rectangle).
 pub fn clear_color(hovered: bool, click_through: bool, hidden: bool, alpha: wgpu::CompositeAlphaMode) -> Rgba {
     if !hovered || click_through || hidden {
         return Rgba::TRANSPARENT;
     }
     match alpha {
-        wgpu::CompositeAlphaMode::PreMultiplied => HOVER_TINT,
-        wgpu::CompositeAlphaMode::PostMultiplied => {
-            let a = HOVER_TINT.a;
-            Rgba { r: HOVER_TINT.r / a, g: HOVER_TINT.g / a, b: HOVER_TINT.b / a, a }
-        }
+        wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied => HOVER_TINT,
         _ => Rgba::TRANSPARENT,
     }
 }
@@ -314,16 +310,14 @@ mod tests {
     #[test]
     fn the_tint_follows_the_surface_alpha_mode() {
         use wgpu::CompositeAlphaMode as M;
-        // Premultiplied: colour already scaled by alpha, so it never exceeds it.
         let pre = clear_color(true, false, false, M::PreMultiplied);
         assert!(pre.a > 0.0 && pre.a <= 0.15);
-        assert!(pre.r <= pre.a && pre.g <= pre.a && pre.b <= pre.a);
-        // Post-multiplied: the straight colour, which is the premultiplied one
-        // divided back by alpha, so both composite to the same result.
-        let post = clear_color(true, false, false, M::PostMultiplied);
-        assert_eq!(post.a, pre.a);
-        assert!((post.r * post.a - pre.r).abs() < 1e-6 && (post.g * post.a - pre.g).abs() < 1e-6);
-        assert!(post.r > pre.r);
+        // It must show on black, mid-grey and light desktops alike.
+        for desktop in [0.0, 0.5, 0.8] {
+            let shown = pre.r + (1.0 - pre.a) * desktop;
+            assert!(shown - desktop > 0.1, "over {desktop}: {shown}");
+        }
+        assert_eq!(clear_color(true, false, false, M::PostMultiplied), pre);
         // Opaque (or unknown): a tint would be a solid rectangle.
         assert_eq!(clear_color(true, false, false, M::Opaque), Rgba::TRANSPARENT);
         assert_eq!(clear_color(true, false, false, M::Inherit), Rgba::TRANSPARENT);
