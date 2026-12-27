@@ -44,9 +44,10 @@ const MAX_FRAME_STEP: Duration = Duration::from_millis(100);
 
 /// The animation step for a measured frame delta: smoothed by the clock, then
 /// capped, so a long gap (a minimized window, a sleeping machine) is one
-/// bounded step.
-fn frame_dt(clock: &mut FrameClock, measured: Duration) -> Duration {
-    clock.step(measured, MAX_FRAME_STEP).min(MAX_FRAME_STEP)
+/// bounded step. `speed` scales the result: the animation's time, not the
+/// clock's.
+fn frame_dt(clock: &mut FrameClock, measured: Duration, speed: f32) -> Duration {
+    clock.step(measured, MAX_FRAME_STEP).min(MAX_FRAME_STEP).mul_f32(speed)
 }
 
 /// How frames are handed to the display: the present mode, and how many may wait.
@@ -863,7 +864,7 @@ impl App {
         }
         let now = Instant::now();
         let measured = now.duration_since(self.last_frame);
-        let dt = frame_dt(&mut self.clock, measured);
+        let dt = frame_dt(&mut self.clock, measured, self.state.speed());
         self.last_frame = now;
 
         let paused = self.state.is_paused();
@@ -1083,6 +1084,7 @@ impl App {
                 self.state.toggle_half_rate();
                 self.apply_half_rate();
             }
+            TrayCommand::SelectSpeed(index) => self.state.select_speed(index),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
             TrayCommand::NextModel => self.change_model(|s| s.next_model()),
@@ -1475,9 +1477,24 @@ mod tests {
     fn a_long_gap_is_one_clamped_step() {
         let mut clock = FrameClock::new(Some(Duration::from_secs_f64(1.0 / 60.0)));
         for _ in 0..30 {
-            frame_dt(&mut clock, Duration::from_secs_f64(1.0 / 60.0));
+            frame_dt(&mut clock, Duration::from_secs_f64(1.0 / 60.0), 1.0);
         }
-        assert_eq!(frame_dt(&mut clock, Duration::from_secs(3600)), MAX_FRAME_STEP);
+        assert_eq!(frame_dt(&mut clock, Duration::from_secs(3600), 1.0), MAX_FRAME_STEP);
+    }
+
+    #[test]
+    fn the_playback_speed_scales_the_step_and_not_the_clock() {
+        let clock = || FrameClock::new(Some(Duration::from_secs_f64(1.0 / 60.0)));
+        for (speed, cap) in [(0.25, 0.025), (0.5, 0.05), (2.0, 0.2)] {
+            let (mut plain, mut scaled) = (clock(), clock());
+            for ms in [16, 17, 16, 33, 15, 3000, 16] {
+                let measured = Duration::from_millis(ms);
+                let expected = frame_dt(&mut plain, measured, 1.0).as_secs_f64() * f64::from(speed);
+                let got = frame_dt(&mut scaled, measured, speed).as_secs_f64();
+                assert!((got - expected).abs() < 1e-6, "{speed}x after {ms} ms: {got} is not {expected}");
+                assert!(got < cap + 1e-6);
+            }
+        }
     }
 
     #[test]

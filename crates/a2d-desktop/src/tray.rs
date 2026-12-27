@@ -8,6 +8,7 @@
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::config::SPEEDS;
 use crate::state::ViewerState;
 
 /// Why the tray could not be created.
@@ -40,6 +41,8 @@ pub enum TrayCommand {
     ToggleClickThrough,
     ToggleFollowCursor,
     ToggleHalfRate,
+    /// An index into [`SPEEDS`].
+    SelectSpeed(usize),
     NextAnimation,
     SelectAnimation(usize),
     NextModel,
@@ -82,6 +85,9 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
     if let Some(rest) = id.strip_prefix("animation:") {
         return rest.parse().ok().map(TrayCommand::SelectAnimation);
     }
+    if let Some(rest) = id.strip_prefix("speed:") {
+        return rest.parse().ok().map(TrayCommand::SelectSpeed);
+    }
     None
 }
 
@@ -97,6 +103,15 @@ pub fn animation_id(index: usize) -> String {
     format!("animation:{index}")
 }
 
+fn speed_id(index: usize) -> String {
+    format!("speed:{index}")
+}
+
+/// Which of [`SPEEDS`] is in use. A config edited by hand may hold another.
+fn speed_index(state: &ViewerState) -> usize {
+    SPEEDS.iter().position(|s| *s == state.speed()).unwrap_or(usize::MAX)
+}
+
 /// The tray icon and the check items that need updating when state changes.
 pub struct Tray {
     icon: TrayIcon,
@@ -105,6 +120,7 @@ pub struct Tray {
     click_through: CheckMenuItem,
     follow_cursor: CheckMenuItem,
     half_rate: CheckMenuItem,
+    speeds: Vec<CheckMenuItem>,
     /// One per model, or none when there is no choice to make.
     models: Vec<CheckMenuItem>,
     /// One per animation of the model the tray was built for, so the check mark
@@ -165,6 +181,15 @@ impl Tray {
         let always_on_top = CheckMenuItem::with_id(ID_TOP, "Always on top", true, state.always_on_top(), None);
         let click_through = CheckMenuItem::with_id(ID_CLICK, "Click through", true, state.click_through(), None);
         menu.append(&pause)?;
+        let speed_menu = Submenu::new("Speed", true);
+        let mut speeds = Vec::new();
+        for (i, speed) in SPEEDS.iter().enumerate() {
+            let ticked = i == speed_index(state);
+            let item = CheckMenuItem::with_id(speed_id(i), format!("{speed}x"), true, ticked, None);
+            speed_menu.append(&item)?;
+            speeds.push(item);
+        }
+        menu.append(&speed_menu)?;
         menu.append(&always_on_top)?;
         menu.append(&click_through)?;
         let follow_cursor = CheckMenuItem::with_id(ID_FOLLOW, "Follow cursor", true, state.follow_cursor(), None);
@@ -192,6 +217,7 @@ impl Tray {
             click_through,
             follow_cursor,
             half_rate,
+            speeds,
             models: model_items,
             animations: animation_items,
         })
@@ -216,6 +242,7 @@ impl Tray {
         self.click_through.set_checked(state.click_through());
         self.follow_cursor.set_checked(state.follow_cursor());
         self.half_rate.set_checked(state.half_rate());
+        check_only(&self.speeds, speed_index(state));
         check_only(&self.models, state.active_index());
         check_only(&self.animations, state.shown_index());
     }
@@ -321,6 +348,7 @@ mod tests {
             assert_eq!(command_for(&model_id(i)), Some(TrayCommand::SelectModel(i)));
             assert_eq!(command_for(&open_id(i)), Some(TrayCommand::OpenModel(i)));
             assert_eq!(command_for(&animation_id(i)), Some(TrayCommand::SelectAnimation(i)));
+            assert_eq!(command_for(&speed_id(i)), Some(TrayCommand::SelectSpeed(i)));
         }
     }
 

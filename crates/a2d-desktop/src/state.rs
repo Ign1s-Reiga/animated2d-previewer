@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use a2d_core::Vec2;
 
-use crate::config::{Config, ModelConfig, Place, MAX_SCALE, MIN_SCALE};
+use crate::config::{Config, ModelConfig, Place, MAX_SCALE, MIN_SCALE, SPEEDS};
 
 /// A character the viewer knows how to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +81,7 @@ pub struct ViewerState {
     click_through: bool,
     follow_cursor: bool,
     half_rate: bool,
+    speed: f32,
     drag: Option<Drag>,
     place: Option<Place>,
     /// The config this was built from, to tell what has changed since.
@@ -106,6 +107,7 @@ impl Default for ViewerState {
             click_through: false,
             follow_cursor: false,
             half_rate: false,
+            speed: 1.0,
             drag: None,
             place: None,
             start: Config::default(),
@@ -145,6 +147,7 @@ impl ViewerState {
             click_through: config.window.click_through,
             follow_cursor: config.window.follow_cursor,
             half_rate: config.window.half_rate,
+            speed: config.window.speed,
             models,
             start: config.clone(),
             ..ViewerState::default()
@@ -230,6 +233,7 @@ impl ViewerState {
         keep(&mut window.click_through, start.click_through, self.click_through);
         keep(&mut window.follow_cursor, start.follow_cursor, self.follow_cursor);
         keep(&mut window.half_rate, start.half_rate, self.half_rate);
+        keep(&mut window.speed, start.speed, self.speed);
         let mut active = config.active;
         // The active model goes last: a package listed under two spellings is
         // loaded twice, and what the user just set must win.
@@ -361,6 +365,11 @@ impl ViewerState {
     /// Whether to draw on every second display refresh only.
     pub fn half_rate(&self) -> bool {
         self.half_rate
+    }
+
+    /// How fast the character moves, 1 being the speed it was made for.
+    pub fn speed(&self) -> f32 {
+        self.speed
     }
 
     /// Where a viewer that closed on the active model last stood. `None` when
@@ -505,6 +514,14 @@ impl ViewerState {
         self.half_rate = !self.half_rate;
         self.dirty = true;
         self.half_rate
+    }
+
+    /// Picks one of [`SPEEDS`] by index.
+    pub fn select_speed(&mut self, index: usize) {
+        if let Some(speed) = SPEEDS.get(index) {
+            self.speed = *speed;
+            self.dirty = true;
+        }
     }
 
     pub fn toggle_always_on_top(&mut self) -> bool {
@@ -956,6 +973,20 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_speed_is_remembered_and_an_unknown_one_ignored() {
+        let mut s = ViewerState::default();
+        assert_eq!(s.speed(), 1.0);
+        s.select_speed(SPEEDS.len());
+        assert_eq!((s.speed(), s.is_dirty()), (1.0, false));
+        s.select_speed(1);
+        assert_eq!((s.speed(), s.is_dirty()), (0.5, true));
+        let mut config = Config::default();
+        s.write_into(&mut config);
+        let (config, _) = Config::from_json(&config.to_json().unwrap()).unwrap();
+        assert_eq!(ViewerState::from_config(&config, Vec::new()).speed(), 0.5);
+    }
+
+    #[test]
     fn click_through_prevents_dragging() {
         let mut s = state();
         s.toggle_click_through();
@@ -1254,13 +1285,14 @@ mod tests {
         one.toggle_always_on_top();
         one.toggle_follow_cursor();
         // The other moves the hero, mirrors the villain back and changes the
-        // other two.
+        // other options.
         let mut two = open();
         two.set_offset(Vec2::new(7.0, 8.0));
         two.next_model();
         two.toggle_flip();
         two.toggle_click_through();
         two.toggle_half_rate();
+        two.select_speed(5);
 
         for (first, last, active) in [(&one, &two, 1), (&two, &one, 2)] {
             let mut file = start.clone();
@@ -1272,6 +1304,7 @@ mod tests {
                     click_through: true,
                     follow_cursor: false,
                     half_rate: true,
+                    speed: 2.0,
                     ..Default::default()
                 },
                 models: vec![

@@ -464,8 +464,9 @@ impl GenericCubismModel {
 impl AnimatedModel for GenericCubismModel {
     fn update(&mut self, dt: Duration) -> Result<(), RuntimeError> {
         // A long step means the host was blocked or asleep; carrying it through
-        // would jump the idle rather than advance it.
-        let step = dt.as_secs_f32().min(0.1);
+        // would jump the idle rather than advance it. The desktop host caps its
+        // frames well below this, which guards other callers.
+        let step = dt.as_secs_f32().min(1.0);
         self.elapsed += step;
         if let Some(look) = &mut self.look {
             look.advance(step);
@@ -946,7 +947,7 @@ mod tests {
     fn a_long_step_does_not_jump_the_idle() {
         let mut m = model();
         m.update(Duration::from_secs(600)).expect("update should not fail");
-        assert!(m.elapsed <= 0.1, "a blocked host must not teleport the idle: {}", m.elapsed);
+        assert!(m.elapsed <= 1.0, "a blocked host must not teleport the idle: {}", m.elapsed);
     }
 
     use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
@@ -1294,7 +1295,7 @@ mod tests {
         }
     }
 
-    /// 1/16 s, exact in f32; an update caps a step at 0.1 s.
+    /// 1/16 s, exact in f32.
     const STEP: Duration = Duration::from_micros(62_500);
 
     /// A looping ramp with a half second gap, with a hold at 4 queued behind it.
@@ -2099,7 +2100,7 @@ mod tests {
     }
 
     /// Advances by `seconds` in sub-steps of at most 1/16 s (an exact binary
-    /// fraction), because `update` caps a single step at 0.1 s.
+    /// fraction), because `update` caps a single step.
     fn step(m: &mut GenericCubismModel, seconds: f32) {
         let n = (seconds * 16.0).ceil().max(1.0) as u32;
         for _ in 0..n {

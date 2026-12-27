@@ -24,6 +24,8 @@ pub const MAX_SCALE: f32 = 8.0;
 /// Window size limits, in logical pixels.
 pub const MIN_WINDOW: u32 = 64;
 pub const MAX_WINDOW: u32 = 8192;
+/// The playback speeds the tray offers, slowest first.
+pub const SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
 /// How the window itself should be set up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,11 +46,19 @@ pub struct WindowConfig {
     /// takes about half the processor time. Off by default, as above.
     #[serde(default)]
     pub half_rate: bool,
+    /// How fast the character moves, 1 being the speed it was made for. Absent
+    /// from configs written before the option existed.
+    #[serde(default = "normal_speed")]
+    pub speed: f32,
     /// Set on load when the file is version 1, whose `size` is physical. The
     /// window opens with it as such and writes a logical size back (version
     /// 2). Never serialised.
     #[serde(skip)]
     pub size_is_physical: bool,
+}
+
+fn normal_speed() -> f32 {
+    1.0
 }
 
 impl Default for WindowConfig {
@@ -60,6 +70,7 @@ impl Default for WindowConfig {
             click_through: false,
             follow_cursor: false,
             half_rate: false,
+            speed: normal_speed(),
             size_is_physical: false,
         }
     }
@@ -186,6 +197,12 @@ impl Config {
             if *size != (w, h) {
                 report.note(format!("window size {w}x{h} clamped to {}x{}", size.0, size.1));
             }
+        }
+
+        let speed = self.window.speed;
+        if !(SPEEDS[0]..=SPEEDS[SPEEDS.len() - 1]).contains(&speed) {
+            self.window.speed = normal_speed();
+            report.note(format!("playback speed {speed} is out of range, using 1"));
         }
 
         for model in &mut self.models {
@@ -552,6 +569,7 @@ mod tests {
                 click_through: false,
                 follow_cursor: true,
                 half_rate: true,
+                speed: 0.5,
                 size_is_physical: false,
             },
             models: vec![
@@ -919,6 +937,18 @@ mod tests {
     }
 
     #[test]
+    fn a_speed_the_viewer_cannot_play_at_is_reset_and_reported() {
+        for (saved, expected) in [(0.0, 1.0), (-1.0, 1.0), (50.0, 1.0), (f32::NAN, 1.0), (0.25, 0.25), (1.25, 1.25)] {
+            let mut config =
+                Config { window: WindowConfig { speed: saved, ..Default::default() }, ..Default::default() };
+            let mut report = LoadReport::new();
+            config.sanitize(&mut report);
+            assert_eq!(config.window.speed, expected, "for {saved}");
+            assert_eq!(report.is_empty(), saved == expected, "for {saved}: {report}");
+        }
+    }
+
+    #[test]
     fn an_out_of_range_scale_is_clamped() {
         let mut config =
             Config { models: vec![ModelConfig { scale: 100.0, ..ModelConfig::new("a") }], ..Default::default() };
@@ -1023,6 +1053,7 @@ mod tests {
         assert!(config.window.click_through);
         assert!(!config.window.follow_cursor, "a config from before the option existed loads as off");
         assert!(!config.window.half_rate, "and so does this one");
+        assert_eq!(config.window.speed, 1.0);
         assert_eq!(config.window.position, None);
         assert!(report.is_empty(), "{report}");
     }
