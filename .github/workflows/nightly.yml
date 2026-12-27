@@ -70,9 +70,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # A2D_REQUIRE_GPU is deliberately unset: a runner has no display, and the
-      # window tests skip themselves rather than fail. That does mean a nightly is
-      # not proof the viewer works, only that everything else does.
+      # A2D_REQUIRE_GPU is deliberately unset: this runner has no display, and the
+      # window tests skip themselves rather than fail. ci.yml runs them.
       - run: cargo test --workspace --locked
 
       # The runner does have an adapter, so its render tests must draw, not skip.
@@ -194,10 +193,11 @@ jobs:
           will both object; on macOS you will need
           `xattr -d com.apple.quarantine animated2d` before it will run.
 
-          CI runs the drawing tests on Linux only, and it has no display, so
-          the window tests skip themselves. A green nightly says the code
-          compiles and the decoders, runtime, renderer and packaging pass their
-          tests — it does not say the viewer works on your system.
+          No nightly job opens the viewer. CI does, on every change, together
+          with the drawing tests, on Linux (a virtual screen) and macOS; on
+          Windows it only lints. A nightly does not wait for CI, and nobody
+          looks at those screens, so a green nightly does not say the viewer
+          works on your system.
 
           Verify a download against `SHA256SUMS`.
           NOTES

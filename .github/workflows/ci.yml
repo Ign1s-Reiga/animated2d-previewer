@@ -58,7 +58,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # A2D_REQUIRE_GPU is deliberately unset: a runner has no display, and the
+      # A2D_REQUIRE_GPU is deliberately unset: this runner has no display, and the
       # window tests skip themselves rather than fail.
       - run: cargo test --workspace --locked
 
@@ -91,3 +91,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  macos:
+    # The nightly publishes a macOS viewer that nobody runs by hand, and only
+    # this job draws through Metal.
+    name: Viewer and rendering (macOS)
+    timeout-minutes: 30
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test -p a2d-render --test render --locked
+        env:
+          A2D_REQUIRE_GPU: 1
+
+      - run: cargo test -p a2d-cli --test viewer_process --locked
+        env:
+          A2D_REQUIRE_GPU: 1
