@@ -244,7 +244,7 @@ cargo fmt --all
 ```
 
 CI はプルリクエストと `main` への push ごとに、Linux で fmt・clippy・テスト、Windows で
-clippy を実行します。主なターゲットは **Windows** です。
+clippy、macOS で描画テストとビューアの起動テストを実行します。主なターゲットは **Windows** です。
 
 ### ナイトリービルド
 
@@ -276,7 +276,7 @@ sudo apt install libgtk-3-0t64 libxdo3 libxkbcommon-x11-0 libayatana-appindicato
 - **プレリリースです。** タグ付きの安定版ではなく、`main` の状態をそのまま反映します。
 - **署名していません。** Windows SmartScreen と macOS Gatekeeper が警告を出します。
   macOS では実行前に `xattr -d com.apple.quarantine animated2d` が必要です。
-- **公開前にフォーマット・lint・テストを通します。CI に画面はありません。** ウィンドウテストは自動でスキップされ、描画テストは Linux でのみ実行されます。
+- **公開前にフォーマット・lint・テストを通します。** ビューアの起動は公開前には確認しません。変更のたびに CI が、描画テストとともに Linux（仮想画面）と macOS で確認しています。Windows では lint だけです。
   ナイトリーが緑でも、お使いの環境で正しく表示されることまでは保証しません。
 
 ---

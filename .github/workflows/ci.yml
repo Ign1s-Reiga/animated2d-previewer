@@ -58,7 +58,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # A2D_REQUIRE_GPU is deliberately unset: a runner has no display, and the
+      # A2D_REQUIRE_GPU is deliberately unset: this runner has no display, and the
       # window tests skip themselves rather than fail.
       - run: cargo test --workspace --locked
 
