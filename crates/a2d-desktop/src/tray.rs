@@ -44,6 +44,8 @@ pub enum TrayCommand {
     SelectAnimation(usize),
     NextModel,
     SelectModel(usize),
+    /// Shows this model in a second viewer.
+    OpenModel(usize),
     ResetPlacement,
 }
 
@@ -74,6 +76,9 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
     if let Some(rest) = id.strip_prefix("model:") {
         return rest.parse().ok().map(TrayCommand::SelectModel);
     }
+    if let Some(rest) = id.strip_prefix("open:") {
+        return rest.parse().ok().map(TrayCommand::OpenModel);
+    }
     if let Some(rest) = id.strip_prefix("animation:") {
         return rest.parse().ok().map(TrayCommand::SelectAnimation);
     }
@@ -82,6 +87,10 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
 
 pub fn model_id(index: usize) -> String {
     format!("model:{index}")
+}
+
+pub fn open_id(index: usize) -> String {
+    format!("open:{index}")
 }
 
 pub fn animation_id(index: usize) -> String {
@@ -122,13 +131,20 @@ impl Tray {
         let mut model_items = Vec::new();
         if state.models().len() > 1 {
             let models = Submenu::new("Model", true);
+            let open = Submenu::new("Open in new window", true);
             for (i, entry) in state.models().iter().enumerate() {
                 let active = i == state.active_index();
                 let item = CheckMenuItem::with_id(model_id(i), &entry.display_name, true, active, None);
                 models.append(&item)?;
                 model_items.push(item);
+                if entry.reopenable && !active {
+                    open.append(&MenuItem::with_id(open_id(i), &entry.display_name, true, None))?;
+                }
             }
             menu.append(&models)?;
+            if !open.items().is_empty() {
+                menu.append(&open)?;
+            }
         }
 
         let mut animation_items = Vec::new();
@@ -303,6 +319,7 @@ mod tests {
     fn generated_ids_round_trip_through_their_command() {
         for i in [0usize, 1, 7, 1000] {
             assert_eq!(command_for(&model_id(i)), Some(TrayCommand::SelectModel(i)));
+            assert_eq!(command_for(&open_id(i)), Some(TrayCommand::OpenModel(i)));
             assert_eq!(command_for(&animation_id(i)), Some(TrayCommand::SelectAnimation(i)));
         }
     }

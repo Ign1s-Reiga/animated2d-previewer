@@ -370,6 +370,25 @@ fn a_package_that_does_not_exist_fails_with_a_clear_message() {
 }
 
 #[test]
+fn a_broken_package_fails_instead_of_showing_a_remembered_character() {
+    let (dir, good, config_dir) = prepare("instead");
+    let Some(_) = run_or_skip(&good, &config_dir) else { return };
+    let config_file = config_dir.join("config.json");
+    let before = std::fs::read(&config_file).expect("the first run saves its settings");
+
+    let broken = dir.path().join("broken.a2dpack");
+    a2d_pack::Package::read_from(&good).expect("read").write_to(&broken).expect("write");
+    std::fs::remove_file(broken.join("model.bin")).expect("the model should go");
+    let output = run_viewer(Some(&broken), &config_dir, true);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(stdout.contains("could not be loaded"), "the cause is missing:\n{stdout}");
+    assert!(stderr.contains("broken.a2dpack could not be opened"), "{stderr}");
+    assert_eq!(std::fs::read(&config_file).expect("still there"), before, "the settings should stay");
+}
+
+#[test]
 fn reopening_with_nothing_remembered_says_how_to_open_a_character() {
     let dir = temp_dir("nothing");
     let output = run_viewer(None, &dir.path().join("config"), true);

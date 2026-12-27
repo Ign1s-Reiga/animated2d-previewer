@@ -32,6 +32,9 @@ pub enum ViewerError {
     Runtime(#[from] a2d_core::RuntimeError),
     #[error("no models were loaded")]
     NoModels,
+    /// Others loaded, but not the one asked for.
+    #[error("{} could not be opened", .0.display())]
+    NotOpened(PathBuf),
 }
 
 /// Starts every note that repeats what the importer recorded in a package, which
