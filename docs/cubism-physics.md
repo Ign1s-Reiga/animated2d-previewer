@@ -223,14 +223,9 @@ steps, not against the official runtime**. What is pinned, and by what:
 
 ### Stepping
 
-There are two modes, chosen by whether the rig states a frame rate.
-
-**No stated rate** (every bundle rig). The assets this was built for come from an
-SDK generation that runs **exactly one step per frame with the frame's own
-`dt`**: no fixed-rate accumulator, no interpolation of inputs. That is what is
-implemented.
-
-**Stated rate** (`Meta.Fps`, section 8). The rule, with `interval = 1 / fps`:
+Every rig is stepped at a fixed rate: the one it states (`Meta.Fps`, section 8),
+or 60 steps a second when it states none (every bundle rig). The rule, with
+`interval = 1 / fps`:
 
 1. each frame adds its `dt` to the time not yet simulated;
 2. while that is at least `interval`: every output's last result becomes its
@@ -243,12 +238,22 @@ implemented.
    `remaining / interval`, then clamped and weighted as above.
 
 So what is shown is up to one step old and does not depend on the display rate,
-and until the first step it is 0, hanging at rest. A rate under 30 is not
-sub-stepped.
+and until the first step it is 0, hanging at rest.
 
 This was established by reading the official native framework's evaluation
 (`CubismPhysics.cpp`, read for understanding, not copied). It is pinned by
 hand-computed and relative tests, **not compared with the official runtime**.
+
+**Rigs without a rate are a deliberate divergence.** The assets they come from
+belong to an SDK generation that runs exactly one step per frame with the frame's
+own `dt`, so what it shows depends on the frame rate the game ran at. That is no
+use here: the frame length depends on the display and on the playback speed, and
+the step length decides how a chain moves. The damping and the x snap apply once
+per step, so at 1/240 s (a 240 Hz display, or a quarter of the speed at 60 Hz)
+the pull of one step is below the snap and the chain hangs still. Simulated over
+the 75 chains of six real rigs with a 3 s sine input, 53 chains sat at the centre
+more than 90% of the time at 1/240 s, against 4 at 1/60 s. 60 is what one step
+per frame gives on a 60 Hz display; the rate a game actually ran at is not known.
 
 On the one real model with a rate that was played (30 steps a second, one chain),
 one step per frame at 75 Hz swung 14% to 92% wider than the stated rate does,
@@ -256,19 +261,12 @@ depending on the motion, measured over two passes after the first second.
 
 ### Deliberate divergences
 
-* **Sub-stepping** (no stated rate only). A `dt` longer than 1/30 s is split into equal steps of at most
-  1/30 s, with the inputs held constant, and the outputs are written once after
-  the last. The source steps once however long the frame was, which swings
-  further after a hitch (a window drag, a debugger stop). The model already clamps
-  a frame to 0.1 s, so this is at most three steps; a direct caller is clamped to
-  one second. At 60 Hz or 30 Hz it is exactly the source's single step.
 * **A paused frame** (`dt` of zero, which the viewer sends while paused) moves
   nothing, but a chain that has already moved still writes its outputs from where
   it stopped. The model rebuilds every parameter from the motion each update, so
   writing nothing would snap hair back to the motion's values for as long as the
-  viewer is paused. At a stated rate they are re-written at the same
-  interpolation point.
-* **A long gap at a stated rate.** Time beyond one second in one call is dropped,
+  viewer is paused. They are re-written at the same interpolation point.
+* **A long gap.** Time beyond one second in one call is dropped,
   where the native framework resets its clock after five seconds.
 * A repeating parameter is interpolated straight from one value to the other, not
   the short way round. This matches the source; it is noted as a limit.
@@ -279,7 +277,7 @@ depending on the motion, measured over two passes after the first second.
   quoted from memory), where the native framework would divide by zero.
 * **`pose_at`** (preview renders, visual tests) has to be a function of the
   timestamp alone, so it resets the chain to rest and replays it from zero to the
-  timestamp in 1/60 s frames (a stated rate steps inside those), sampling the motion at each. Only the last 10 seconds
+  timestamp in 1/60 s frames (the rig's steps fall inside those), sampling the motion at each. Only the last 10 seconds
   before the timestamp are replayed (`POSE_AT_WARM_UP`), so the cost is bounded
   however long the motion is and a viewer asking for frames of a very long motion
   cannot hang; a chain has all but settled by then (a 5 s window left a few percent of a synthetic chain's swing unsettled, hence 10). It is still a pure function
@@ -305,8 +303,7 @@ depending on the motion, measured over two passes after the first second.
   reflected and not. That checks the implementation against the algorithm as
   understood, so it guards a mirrored sway introduced by a code change; it cannot
   catch a misreading shared by the derivation and the code.
-* The stated-rate mode (Stepping) has not been compared with any official
-  runtime either.
+* The fixed stepping has not been compared with any official runtime either.
 * The old SDK generation's execution order (physics after the animator) is taken
   from the controller's own contract and a newer SDK's order table, not
   re-verified for the older one.
@@ -348,6 +345,6 @@ SDKs do (section 4 drops the later ones too, matching the older SDK of the
 bundles). `Meta.Fps` is stored and applied (section 7, Stepping): unlike the
 bundles seen, all 271 loose files examined state one (30, 60 or 120). A value
 outside 1 to 1000 is reported and ignored; a missing one, or one of zero or less
-(which the SDK ignores too), is one step per frame.
+(which the SDK ignores too), means 60 steps a second.
 All 271 parse; two have one output past the end of its chain, one has no settings,
 none has a Y or X output. No playback has been compared with the official runtime.

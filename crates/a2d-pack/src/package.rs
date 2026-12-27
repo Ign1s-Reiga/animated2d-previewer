@@ -337,7 +337,7 @@ impl Package {
         if self.manifest.import_warnings.iter().any(|w| lost_rate(w)) {
             report.note(
                 "this package predates the stored physics frame rate (format 14): the rig states one, but physics \
-                 takes one step per displayed frame and may swing differently; re-import the source to include it",
+                 takes 60 steps a second and may swing differently; re-import the source to include it",
             );
         }
         // Likewise part opacity. Such a package either recorded that its curves
