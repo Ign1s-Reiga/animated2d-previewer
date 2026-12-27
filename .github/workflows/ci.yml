@@ -52,7 +52,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxrandr-dev libxi-dev libgl1-mesa-dev pkg-config
+            libxrandr-dev libxi-dev libgl1-mesa-dev pkg-config \
+            xvfb libxkbcommon-x11-0
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -64,6 +65,11 @@ jobs:
       # The runner does have an adapter, so its render tests must draw, not skip:
       # they have caught a fault that Windows did not show.
       - run: cargo test -p a2d-render --test render --locked
+        env:
+          A2D_REQUIRE_GPU: 1
+
+      # The viewer itself, on a virtual screen: nobody runs it on Linux by hand.
+      - run: xvfb-run -a cargo test -p a2d-cli --test viewer_process --locked
         env:
           A2D_REQUIRE_GPU: 1
 

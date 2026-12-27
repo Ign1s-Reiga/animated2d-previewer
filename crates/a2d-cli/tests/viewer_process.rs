@@ -22,9 +22,9 @@
 //! deliberately gathered into as few runs as possible rather than spread one
 //! per test.
 //!
-//! They skip when there is no GPU or no desktop session — a CI box has no
-//! desktop — unless `A2D_REQUIRE_GPU` is set, which turns the skip into a
-//! failure.
+//! They skip when there is no GPU or no desktop session, unless
+//! `A2D_REQUIRE_GPU` is set, which turns the skip into a failure. CI sets it on
+//! Linux and gives them a virtual screen.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -113,13 +113,16 @@ fn run_or_skip_with(package: Option<&Path>, config_dir: &Path, hidden: bool) -> 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
+    let required = std::env::var("A2D_REQUIRE_GPU").is_ok();
     if !output.status.success() {
-        if is_environmental(&format!("{stdout}{stderr}")) && std::env::var("A2D_REQUIRE_GPU").is_err() {
+        if is_environmental(&format!("{stdout}{stderr}")) && !required {
             eprintln!("skipping: this machine cannot open a viewer window\n{stderr}");
             return None;
         }
         panic!("the viewer exited with {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}", output.status);
     }
+    // The viewer goes on without a tray, so its exit status does not tell.
+    assert!(!required || !stdout.contains("the tray icon is unavailable"), "no tray icon:\n{stdout}\n{stderr}");
     Some(stdout)
 }
 

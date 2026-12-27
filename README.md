@@ -265,6 +265,14 @@ clippy を実行します。主なターゲットは **Windows** です。
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
+Linux では GTK 3、libxdo、libxkbcommon-x11 が必要です。トレイアイコンには
+libayatana-appindicator3 も使います（なくてもビューアは開きますが、トレイは出ません）。
+ナイトリーの動作には Ubuntu 26.04 以降（glibc 2.43 以降）が必要で、次のように入れます。
+
+```bash
+sudo apt install libgtk-3-0t64 libxdo3 libxkbcommon-x11-0 libayatana-appindicator3-1
+```
+
 - **プレリリースです。** タグ付きの安定版ではなく、`main` の状態をそのまま反映します。
 - **署名していません。** Windows SmartScreen と macOS Gatekeeper が警告を出します。
   macOS では実行前に `xattr -d com.apple.quarantine animated2d` が必要です。

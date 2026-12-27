@@ -41,6 +41,7 @@ dependencies = [
  "a2d-pack",
  "a2d-render",
  "a2d-runtime",
+ "gtk",
  "pollster",
  "raw-window-handle",
  "serde",

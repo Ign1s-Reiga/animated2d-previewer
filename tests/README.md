@@ -80,7 +80,7 @@ Document each new variable in the table below.
 
 | Variable | Points at | Used by |
 | --- | --- | --- |
-| `A2D_REQUIRE_GPU` | any value; turns a missing-GPU skip into a failure | every GPU test |
+| `A2D_REQUIRE_GPU` | any value; turns a missing-GPU skip into a failure, and a viewer without its tray icon too | every GPU test; `a2d-cli --test viewer_process` |
 | `A2D_BASELINE_DIR` | a directory of baseline frames | `a2d-cli --test {visual,visual_cubism}` |
 | `A2D_CONFIG_DIR` | a directory to keep `config.json` in, instead of the per-user one | the viewer; `a2d-cli --test viewer_process` |
 | `A2D_FIXTURE_SPINE_BUNDLE` | a Unity AssetBundle holding a Spine rig | `a2d-cli --test unity_spine` |
@@ -253,8 +253,8 @@ asserts the summary line reports `on Dx12 with PreMultiplied alpha` and that the
 the other viewer tests it only skips when the viewer *exits non-zero* with an
 environmental message (no adapter, no window). A viewer that fails to start currently exits 0 with
 `Presented 0 frames`, so on a machine with no GPU or desktop this test fails on
-its assertions rather than skipping; `A2D_REQUIRE_GPU` only makes the non-zero
-exit case a failure too.
+its assertions rather than skipping; `A2D_REQUIRE_GPU` makes the non-zero exit
+case a failure too, and a missing tray icon.
 
 If the DirectComposition swapchain cannot be created or configured (the
 configure is checked with wgpu error scopes), the viewer falls back to the
