@@ -641,8 +641,8 @@ pub struct Physics {
     pub gravity: (f32, f32),
     /// Constant push applied to every chain.
     pub wind: (f32, f32),
-    /// Simulation steps per second. `None` is one step per displayed frame,
-    /// which is what sources that state no rate do.
+    /// Simulation steps per second. `None` when the source states no rate; the
+    /// simulation then uses its own default.
     pub fps: Option<f32>,
     pub groups: Vec<PhysicsGroup>,
 }

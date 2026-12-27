@@ -220,8 +220,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Option<Physics>, Dec
     physics.fps = meta.fps.filter(|f| Physics::fps_in_range(*f));
     // The SDK reads zero or less as no rate too, so nothing is lost there.
     if let Some(fps) = meta.fps.filter(|f| *f > 0.0 && !Physics::fps_in_range(*f)) {
-        report
-            .note(format!("physics: a frame rate of {fps} is outside 1..=1000; one step per displayed frame is used"));
+        report.note(format!("physics: a frame rate of {fps} is outside 1..=1000 and is ignored"));
     }
 
     physics.groups = settings.iter().enumerate().filter_map(|(g, s)| group(g, s, report)).collect();
@@ -439,7 +438,7 @@ mod tests {
         for fps in ["0.5", "1001", "1e39"] {
             let (physics, report) = with(fps);
             assert_eq!(physics.unwrap().fps, None, "{fps}");
-            assert!(report.contains("outside 1..=1000; one step per displayed frame is used"), "{report}");
+            assert!(report.contains("outside 1..=1000 and is ignored"), "{report}");
         }
         assert!(with("1001").1.contains("frame rate of 1001 is"));
     }

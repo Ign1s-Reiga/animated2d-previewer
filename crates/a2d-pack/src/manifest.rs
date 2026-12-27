@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 ///   opacity curves; an older package shows every part a motion would hide,
 ///   which `validate` notes. Spine is unchanged.
 /// * 14 -- Cubism `model.bin` gains the physics frame rate; an older package
-///   steps physics once per displayed frame, which `validate` notes if the
+///   steps physics 60 times a second, which `validate` notes if the
 ///   import recorded that the rig states a rate. Spine is unchanged.
 /// * 15 -- Cubism `model.bin` gains each motion's loop gap; an older package
 ///   wraps every loop at the motion's duration. Spine is unchanged.
