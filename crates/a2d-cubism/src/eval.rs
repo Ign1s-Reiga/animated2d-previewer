@@ -779,7 +779,7 @@ fn resolve_warp(
         Some(p) => (local.iter().map(|g| p.map(*g)).collect(), p.total_scale),
         None => (local.to_vec(), 1.0),
     };
-    let opacity = parent.map_or(1.0, |p| p.opacity) * opacity;
+    let opacity = parent.map_or(1.0, |p| p.opacity) * opacity.clamp(0.0, 1.0);
     Resolved { frame: Frame::Warp { grid, columns: columns as usize, rows: rows as usize }, total_scale, opacity }
 }
 
@@ -793,7 +793,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
         return Resolved {
             frame: Frame::rotation(key.origin, key.angle),
             total_scale: key.scale,
-            opacity: key.opacity,
+            opacity: key.opacity.clamp(0.0, 1.0),
         };
     };
     let (origin, angle) = match &p.frame {
@@ -835,7 +835,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
     Resolved {
         frame: Frame::rotation(origin, angle),
         total_scale: p.total_scale * key.scale,
-        opacity: p.opacity * key.opacity,
+        opacity: p.opacity * key.opacity.clamp(0.0, 1.0),
     }
 }
 
@@ -1676,6 +1676,22 @@ mod tests {
         moc.drawable_keyform_opacities = vec![0.5];
         let pose = moc.pose(&[]);
         assert!((pose.opacities[0] - 0.1).abs() < 1e-6, "0.5 * 0.4 * 0.5 is 0.1, got {:?}", pose.opacities);
+    }
+
+    #[test]
+    fn a_deformer_opacity_outside_zero_to_one_counts_as_the_nearer_end() {
+        // rotation -> warp -> drawable at 0.5
+        let shown = |rotation: f32, warp: f32| {
+            let mut moc = hand_model(&[rotation_node(None), warp_node(Some(0))], Some(1), &[(0.5, 0.5)]);
+            moc.rotation_keyforms[0].opacity = rotation;
+            moc.warp_keyform_opacities = vec![warp];
+            moc.drawable_keyform_opacities = vec![0.5];
+            moc.pose(&[]).opacities[0]
+        };
+        assert_eq!(shown(1.5, 1.0), 0.5);
+        assert_eq!(shown(1.0, 1.5), 0.5);
+        // Unclamped, two negatives would show what both deformers hide.
+        assert_eq!(shown(-0.5, -0.5), 0.0);
     }
 
     #[test]

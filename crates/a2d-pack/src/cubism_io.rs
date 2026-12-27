@@ -582,14 +582,11 @@ fn read_physics_group(r: &mut Reader<'_>) -> Result<PhysicsGroup, DecodeError> {
     Ok(PhysicsGroup { inputs, outputs, particles, normalization })
 }
 
-/// The warp opacity track is empty or holds one opacity per warp keyform, each
-/// finite and within `[0, 1]`. It is multiplied into every drawable below a
-/// warp, so a stray value would hide or flare a whole subtree.
+/// The warp opacity track is empty or holds one finite opacity per warp keyform.
+/// Real sources stray outside `[0, 1]`; posing clamps the blended value.
 fn validate_warp_opacities(ir: &CubismIr) -> Result<(), DecodeError> {
-    // A rotation's opacity multiplies into everything below it, the same as a
-    // warp's, so it is held to the same range.
-    if let Some(bad) = ir.rotation_keyforms.iter().map(|k| k.opacity).find(|v| !(0.0..=1.0).contains(v)) {
-        return Err(DecodeError::corrupt(format!("a rotation keyform opacity of {bad} is outside [0, 1]")));
+    if let Some(bad) = ir.rotation_keyforms.iter().map(|k| k.opacity).find(|v| !v.is_finite()) {
+        return Err(DecodeError::corrupt(format!("a rotation keyform opacity of {bad} is not finite")));
     }
     let track = &ir.warp_keyform_opacities;
     if track.is_empty() {
@@ -602,8 +599,8 @@ fn validate_warp_opacities(ir: &CubismIr) -> Result<(), DecodeError> {
             ir.keyforms.warp_offsets.len()
         )));
     }
-    if let Some(bad) = track.iter().find(|v| !(0.0..=1.0).contains(*v)) {
-        return Err(DecodeError::corrupt(format!("a warp keyform opacity of {bad} is outside [0, 1]")));
+    if let Some(bad) = track.iter().find(|v| !v.is_finite()) {
+        return Err(DecodeError::corrupt(format!("a warp keyform opacity of {bad} is not finite")));
     }
     Ok(())
 }
@@ -1608,12 +1605,13 @@ mod tests {
 
     #[test]
     fn warp_opacities_round_trip_and_re_encode_to_identical_bytes() {
-        let ir = with_glue();
+        let mut ir = with_glue();
+        ir.warp_keyform_opacities[0] = 1.000_000_1;
         let first = Package::from_cubism(ir.clone(), "test", "x").encode_model().unwrap();
         let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
             panic!("a Cubism package must decode as one")
         };
-        assert_eq!(back.warp_keyform_opacities, [1.0, 0.5, 0.0]);
+        assert_eq!(back.warp_keyform_opacities, [1.000_000_1, 0.5, 0.0]);
         assert_eq!(back, ir);
         assert_eq!(Package::from_cubism(back, "test", "x").encode_model().unwrap(), first);
     }
@@ -1621,10 +1619,9 @@ mod tests {
     #[test]
     fn a_bad_warp_opacity_track_is_refused_by_the_writer_and_the_reader_alike() {
         type Damage = fn(&mut CubismIr);
-        let cases: [(&str, Damage); 4] = [
-            ("outside [0, 1]", |ir| ir.warp_keyform_opacities[1] = 1.5),
-            ("outside [0, 1]", |ir| ir.warp_keyform_opacities[1] = -0.1),
-            ("outside [0, 1]", |ir| ir.warp_keyform_opacities[2] = f32::NAN),
+        let cases: [(&str, Damage); 3] = [
+            ("not finite", |ir| ir.warp_keyform_opacities[1] = f32::INFINITY),
+            ("not finite", |ir| ir.warp_keyform_opacities[2] = f32::NAN),
             ("warp keyform opacities for", |ir| ir.warp_keyform_opacities.truncate(2)),
         ];
         for (what, damage) in cases {
@@ -1651,21 +1648,21 @@ mod tests {
     }
 
     #[test]
-    fn a_rotation_opacity_outside_zero_to_one_is_refused_on_write_and_on_read() {
-        for bad in [1.5f32, -0.25, f32::NAN, f32::INFINITY] {
+    fn a_non_finite_rotation_opacity_is_refused_on_write_and_on_read() {
+        for bad in [f32::NAN, f32::INFINITY] {
             let mut ir = with_glue();
             ir.rotation_keyforms[1].opacity = bad;
             let err = Package::from_cubism(ir, "test", "x").encode_model().expect_err("the writer must refuse");
             assert!(err.to_string().contains("rotation keyform opacity"), "{bad}: {err}");
         }
         // Reading: write a model whose rotation opacity is a value no other
-        // float in it shares, then patch those four bytes to 7.0.
+        // float in it shares, then patch those four bytes to NaN.
         let mut ir = with_glue();
         ir.rotation_keyforms[1].opacity = 0.123;
         let mut bytes = Package::from_cubism(ir, "test", "x").encode_model().unwrap();
         let needle = 0.123f32.to_le_bytes();
         let at = bytes.windows(4).position(|w| w == needle).expect("the opacity is in the file");
-        bytes[at..at + 4].copy_from_slice(&7.0f32.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         let err = Package::decode_model(&bytes).expect_err("the reader must refuse");
         assert!(err.to_string().contains("rotation keyform opacity"), "{err}");
     }

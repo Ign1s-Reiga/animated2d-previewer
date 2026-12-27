@@ -496,8 +496,9 @@ everything else to nothing.
 Two per-keyform tracks sit beside the coordinates and blend by exactly the same
 weights.
 
-**Opacity** (section 68) is one float per drawable keyform, every value inside
-`[0, 1]`. Cubism hides a part by taking it to zero opacity rather than by
+**Opacity** (section 68) is one float per drawable keyform. On the models it was
+identified on every value is inside `[0, 1]`; later ones go beyond it (below).
+Cubism hides a part by taking it to zero opacity rather than by
 removing it, so a decoder that paints every drawable opaque covers whatever
 should have shown through. A fully transparent drawable is not emitted at all.
 
@@ -583,8 +584,18 @@ Every deformer keyform carries an opacity as well: section 61 for rotations
 (read alongside their angle and origin) and **section 59 for warps**. Section 59
 is identified like section 68: exactly one float per warp keyform (count slot 7
 equals the number of warp keyforms, and the room before section 60 holds that
-many floats after padding), every value inside `[0, 1]`, only two or three
-distinct values per model, and a few dozen to a hundred and forty zeros.
+many floats after padding), every value inside `[0, 1]` on the models it was
+identified on, only two or three distinct values per model, and a few dozen to a
+hundred and forty zeros. In a later set of 271 models two hold values outside
+that range: -0.088 to 1.091 on four rotation keyforms of one, 1.0000001 on eight
+warp keyforms of the other. Drawable keyforms (section 68) range from -0.21 to
+2.0 there. So such a value is not damage: only a non-finite one is refused, and a
+deformer's blended opacity is clamped to `[0, 1]` before it is multiplied on.
+
+One rotation keyform in those 271 models has no origin (NaN). Its opacity is 0
+and nothing hangs off the deformer, so it says nothing about what Cubism does
+with one; it is read with the origin of another keyform of the same deformer, and
+reported. A missing origin anywhere else is refused.
 
 The rule, as implemented: a deformer's opacity is its blended own opacity times
 its parent's, so it is the product of every ancestor's; a drawable shows its own

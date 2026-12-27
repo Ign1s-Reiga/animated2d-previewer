@@ -439,7 +439,8 @@ impl Moc3 {
         let keyform_bindings = read_keyform_bindings(bytes, &sections, &parameter_bindings)?;
         let drawables = read_drawables(bytes, &sections, &counts, &drawable_ids, &mut notes)?;
         let warp_deformers = read_warp_deformers(bytes, &sections, &counts, &deformer_ids)?;
-        let (mut rotation_deformers, rotation_keyforms) = read_rotation_deformers(bytes, &sections, &counts)?;
+        let (mut rotation_deformers, rotation_keyforms) =
+            read_rotation_deformers(bytes, &sections, &counts, &mut notes)?;
         let deformers = read_deformers(bytes, &sections, &counts, &deformer_ids)?;
         for d in &deformers {
             if let DeformerKind::Rotation(i) = d.kind {
@@ -486,8 +487,9 @@ impl Moc3 {
         };
         // Warp opacity is held to a stricter standard than the two above: it
         // hides whole subtrees, so a section that is present but runs past the
-        // data, or holds a value outside [0, 1], is an error. Only a section
-        // the file does not have at all is tolerated, and reported.
+        // data, or holds a value that is not a number, is an error. Only a
+        // section the file does not have at all is tolerated, and reported.
+        // Real files stray outside [0, 1]; posing clamps the blended value.
         let warp_keyform_count = keyforms.warp_offsets.len() as u32;
         let warp_keyform_opacities = if warp_keyform_count == 0 {
             Vec::new()
@@ -497,8 +499,8 @@ impl Moc3 {
         } else {
             let values =
                 read_floats(bytes, &sections, section::WARP_KEYFORM_OPACITY, warp_keyform_count, "warp opacity")?;
-            if let Some(bad) = values.iter().find(|v| !is_opacity(**v)) {
-                return Err(DecodeError::corrupt(format!("a warp keyform opacity of {bad} is outside [0, 1]")));
+            if let Some(bad) = values.iter().find(|v| !v.is_finite()) {
+                return Err(DecodeError::corrupt(format!("a warp keyform opacity of {bad} is not finite")));
             }
             values
         };
@@ -584,11 +586,6 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32, DecodeError> {
         DecodeError::corrupt_at(format!("wanted four bytes, the file holds {}", bytes.len()), at as u64)
     })?;
     Ok(u32::from_le_bytes(slice.try_into().unwrap_or([0; 4])))
-}
-
-/// Whether a value can be an opacity: finite and within `[0, 1]`.
-fn is_opacity(v: f32) -> bool {
-    (0.0..=1.0).contains(&v)
 }
 
 fn f32_at(bytes: &[u8], at: usize) -> Result<f32, DecodeError> {
@@ -1118,6 +1115,7 @@ fn read_rotation_deformers(
     bytes: &[u8],
     sections: &[u32],
     counts: &Counts,
+    notes: &mut Vec<String>,
 ) -> Result<(Vec<RotationDeformer>, Vec<RotationKeyform>), DecodeError> {
     let n = counts.rotation_deformers as usize;
     let keyform_count =
@@ -1173,24 +1171,37 @@ fn read_rotation_deformers(
     let origin_y = floats(section::ROTATION_KEYFORM_ORIGIN_Y, "rotation origin")?;
     let scale = floats(section::ROTATION_KEYFORM_SCALE, "rotation scale")?;
 
-    let mut keyforms = Vec::with_capacity(keyform_count);
-    for i in 0..keyform_count {
-        let k = RotationKeyform {
+    let mut keyforms: Vec<RotationKeyform> = (0..keyform_count)
+        .map(|i| RotationKeyform {
             origin: (origin_x[i], origin_y[i]),
             angle: angle[i],
             scale: scale[i],
             opacity: opacity[i],
-        };
-        if !(k.origin.0.is_finite() && k.origin.1.is_finite() && k.angle.is_finite() && k.scale.is_finite()) {
-            return Err(DecodeError::corrupt(format!("rotation keyform {i} holds a non-finite value")));
+        })
+        .collect();
+    // One real file has no origin on a keyform nothing is drawn at. It takes
+    // the first one the same deformer has, rather than (0, 0), so a piece fading
+    // towards it stays near where it is drawn.
+    let placed = |k: &RotationKeyform| k.origin.0.is_finite() && k.origin.1.is_finite();
+    let mut replaced = 0usize;
+    for d in &deformers {
+        let begin = d.keyform_begin as usize;
+        let Some(own) = keyforms.get_mut(begin..begin.saturating_add(d.keyform_count as usize)) else { continue };
+        let Some(origin) = own.iter().find(|k| placed(k)).map(|k| k.origin) else { continue };
+        for k in own.iter_mut().filter(|k| k.opacity == 0.0 && !placed(k)) {
+            k.origin = origin;
+            replaced += 1;
         }
-        if !is_opacity(k.opacity) {
-            return Err(DecodeError::corrupt(format!(
-                "rotation keyform {i} has an opacity of {}, outside [0, 1]",
-                k.opacity
-            )));
-        }
-        keyforms.push(k);
+    }
+    if replaced > 0 {
+        notes.push(format!(
+            "{replaced} transparent rotation keyform(s) have no usable origin; another keyform's is used"
+        ));
+    }
+    let finite =
+        |k: &RotationKeyform| [k.origin.0, k.origin.1, k.angle, k.scale, k.opacity].iter().all(|v| v.is_finite());
+    if let Some(i) = keyforms.iter().position(|k| !finite(k)) {
+        return Err(DecodeError::corrupt(format!("rotation keyform {i} holds a non-finite value")));
     }
     Ok((deformers, keyforms))
 }
@@ -2646,11 +2657,41 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn opacities_outside_zero_to_one_are_refused() {
+    fn a_missing_rotation_origin_is_replaced_only_where_nothing_is_drawn() {
+        let parse = |opacities: &[f32], places: &[(usize, usize)]| {
+            let mut bytes = Builder::new().rotation_opacities(opacities).build();
+            patch_u32(&mut bytes, section::ROTATION_KEYFORM_ORIGIN_X, 0, 7.0f32.to_bits());
+            for (section, keyform) in places {
+                patch_u32(&mut bytes, *section, *keyform, f32::NAN.to_bits());
+            }
+            Moc3::parse(&bytes)
+        };
+        const X: usize = section::ROTATION_KEYFORM_ORIGIN_X;
+        const Y: usize = section::ROTATION_KEYFORM_ORIGIN_Y;
+        let moc = parse(&[1.0, 0.0, 0.0], &[(X, 1), (Y, 2)]).expect("a transparent keyform needs no origin");
+        assert_eq!([1, 2].map(|k| moc.rotation_keyforms[k].origin), [(7.0, 0.0); 2]);
+        let notes: Vec<_> = moc.notes.iter().filter(|n| n.contains("no usable origin")).collect();
+        assert_eq!(notes.len(), 1, "one note for both: {notes:?}");
+        assert!(notes[0].starts_with("2 "), "{notes:?}");
+
+        for (opacities, places, why) in [
+            (&[1.0, 0.5, 1.0], &[(X, 1)][..], "a visible keyform"),
+            (&[0.0; 3], &[(X, 0), (X, 1), (Y, 2)], "no keyform to take one from"),
+        ] {
+            let err = parse(opacities, places).expect_err(why);
+            assert!(err.to_string().contains("non-finite"), "{why}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_a_non_finite_deformer_opacity_is_refused() {
+        // Real files hold values such as 1.0000001 and -0.0625.
+        let strays = Builder::new().warp_opacities(&[1.0, 1.5, 0.0]).rotation_opacities(&[1.0, -0.5, 0.0]).build();
+        let moc = Moc3::parse(&strays).expect("a value outside [0, 1] is not damage");
+        assert_eq!(moc.warp_keyform_opacities, [1.0, 1.5, 0.0]);
+        assert_eq!(moc.rotation_keyforms[1].opacity, -0.5);
         for (builder, what) in [
-            (Builder::new().warp_opacities(&[1.0, 1.5, 0.0]), "warp keyform opacity"),
             (Builder::new().warp_opacities(&[1.0, f32::NAN, 0.0]), "warp keyform opacity"),
-            (Builder::new().rotation_opacities(&[1.0, -0.5, 0.0]), "rotation keyform"),
             (Builder::new().rotation_opacities(&[1.0, f32::INFINITY, 0.0]), "rotation keyform"),
         ] {
             let err = Moc3::parse(&builder.build()).expect_err(what);
