@@ -267,7 +267,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 Linux では GTK 3、libxdo、libxkbcommon-x11 が必要です。トレイアイコンには
 libayatana-appindicator3 も使います（なくてもビューアは開きますが、トレイは出ません）。
-ナイトリーの動作には Ubuntu 26.04 以降（glibc 2.43 以降）が必要で、次のように入れます。
+ナイトリーの動作には Ubuntu 24.04 以降（glibc 2.39 以降）が必要で、次のように入れます。
 
 ```bash
 sudo apt install libgtk-3-0t64 libxdo3 libxkbcommon-x11-0 libayatana-appindicator3-1

@@ -93,7 +93,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             label: Windows (x86_64)
             archive: zip
-          - os: ubuntu-latest
+          # Not `ubuntu-latest`: a binary needs at least the glibc it was linked
+          # against, so the oldest runner that is not being retired reaches the
+          # most systems (22.04 goes in April 2027).
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             label: Linux (x86_64)
             archive: tar
@@ -111,7 +114,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          # The system too: build scripts and proc macros cached on a newer one
+          # do not load here.
+          key: ${{ matrix.os }}-${{ matrix.target }}
 
       - name: System libraries
         if: runner.os == 'Linux'
