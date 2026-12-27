@@ -22,11 +22,14 @@
 //! of the elapsed fraction `t` of the mix moves from 0 to 1. Each side is
 //! evaluated alone from the parameter defaults and every parameter becomes
 //! `a + (b - a) * w`, so a parameter only one side drives fades to or from its
-//! default, and a repeating parameter blends along the shortest arc. A mix of
-//! zero is a cut. A loop wrap does not fade. The blend happens before physics,
-//! which therefore sees continuous inputs. Replacing a motion again before the
-//! fade is done fades from the pose the model was showing (a snapshot of the
-//! blended values), so nothing jumps.
+//! default, and a repeating parameter blends along the shortest arc. A
+//! parameter that chooses between separate states, such as five hands each
+//! shown at its own number, jumps from one to the other half way instead: on
+//! the way between them none would show. A mix of zero is a cut. A loop wrap
+//! does not fade. The blend happens before physics, which therefore sees
+//! continuous inputs apart from those jumps. Replacing a motion again before
+//! the fade is done fades from the pose the model was showing (a snapshot of
+//! the blended values), so the pose does not jump at that moment.
 //!
 //! A queued motion with a handover time ([`PlayOptions::handover_at`]) starts
 //! its crossfade when the outgoing motion's playhead crosses that time; the
@@ -58,7 +61,7 @@ use a2d_core::{
 };
 
 use crate::emit::CubismEmit;
-use crate::eval::{CubismEval, Pose};
+use crate::eval::{partial_stretches, separate_states, CubismEval, Pose};
 use crate::look::LookState;
 use crate::moc3::CubismIr;
 use crate::motion::{wrap_time, MotionPlayer};
@@ -211,6 +214,8 @@ pub struct GenericCubismModel {
     fading: Option<Fade>,
     /// Per parameter: whether motions wrap it instead of clamping it.
     repeating: Vec<bool>,
+    /// Per parameter: where the elements that show over only part of it do.
+    stretches: Vec<Vec<(f32, f32)>>,
     expressions: Vec<ExpressionInfo>,
     /// The physics simulation, if the model has a rig with anything to simulate.
     physics: Option<PhysicsState>,
@@ -251,6 +256,7 @@ impl GenericCubismModel {
             })
             .collect();
         let pose = moc.pose(&values);
+        let stretches = partial_stretches(&moc);
         let mut repeating = vec![false; moc.parameters.len()];
         for index in moc.repeating_parameters() {
             if let Some(slot) = repeating.get_mut(index) {
@@ -272,6 +278,7 @@ impl GenericCubismModel {
             pending: None,
             fading: None,
             repeating,
+            stretches,
             expressions: Vec::new(),
             physics,
             look,
@@ -374,6 +381,12 @@ impl GenericCubismModel {
                     fade.arcs[i] = Some(d);
                 }
                 param.wrap(from + d * w)
+            } else if self.stretches.get(i).is_some_and(|s| separate_states(s, from, *out)) {
+                if w < 0.5 {
+                    from
+                } else {
+                    *out
+                }
             } else {
                 from + (*out - from) * w
             };
@@ -2123,6 +2136,53 @@ mod tests {
         assert!(m.fading.is_none(), "the fade is dropped once it reaches 1");
         step(&mut m, 0.25);
         assert_eq!(value(&m, "ParamExtra"), 8.0);
+    }
+
+    #[test]
+    fn a_crossfade_switches_between_separate_states_and_blends_otherwise() {
+        // `keys` are the rotation's, the warp's and the drawable's on ParamAngleX.
+        let model = |keys: [&[f32]; 3], a: f32, b: f32| {
+            let mut ir: CubismIr = Moc3::parse(&crate::moc3::tests::Builder::new().build()).expect("fixture").into();
+            ir.motions = vec![hold("A", "ParamAngleX", a), hold("B", "ParamAngleX", b), hold("C", "ParamAngleX", 20.0)];
+            let mut keyed = |keys: &[f32]| {
+                ir.parameter_bindings
+                    .push(a2d_core::ir::cubism::ParameterBinding { parameter: 0, keys: keys.to_vec() });
+                let axes = vec![ir.parameter_bindings.len() as u32 - 1];
+                ir.keyform_bindings.push(a2d_core::ir::cubism::KeyformBinding { axes });
+                ir.keyform_bindings.len() as u32 - 1
+            };
+            let bindings = keys.map(&mut keyed);
+            ir.rotation_deformers[0].keyform_binding = bindings[0];
+            ir.warp_deformers[0].keyform_binding = bindings[1];
+            ir.drawables[0].keyform_binding = bindings[2];
+            let mut m = GenericCubismModel::load(ir, "test");
+            m.play_animation("A", PlayOptions::looping()).expect("known");
+            step(&mut m, 0.1);
+            m.play_animation("B", mix(1.0)).expect("known");
+            m
+        };
+        let seen = |m: &mut GenericCubismModel| {
+            [0.25, 0.1875, 0.125, 0.4375].map(|s| {
+                step(m, s);
+                value(m, "ParamAngleX")
+            })
+        };
+        // The rotation gives way to the drawable, under a warp that shows with
+        // both and does not fill the gap between them.
+        let states: [&[f32]; 3] = [&[-30.0], &[-30.0, 0.0, 20.0], &[0.0, 10.0, 20.0]];
+        assert_eq!(seen(&mut model(states, -30.0, 10.0)), [-30.0, -30.0, 10.0, 10.0]);
+        // Interrupted, it starts again from the state on show.
+        let mut m = model(states, -30.0, 10.0);
+        step(&mut m, 0.25);
+        m.play_animation("C", mix(1.0)).expect("known");
+        assert_eq!(seen(&mut m), [-30.0, -30.0, 20.0, 20.0]);
+        // A limb in three pieces that hand over to each other.
+        let pieces: [&[f32]; 3] = [&[-30.0, -15.0], &[-15.0, 15.0], &[15.0, 30.0]];
+        // Then within one state, and where no state shows.
+        for (keys, a, b) in [(pieces, -30.0, 30.0), (pieces, 30.0, -20.0), (states, 0.0, 20.0), (states, 22.0, 28.0)] {
+            let first = seen(&mut model(keys, a, b))[0];
+            assert!((first - (a + (b - a) * 0.146_446_6)).abs() < 1e-3, "{a} to {b}: {first}");
+        }
     }
 
     #[test]

@@ -310,6 +310,59 @@ impl Pose {
     }
 }
 
+/// How far beyond its keys an element still shows. Keys and motion values are
+/// both stored to three decimals, so two meant to be equal can be a step
+/// apart. The distance is chosen here, not taken from Cubism; two states keyed
+/// one step apart both show at either key.
+const KEY_TOLERANCE: f32 = 0.0015;
+
+/// Per parameter, the stretches of it over which some deformer or drawable
+/// shows, for those that do not show over all of it, by where they start.
+pub(crate) fn partial_stretches(ir: &CubismIr) -> Vec<Vec<(f32, f32)>> {
+    let mut out = vec![Vec::new(); ir.parameters.len()];
+    let warps = ir.warp_deformers.iter().map(|w| w.keyform_binding);
+    let rotations = ir.rotation_deformers.iter().map(|r| r.keyform_binding);
+    let bindings = warps.chain(rotations).chain(ir.drawables.iter().map(|d| d.keyform_binding));
+    for axis in bindings.filter_map(|b| ir.keyform_bindings.get(b as usize)).flat_map(|b| &b.axes) {
+        let Some(pb) = ir.parameter_bindings.get(*axis as usize) else { continue };
+        let at = pb.parameter as usize;
+        let (Some(p), Some(shown), Some(first), Some(last)) =
+            (ir.parameters.get(at), out.get_mut(at), pb.keys.first(), pb.keys.last())
+        else {
+            continue;
+        };
+        if *first > p.minimum + KEY_TOLERANCE || *last < p.maximum - KEY_TOLERANCE {
+            shown.push((first - KEY_TOLERANCE, last + KEY_TOLERANCE));
+        }
+    }
+    for shown in &mut out {
+        shown.sort_by(|a: &(f32, f32), b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        shown.dedup();
+    }
+    out
+}
+
+/// Whether `a` and `b` are separate states: something shows only at one of
+/// them, something else only at the other, and somewhere on the way nothing that
+/// changes shows. Pieces that hand over to each other are not separate.
+pub(crate) fn separate_states(stretches: &[(f32, f32)], a: f32, b: f32) -> bool {
+    let holds = |s: &(f32, f32), v: f32| s.0 <= v && v <= s.1;
+    let only = |here: f32, there: f32| stretches.iter().any(|s| holds(s, here) && !holds(s, there));
+    if !(only(a, b) && only(b, a)) {
+        return false;
+    }
+    // How far something that changes shows without a break. What shows at both
+    // ends, such as a sleeve over two hands, does not fill the gap.
+    let mut reach = a.min(b);
+    for s in stretches.iter().filter(|s| !(holds(s, a) && holds(s, b))) {
+        if s.0 > reach {
+            return reach < a.max(b);
+        }
+        reach = reach.max(s.1);
+    }
+    false
+}
+
 /// Where one parameter's value falls among a binding's keys.
 #[derive(Debug, Clone, Copy)]
 struct AxisPosition {
@@ -349,6 +402,7 @@ trait EvalInternals {
     fn resolve_values(&self, values: &[f32]) -> Vec<f32>;
     fn part_opacities(&self, values: &[f32]) -> Vec<f32>;
     fn weights_for(&self, binding: u32, values: &[f32]) -> Vec<(usize, f32)>;
+    fn within_keys(&self, binding: u32, values: &[f32]) -> bool;
     fn resolve_deformers(
         &self,
         warps: &[Vec<(f32, f32)>],
@@ -435,6 +489,11 @@ impl CubismEval for CubismIr {
                 }
             }
         }
+        for (opacity, w) in warp_opacities.iter_mut().zip(&self.warp_deformers) {
+            if !self.within_keys(w.keyform_binding, &resolved) {
+                *opacity = 0.0;
+            }
+        }
 
         let mut rotation_colors = Vec::with_capacity(self.rotation_deformers.len());
         let mut rotations: Vec<RotationKeyform> = self
@@ -490,6 +549,9 @@ impl CubismEval for CubismIr {
         // deformer, not of a keyform, so it is added once rather than blended.
         for (out, r) in rotations.iter_mut().zip(&self.rotation_deformers) {
             out.angle += r.base_angle;
+            if !self.within_keys(r.keyform_binding, &resolved) {
+                out.opacity = 0.0;
+            }
         }
 
         let resolved_deformers =
@@ -551,6 +613,11 @@ impl CubismEval for CubismIr {
             let BlendTarget::Drawable(i) = blend.shape.target else { continue };
             if let Some(order) = draw_orders.get_mut(i as usize) {
                 *order = order.clamp(0.0, 1000.0);
+            }
+        }
+        for (opacity, d) in own_opacities.iter_mut().zip(&self.drawables) {
+            if !self.within_keys(d.keyform_binding, &resolved) {
+                *opacity = 0.0;
             }
         }
 
@@ -756,6 +823,18 @@ impl EvalInternals for CubismIr {
             out.push((0, 1.0));
         }
         out
+    }
+
+    /// Whether every parameter an element follows is within the element's own
+    /// keys. A deformer or a drawable that is not is fully transparent
+    /// (docs/cubism-moc3.md, "Parameters to keyforms", for why).
+    fn within_keys(&self, binding: u32, values: &[f32]) -> bool {
+        let Some(KeyformBinding { axes }) = self.keyform_bindings.get(binding as usize) else { return true };
+        axes.iter().filter_map(|axis| self.parameter_bindings.get(*axis as usize)).all(|pb| {
+            let (Some(first), Some(last)) = (pb.keys.first(), pb.keys.last()) else { return true };
+            let value = values.get(pb.parameter as usize).copied().unwrap_or(0.0);
+            (first - KEY_TOLERANCE..=last + KEY_TOLERANCE).contains(&value)
+        })
     }
 
     /// Where every blend shape stands.
@@ -1099,8 +1178,9 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
 
 /// Where a value falls among a sorted key list.
 ///
-/// Outside the ends it clamps rather than extrapolating: a parameter is already
-/// clamped to its own range, and a key list covers that range.
+/// Outside the ends it clamps rather than extrapolating. A deformer or a
+/// drawable is not shown there (see `within_keys`), but its shape still clips
+/// and pulls on what it is glued to.
 fn locate(keys: &[f32], value: f32) -> AxisPosition {
     if keys.len() < 2 {
         return AxisPosition { lower: 0, fraction: 0.0 };
@@ -2283,6 +2363,47 @@ mod tests {
         near(x(1, 1.0), 0.2);
         near(x(1, 500.0), 10.0);
         near(x(1, -5.0), 0.000_01);
+    }
+
+    /// Picks the keyform binding of one element.
+    type Element = fn(&mut CubismIr) -> &mut u32;
+
+    /// Opacity of the fixture's drawable at a value of ParamAngleX (-30 to 30),
+    /// with the element `binding` picks keyed from 0 to 20 only.
+    fn shown_at(value: f32, binding: Element) -> f32 {
+        // Blend shapes that would make each element opaque again.
+        let lit =
+            |target| shape(target, 2, &[0.0, 1.0], &[Delta::default(), Delta { opacity: 1.0, ..Delta::default() }]);
+        let model = fixture().blend(lit(BlendTarget::Warp(0))).blend(lit(BlendTarget::Rotation(0)));
+        let mut moc = Moc3::parse(&model.blend(lit(BlendTarget::Drawable(0))).build()).expect("fixture");
+        let model = &mut moc.model;
+        model
+            .parameter_bindings
+            .push(a2d_core::ir::cubism::ParameterBinding { parameter: 0, keys: vec![0.0, 10.0, 20.0] });
+        // The element also follows a parameter that stays within its keys.
+        model.parameter_bindings.push(a2d_core::ir::cubism::ParameterBinding { parameter: 1, keys: vec![1.0] });
+        let axis = model.parameter_bindings.len() as u32 - 2;
+        model.keyform_bindings.push(KeyformBinding { axes: vec![axis + 1, axis] });
+        *binding(model) = model.keyform_bindings.len() as u32 - 1;
+        moc.pose(&[value, 1.0, 1.0]).opacities[0]
+    }
+
+    #[test]
+    fn an_element_shows_only_while_its_parameter_is_within_its_keys() {
+        let elements: [(&str, Element); 3] = [
+            ("drawable", |m| &mut m.drawables[0].keyform_binding),
+            ("warp above it", |m| &mut m.warp_deformers[0].keyform_binding),
+            ("rotation above it", |m| &mut m.rotation_deformers[0].keyform_binding),
+        ];
+        for (what, binding) in elements {
+            // A thousandth off the end is rounding.
+            for value in [0.0, 5.0, 20.0, -0.001, 20.001] {
+                assert_eq!(shown_at(value, binding), 1.0, "{what} at {value}");
+            }
+            for value in [-0.01, -30.0, 20.01, 30.0] {
+                assert_eq!(shown_at(value, binding), 0.0, "{what} at {value}");
+            }
+        }
     }
 
     #[test]
