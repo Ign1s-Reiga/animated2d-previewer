@@ -194,10 +194,10 @@ jobs:
           `xattr -d com.apple.quarantine animated2d` before it will run.
 
           No nightly job opens the viewer. CI does, on every change, together
-          with the drawing tests, on Linux (a virtual screen) and macOS; on
-          Windows it only lints. A nightly does not wait for CI, and nobody
-          looks at those screens, so a green nightly does not say the viewer
-          works on your system.
+          with the drawing tests, on Windows, macOS and Linux (a virtual
+          screen). A nightly does not wait for CI, and nobody looks at those
+          screens, so a green nightly does not say the viewer works on your
+          system.
 
           Verify a download against `SHA256SUMS`.
           NOTES

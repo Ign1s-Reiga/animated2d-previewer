@@ -251,10 +251,9 @@ there; see the `a2d-desktop` crate doc). The default, hidden test
 asserts the summary line reports `on Dx12 with PreMultiplied alpha` and that the
 "no transparent surface mode" and "no plain 8-bit format" notes are absent. Like
 the other viewer tests it only skips when the viewer *exits non-zero* with an
-environmental message (no adapter, no window). A viewer that fails to start currently exits 0 with
-`Presented 0 frames`, so on a machine with no GPU or desktop this test fails on
-its assertions rather than skipping; `A2D_REQUIRE_GPU` makes the non-zero exit
-case a failure too, and a missing tray icon.
+environmental message (no adapter, no window); `A2D_REQUIRE_GPU` makes that case
+a failure too, and a missing tray icon. A machine without a graphics card passes:
+Windows draws in software there.
 
 If the DirectComposition swapchain cannot be created or configured (the
 configure is checked with wgpu error scopes), the viewer falls back to the
