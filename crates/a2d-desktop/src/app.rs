@@ -614,7 +614,7 @@ impl App {
         let inner_size: winit::dpi::Size =
             if physical { PhysicalSize::new(w, h).into() } else { LogicalSize::new(w, h).into() };
         let attributes = Window::default_attributes()
-            .with_title("animated2d")
+            .with_title(self.state.title())
             // Frameless and transparent: the character *is* the window.
             .with_decorations(false)
             .with_transparent(true)
@@ -1089,6 +1089,7 @@ impl App {
         let index = self.state.active_index();
         let name = self.state.animation_name().map(str::to_string);
         let Some(active) = &mut self.active else { return };
+        active.window.set_title(&self.state.title());
         if let Err(e) = active.viewer.set_active(index) {
             self.report.note(format!("could not switch model: {e}"));
             return;
