@@ -12,7 +12,7 @@ use crate::state::ViewerState;
 
 /// Why the tray could not be created.
 ///
-/// The three underlying crates each have their own error type, and a tray that
+/// The underlying crates each have their own error type, and a tray that
 /// fails is not fatal — the window and its shortcuts still work — so the caller
 /// needs one type it can report and move on from.
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +23,12 @@ pub enum TrayError {
     Menu(#[from] tray_icon::menu::Error),
     #[error("tray icon image: {0}")]
     Image(#[from] tray_icon::BadIcon),
+    #[cfg(target_os = "linux")]
+    #[error("GTK, which draws the tray menu, could not start: {0}")]
+    Gtk(#[from] gtk::glib::BoolError),
+    #[cfg(target_os = "linux")]
+    #[error("tray icon (needs libayatana-appindicator3 or libappindicator3): {0}")]
+    Indicator(String),
 }
 
 /// Something the user asked for.
@@ -106,6 +112,9 @@ impl std::fmt::Debug for Tray {
 impl Tray {
     /// Builds the tray from the current state.
     pub fn new(state: &ViewerState) -> Result<Tray, TrayError> {
+        // The tray icon panics without this. Doing it twice does nothing.
+        #[cfg(target_os = "linux")]
+        gtk::init()?;
         let menu = Menu::new();
 
         // Models, when there is a choice to make.
@@ -149,11 +158,20 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id(ID_QUIT, "Quit", true, None))?;
 
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(state.title())
-            .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32)?)
-            .build()?;
+            .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32)?);
+        #[cfg(not(target_os = "linux"))]
+        let icon = builder.build()?;
+        // The indicator library is loaded here, by a crate that panics when it
+        // is not installed. The viewer works without a tray.
+        #[cfg(target_os = "linux")]
+        let icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build())).map_err(|panic| {
+            let text = panic.downcast_ref::<String>().cloned();
+            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
+            TrayError::Indicator(text.unwrap_or_default())
+        })??;
 
         Ok(Tray {
             _icon: icon,
@@ -169,6 +187,12 @@ impl Tray {
 
     /// Takes the next pending menu activation, if any.
     pub fn poll(&self) -> Option<TrayCommand> {
+        // Nothing else runs GTK's event loop, and without it the icon does not
+        // show and the menu does not open.
+        #[cfg(target_os = "linux")]
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
         // Non-blocking: this is called once per frame from the event loop.
         MenuEvent::receiver().try_recv().ok().and_then(|event| command_for(event.id.as_ref()))
     }

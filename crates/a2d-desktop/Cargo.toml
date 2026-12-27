@@ -33,3 +33,8 @@ pollster = "1"
 # already resolves, so no second copy is built.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_UI_WindowsAndMessaging"] }
+
+# Linux only: tray-icon draws its menu with GTK and leaves starting it, and
+# running its events, to the application. The version tray-icon already uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
