@@ -303,7 +303,7 @@ therefore cannot be drawn without evaluating it.
 
 Each element (warp, rotation, drawable) names a *keyform binding*. A binding
 lists one or more axes; each axis is a *parameter binding*, which names a
-parameter and a strictly increasing list of keys inside that parameter's range.
+parameter and a strictly increasing list of keys.
 
 The element's keyforms form a grid with one axis per binding, so the keyform
 count equals the product of the axes' key counts — an identity checked on parse
@@ -311,8 +311,44 @@ for every element.
 
 Evaluation is a multilinear blend: locate the parameter's value between two
 adjacent keys on each axis, then blend the surrounding keyforms. Values outside
-the key range clamp rather than extrapolate, since a parameter is already
-clamped to its own range and the key list covers it.
+the key range clamp rather than extrapolate.
+
+**A deformer or drawable is shown only while every parameter it follows is within
+its keys**, and a deformer that is not shown hides everything below it. The keys
+need not cover the parameter's range: of 133,947 axes in 271 models, 4,228 do
+not, and 2,751 leave the parameter's default outside, so without this rule parts
+that belong to other states are all drawn at once.
+
+*What established it:*
+
+* Live2D's editor manual says that an object with one key is displayed only at
+  that key's value, and that to keep it displayed over a parameter's whole
+  movement it needs keys at both ends. It says nothing more about objects with
+  several keys.
+* The models are built on it. One arm has eleven hands, each with a single key,
+  at 1, 2, ... 11 of the same parameter; frame-by-frame effects key each picture
+  at its own number, 30 in one model. Elements with several keys follow the same
+  plan: one effect is keyed from 0 to 1, 2 to 3, 3 to 4 and 4 to 5.
+* The motions are too. Where a parameter has several such one-key states, its
+  curves jump: 74,573 stepped changes against 2,124 smooth ones, over 59 models.
+* Drawn by this rule, 94 of the 271 models change in the first second of their
+  idle. In the 14 looked at, third legs, stacked hands and effects that covered
+  the character are gone, and nothing that belongs there is missing.
+
+It has not been compared with the official runtime. Two points are choices made
+here. A value up to 0.0015 beyond the end key still
+counts, because keys and motion values are both stored to three decimals and one
+real motion holds 1.001 for a key at 1; a few motions hold values 0.003 or 0.004
+off a one-key state, which stays hidden. And only drawing stops: a hidden mesh
+still clips and still takes part in glue, held at its end key's shape. Glue
+intensities, part draw orders and blend shapes also hold their end key.
+
+A crossfade between two motions would lead such a parameter through values where
+no state shows. So where one element shows only at the outgoing value, another
+only at the incoming one, and somewhere on the way none that changes shows, the
+value changes over half way through the fade instead of blending. Pieces of a
+limb that hand over to each other still blend. That is this player's rule: the
+motions ask for a cut.
 
 **Keyform ordering is first-axis-fastest.** With axes `[A, B]`, keyform index is
 `i_A + i_B * len(A)`.
