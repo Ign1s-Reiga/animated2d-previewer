@@ -1099,10 +1099,9 @@ impl App {
         }
         active.viewer.reset_idle();
         // The tray's animation items belong to the model it was built for, so
-        // build it again for the new one (the old icon goes first).
-        if self.tray.is_some() {
-            self.tray = None;
-            match Tray::new(&self.state) {
+        // build the menu again for the new one.
+        if let Some(old) = self.tray.take() {
+            match Tray::new(&self.state, Some(old)) {
                 Ok(tray) => self.tray = Some(tray),
                 Err(e) => self.report.note(format!("tray could not be rebuilt: {e}")),
             }
@@ -1150,7 +1149,7 @@ impl ApplicationHandler<MenuFrame> for App {
             }
         }
 
-        match Tray::new(&self.state) {
+        match Tray::new(&self.state, None) {
             Ok(tray) => self.tray = Some(tray),
             // A missing tray is degraded, not fatal: the window and its
             // keyboard shortcuts still work.

@@ -90,7 +90,7 @@ pub fn animation_id(index: usize) -> String {
 
 /// The tray icon and the check items that need updating when state changes.
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     pause: CheckMenuItem,
     always_on_top: CheckMenuItem,
     click_through: CheckMenuItem,
@@ -110,8 +110,9 @@ impl std::fmt::Debug for Tray {
 }
 
 impl Tray {
-    /// Builds the tray from the current state.
-    pub fn new(state: &ViewerState) -> Result<Tray, TrayError> {
+    /// Builds the tray from the current state. With `old`, its icon stays if it
+    /// can and gets the new menu: on Linux a dropped icon leaves an entry behind.
+    pub fn new(state: &ViewerState, old: Option<Tray>) -> Result<Tray, TrayError> {
         // The tray icon panics without this. Doing it twice does nothing.
         #[cfg(target_os = "linux")]
         gtk::init()?;
@@ -158,23 +159,18 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id(ID_QUIT, "Quit", true, None))?;
 
-        let builder = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip(state.title())
-            .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32)?);
-        #[cfg(not(target_os = "linux"))]
-        let icon = builder.build()?;
-        // The indicator library is loaded here, by a crate that panics when it
-        // is not installed. The viewer works without a tray.
-        #[cfg(target_os = "linux")]
-        let icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build())).map_err(|panic| {
-            let text = panic.downcast_ref::<String>().cloned();
-            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
-            TrayError::Indicator(text.unwrap_or_default())
-        })??;
+        // The tooltip fails when Explorer has lost the icon: make a new one then.
+        let kept = old.map(|old| old.icon).filter(|icon| icon.set_tooltip(Some(state.title())).is_ok());
+        let icon = match kept {
+            Some(icon) => {
+                icon.set_menu(Some(Box::new(menu)));
+                icon
+            }
+            None => new_icon(menu, state.title())?,
+        };
 
         Ok(Tray {
-            _icon: icon,
+            icon,
             pause,
             always_on_top,
             click_through,
@@ -207,6 +203,24 @@ impl Tray {
         check_only(&self.models, state.active_index());
         check_only(&self.animations, state.shown_index());
     }
+}
+
+fn new_icon(menu: Menu, title: String) -> Result<TrayIcon, TrayError> {
+    let builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(title)
+        .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32)?);
+    #[cfg(not(target_os = "linux"))]
+    let icon = builder.build()?;
+    // The indicator library is loaded here, by a crate that panics when it
+    // is not installed. The viewer works without a tray.
+    #[cfg(target_os = "linux")]
+    let icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build())).map_err(|panic| {
+        let text = panic.downcast_ref::<String>().cloned();
+        let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
+        TrayError::Indicator(text.unwrap_or_default())
+    })??;
+    Ok(icon)
 }
 
 /// Calls `f` when a click on the tray icon is released, which on Windows is just
