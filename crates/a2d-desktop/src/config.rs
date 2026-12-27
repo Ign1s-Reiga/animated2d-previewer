@@ -40,6 +40,10 @@ pub struct WindowConfig {
     /// and absent from configs written before the option existed.
     #[serde(default)]
     pub follow_cursor: bool,
+    /// When true, the character is drawn on every second display refresh, which
+    /// takes about half the processor time. Off by default, as above.
+    #[serde(default)]
+    pub half_rate: bool,
     /// Set on load when the file is version 1, whose `size` is physical. The
     /// window opens with it as such and writes a logical size back (version
     /// 2). Never serialised.
@@ -55,6 +59,7 @@ impl Default for WindowConfig {
             always_on_top: true,
             click_through: false,
             follow_cursor: false,
+            half_rate: false,
             size_is_physical: false,
         }
     }
@@ -503,6 +508,7 @@ mod tests {
                 always_on_top: true,
                 click_through: false,
                 follow_cursor: true,
+                half_rate: true,
                 size_is_physical: false,
             },
             models: vec![
@@ -952,6 +958,7 @@ mod tests {
         assert_eq!(config.active, 0);
         assert!(config.window.click_through);
         assert!(!config.window.follow_cursor, "a config from before the option existed loads as off");
+        assert!(!config.window.half_rate, "and so does this one");
         assert_eq!(config.window.position, None);
         assert!(report.is_empty(), "{report}");
     }

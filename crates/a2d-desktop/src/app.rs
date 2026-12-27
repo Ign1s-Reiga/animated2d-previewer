@@ -46,6 +46,47 @@ fn frame_dt(clock: &mut FrameClock, measured: Duration) -> Duration {
     clock.step(measured, MAX_FRAME_STEP).min(MAX_FRAME_STEP)
 }
 
+/// How frames are handed to the display: the present mode, and how many may wait.
+///
+/// At full rate two may wait, kept after measuring three on a 60 Hz DX12
+/// composition swapchain: 60 s runs of 3592 frames showed 2 late frames at 2
+/// and 6 at 3 without smoothing, 1 and 1 with it, which is inside run-to-run
+/// noise. A third frame buys no measurable slack and adds a frame (16.7 ms) of
+/// lag between a drag and the window following it. Smoothing, not queue depth,
+/// is what evens out pacing.
+///
+/// At half rate only one may, so that asking for the next frame waits until the
+/// display has taken the last (some Vulkan drivers insist on more, and then it
+/// does not). `AutoVsync` may pick the relaxed mode there, which shows a frame
+/// at once when a refresh went by without one: at half rate, every frame.
+fn present_pacing(half_rate: bool) -> (wgpu::PresentMode, u32) {
+    if half_rate {
+        (wgpu::PresentMode::Fifo, 1)
+    } else {
+        (wgpu::PresentMode::AutoVsync, 2)
+    }
+}
+
+/// When to draw a frame at half rate. `acquired` is when the display had taken
+/// the previous one, at a refresh, and `last` is what this returned for that one.
+/// Counted from its present instead, the time to draw would add up.
+///
+/// Anything between one refresh period and two after `acquired`, drawing
+/// included, is shown at the second refresh; just over one leaves the most time
+/// to draw. Where the display does not hold up the acquire, the distance from
+/// `last` keeps the rate instead. It is a little under two periods, so that it
+/// never takes over from the display when the reported rate is up to 2.5% low.
+/// An unknown rate is taken as 60 Hz.
+fn half_rate_draw_at(acquired: Instant, last: Option<Instant>, refresh_period: Option<Duration>) -> Instant {
+    let period = refresh_period.unwrap_or(Duration::from_secs_f64(1.0 / 60.0));
+    let at = acquired + period.mul_f64(1.1);
+    last.map_or(at, |last| at.max(last + period.mul_f64(1.95)))
+}
+
+/// How many frames go by between two looks at the display's refresh rate, which
+/// can change without any event reaching the window.
+const REFRESH_CHECK: u64 = 128;
+
 /// How often a minimized viewer wakes to poll the tray, the exit deadline and
 /// the window state.
 const IDLE_WAKE: Duration = Duration::from_millis(250);
@@ -98,9 +139,9 @@ pub struct RunSummary {
     pub alpha_mode: String,
     /// Display refresh period the run was paced against, if the platform said.
     pub refresh_period: Option<Duration>,
-    /// Presented frames that arrived more than 1.5 refresh periods after the
-    /// previous one. Zero, and not measured, when `refresh_period` is `None`
-    /// (unknown, or a hidden run with no display behind it).
+    /// Presented frames that arrived more than half a refresh period late. Zero,
+    /// and not measured, when `refresh_period` is `None` (unknown, or a hidden
+    /// run with no display behind it).
     pub late_frames: u64,
     /// The longest gap between two presented frames.
     pub worst_interval: Duration,
@@ -115,7 +156,7 @@ impl RunSummary {
                 format!("Frame pacing: late frames not measured (refresh rate unknown), worst interval {worst:.1} ms.")
             }
             Some(p) => format!(
-                "Frame pacing: {} late {} (interval over 1.5x the {:.1} Hz period), worst interval {worst:.1} ms.",
+                "Frame pacing: {} late {} (more than half a refresh behind at {:.1} Hz), worst interval {worst:.1} ms.",
                 self.late_frames,
                 if self.late_frames == 1 { "frame" } else { "frames" },
                 1.0 / p.as_secs_f64()
@@ -219,6 +260,7 @@ pub fn run_with(
         clock: FrameClock::default(),
         stats: PacingStats::default(),
         last_present: None,
+        half_rate_drawn: None,
         idle: Duration::ZERO,
         refresh_period: None,
         cursor: None,
@@ -336,7 +378,10 @@ fn is_plain(format: wgpu::TextureFormat) -> bool {
 /// them to its uncaptured-error handler, which panics. On the composition path
 /// this configure is where the swapchain is really created, so a failure here
 /// has to reach the caller as a value for the fallback to run.
-fn configure_first(target: &Target) -> Result<(wgpu::TextureFormat, wgpu::SurfaceConfiguration), String> {
+fn configure_first(
+    target: &Target,
+    half_rate: bool,
+) -> Result<(wgpu::TextureFormat, wgpu::SurfaceConfiguration), String> {
     let caps = target.surface.get_capabilities(&target.gpu.adapter);
     if caps.formats.is_empty() {
         return Err("the surface offers no usable texture format".into());
@@ -356,20 +401,15 @@ fn configure_first(target: &Target) -> Result<(wgpu::TextureFormat, wgpu::Surfac
 
     let size = target.window.inner_size();
     let limit = target.gpu.device.limits().max_texture_dimension_2d.max(1);
+    let (present_mode, desired_maximum_frame_latency) = present_pacing(half_rate);
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         // Never past what the device can make: wgpu would panic.
         width: size.width.clamp(1, limit),
         height: size.height.clamp(1, limit),
-        present_mode: wgpu::PresentMode::AutoVsync,
-        // Two frames in flight, kept after measuring three on a 60 Hz DX12
-        // composition swapchain: 60 s runs of 3592 frames showed 2 late
-        // frames at 2 and 6 at 3 without smoothing, 1 and 1 with it, which is
-        // inside run-to-run noise. A third frame buys no measurable slack and
-        // adds a frame (16.7 ms) of lag between a drag and the window
-        // following it. Smoothing, not queue depth, is what evens out pacing.
-        desired_maximum_frame_latency: 2,
+        present_mode,
+        desired_maximum_frame_latency,
         alpha_mode,
         view_formats: vec![],
     };
@@ -464,6 +504,8 @@ struct App {
     stats: PacingStats,
     /// When the previous frame was presented, for the late-frame statistics.
     last_present: Option<Instant>,
+    /// When the last frame at half rate was meant to be drawn.
+    half_rate_drawn: Option<Instant>,
     /// Time spent asleep while minimized, left out of the run's frame rate.
     idle: Duration,
     /// Refresh period of the monitor the window is on, when known.
@@ -527,7 +569,32 @@ impl App {
         // against and no meaningful late-frame count.
         let period = if self.hidden { None } else { period };
         self.refresh_period = period;
-        self.clock.set_period(period);
+        self.clock.set_period(period.map(|p| p * self.refreshes_per_frame()));
+    }
+
+    /// Brings the open window in line with a change of the half-rate option.
+    fn apply_half_rate(&mut self) {
+        let half_rate = self.state.half_rate();
+        let Some(active) = &mut self.active else { return };
+        let config = &mut active.surface_config;
+        (config.present_mode, config.desired_maximum_frame_latency) = present_pacing(half_rate);
+        let (w, h) = (config.width, config.height);
+        self.resize(w, h);
+        // DirectX adds a place to the frame queue when the latency goes up, but
+        // leaves taking one away to the program when it goes down. A frame that
+        // is asked for and never shown does not give its place back.
+        if let Some(active) = self.active.as_ref().filter(|a| half_rate && a.viewer.gpu().backend == "Dx12") {
+            drop(active.surface.get_current_texture());
+        }
+        self.update_refresh();
+    }
+
+    fn refreshes_per_frame(&self) -> u32 {
+        if self.state.half_rate() {
+            2
+        } else {
+            1
+        }
     }
 
     /// Brings up the window, the device and the viewer, in that order.
@@ -592,7 +659,7 @@ impl App {
             .map_err(|e| unsupported(format!("could not create a window surface: {e}")))?;
         let gpu = GpuContext::for_surface(instance, &surface)?;
         let target = Target { surface, composition: None, window, gpu };
-        let (format, surface_config) = configure_first(&target).map_err(unsupported)?;
+        let (format, surface_config) = configure_first(&target, self.state.half_rate()).map_err(unsupported)?;
         Ok(Opened { target, format, surface_config })
     }
 
@@ -625,7 +692,7 @@ impl App {
         if target.gpu.backend != "Dx12" {
             return Err(format!("the composition surface was given a {} adapter, not Dx12", target.gpu.backend));
         }
-        let (format, surface_config) = configure_first(&target)?;
+        let (format, surface_config) = configure_first(&target, self.state.half_rate())?;
         Ok(Opened { target, format, surface_config })
     }
 
@@ -738,6 +805,9 @@ impl App {
         if !self.hidden && self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true)) {
             return;
         }
+        if self.frames % REFRESH_CHECK == 0 {
+            self.update_refresh();
+        }
         let now = Instant::now();
         let measured = now.duration_since(self.last_frame);
         let dt = frame_dt(&mut self.clock, measured);
@@ -794,6 +864,12 @@ impl App {
             }
         };
 
+        if self.state.half_rate() {
+            let at = half_rate_draw_at(Instant::now(), self.half_rate_drawn, self.refresh_period);
+            self.half_rate_drawn = Some(at);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        }
+
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let Some(active) = &mut self.active else { return };
         let clear = edge::clear_color(hovered, click_through, self.hidden, active.surface_config.alpha_mode);
@@ -805,7 +881,7 @@ impl App {
         self.frames += 1;
         let presented = Instant::now();
         if let Some(previous) = self.last_present.replace(presented) {
-            self.stats.record(presented.duration_since(previous), self.refresh_period);
+            self.stats.record(presented.duration_since(previous), self.refresh_period, self.refreshes_per_frame());
         }
     }
 
@@ -949,6 +1025,10 @@ impl App {
             }
             TrayCommand::ToggleFollowCursor => {
                 self.state.toggle_follow_cursor();
+            }
+            TrayCommand::ToggleHalfRate => {
+                self.state.toggle_half_rate();
+                self.apply_half_rate();
             }
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
@@ -1268,6 +1348,47 @@ mod tests {
         drop(frames);
         click();
         end.recv_timeout(SOON).expect("a closed event loop should end the thread");
+    }
+
+    /// Plays `frames` half-rate frames of `cost` periods each against a display
+    /// that takes a waiting frame at each refresh, and returns the refreshes
+    /// they were shown at. `queue` is how many may wait before an acquire does.
+    fn shown_at_half_rate(queue: usize, reported: f64, cost: f64, frames: usize) -> Vec<u64> {
+        let (start, period) = (Instant::now(), 1.0 / 60.0);
+        let (mut now, mut last, mut shown) = (start, None, Vec::<u64>::new());
+        for _ in 0..frames {
+            if let Some(i) = shown.len().checked_sub(queue) {
+                now = now.max(start + Duration::from_secs_f64(shown[i] as f64 * period));
+            }
+            let at = half_rate_draw_at(now, last, Some(Duration::from_secs_f64(reported * period)));
+            last = Some(at);
+            now = at + Duration::from_secs_f64(cost * period);
+            let next = (now.duration_since(start).as_secs_f64() / period).floor() as u64 + 1;
+            shown.push(next.max(shown.last().map_or(0, |s| s + 1)));
+        }
+        shown
+    }
+
+    #[test]
+    fn half_rate_shows_a_frame_on_every_second_refresh() {
+        // A display reported as 59 Hz that runs at 59.94, one that is exact, and
+        // one reported slightly fast; quick frames and slow ones.
+        for reported in [59.94 / 59.0, 1.0, 0.999] {
+            for cost in [0.02, 0.3, 0.8] {
+                let shown = shown_at_half_rate(1, reported, cost, 600);
+                let steps: Vec<_> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+                assert!(steps.iter().all(|s| *s == 2), "reported {reported}, cost {cost}: {steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn half_rate_holds_without_the_display_holding_up_the_acquire() {
+        for queue in [2, 3, 6] {
+            let shown = shown_at_half_rate(queue, 1.0, 0.3, 600);
+            let mean = (shown[599] - shown[0]) as f64 / 599.0;
+            assert!((1.9..=2.1).contains(&mean), "queue of {queue}: a frame every {mean} refreshes");
+        }
     }
 
     #[test]

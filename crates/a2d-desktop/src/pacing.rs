@@ -94,8 +94,8 @@ const RESUME_MIN: u32 = 30;
 /// mismatch is learned, narrower than a misclassified frame.
 const LEARNING_WINDOW: f64 = 0.08;
 
-/// An interval beyond this many periods counts as a missed vsync.
-pub const LATE_FACTOR: f64 = 1.5;
+/// A frame this many periods behind counts as a missed vsync.
+pub const LATE_BY: f64 = 0.5;
 
 /// Turns measured frame deltas into smoothed ones.
 #[derive(Debug, Clone, Default)]
@@ -259,18 +259,19 @@ impl FrameClock {
 /// Late-frame accounting for the run summary.
 #[derive(Debug, Clone, Default)]
 pub struct PacingStats {
-    /// Presented frames whose interval from the previous one exceeded
-    /// [`LATE_FACTOR`] refresh periods.
+    /// Presented frames that came more than [`LATE_BY`] refresh periods later
+    /// after the previous one than they were meant to.
     pub late_frames: u64,
     /// The longest interval between two presented frames.
     pub worst_interval: Duration,
 }
 
 impl PacingStats {
-    /// Records the interval between two consecutive presented frames.
-    pub fn record(&mut self, interval: Duration, period: Option<Duration>) {
+    /// Records the interval between two consecutive presented frames, meant to
+    /// be `refreshes` periods apart.
+    pub fn record(&mut self, interval: Duration, period: Option<Duration>, refreshes: u32) {
         self.worst_interval = self.worst_interval.max(interval);
-        if period.is_some_and(|p| interval.as_secs_f64() > LATE_FACTOR * p.as_secs_f64()) {
+        if period.is_some_and(|p| interval.as_secs_f64() > (f64::from(refreshes) + LATE_BY) * p.as_secs_f64()) {
             self.late_frames += 1;
         }
     }
@@ -609,14 +610,25 @@ mod tests {
     fn late_frames_are_counted_against_one_and_a_half_periods() {
         let mut s = PacingStats::default();
         let p = Some(Duration::from_secs_f64(PERIOD));
-        s.record(ms(16.7), p);
-        s.record(ms(24.0), p);
-        s.record(ms(25.5), p);
-        s.record(ms(50.0), p);
+        s.record(ms(16.7), p, 1);
+        s.record(ms(24.0), p, 1);
+        s.record(ms(25.5), p, 1);
+        s.record(ms(50.0), p, 1);
         assert_eq!(s.late_frames, 2);
         assert_eq!(s.worst_interval, ms(50.0));
-        s.record(ms(90.0), None);
+        s.record(ms(90.0), None, 1);
         assert_eq!(s.late_frames, 2);
         assert_eq!(s.worst_interval, ms(90.0));
+    }
+
+    #[test]
+    fn a_half_rate_frame_one_refresh_behind_is_late() {
+        let mut s = PacingStats::default();
+        let p = Some(Duration::from_secs_f64(PERIOD));
+        s.record(ms(33.3), p, 2);
+        s.record(ms(41.0), p, 2);
+        assert_eq!(s.late_frames, 0);
+        s.record(ms(49.5), p, 2);
+        assert_eq!(s.late_frames, 1);
     }
 }
