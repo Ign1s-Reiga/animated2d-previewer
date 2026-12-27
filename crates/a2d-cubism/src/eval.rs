@@ -737,10 +737,17 @@ enum Frame {
     /// A warp, with its grid already carried into canvas space.
     Warp { grid: Vec<(f32, f32)>, columns: usize, rows: usize },
     /// A rotation, with its origin in canvas space and its angle in degrees,
-    /// the sum of everything above it.
-    Rotation { origin: (f32, f32), angle: f32 },
+    /// the sum of everything above it. `turn` is that angle's sine and cosine,
+    /// worked out once rather than for every point.
+    Rotation { origin: (f32, f32), angle: f32, turn: (f32, f32) },
     /// Maps a point to itself: a deformer that could not be found.
     Identity,
+}
+
+impl Frame {
+    fn rotation(origin: (f32, f32), angle: f32) -> Self {
+        Frame::Rotation { origin, angle, turn: angle.to_radians().sin_cos() }
+    }
 }
 
 impl Resolved {
@@ -752,7 +759,7 @@ impl Resolved {
     fn map(&self, point: (f32, f32)) -> (f32, f32) {
         match &self.frame {
             Frame::Warp { grid, columns, rows } => warp_point(grid, *columns, *rows, point),
-            Frame::Rotation { origin, angle } => rotate_point(*origin, *angle, self.total_scale, point),
+            Frame::Rotation { origin, turn, .. } => rotate_point(*origin, *turn, self.total_scale, point),
             Frame::Identity => point,
         }
     }
@@ -784,7 +791,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
     let Some(key) = key else { return Resolved::identity() };
     let Some(p) = parent else {
         return Resolved {
-            frame: Frame::Rotation { origin: key.origin, angle: key.angle },
+            frame: Frame::rotation(key.origin, key.angle),
             total_scale: key.scale,
             opacity: key.opacity,
         };
@@ -826,7 +833,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
         Frame::Identity => (key.origin, key.angle),
     };
     Resolved {
-        frame: Frame::Rotation { origin, angle },
+        frame: Frame::rotation(origin, angle),
         total_scale: p.total_scale * key.scale,
         opacity: p.opacity * key.opacity,
     }
@@ -867,8 +874,10 @@ fn warp_point(grid: &[(f32, f32)], divisions_x: usize, divisions_y: usize, point
     }
     let fx = point.0 * divisions_x as f32;
     let fy = point.1 * divisions_y as f32;
-    let ix = (fx.floor() as isize).clamp(0, divisions_x as isize - 1) as usize;
-    let iy = (fy.floor() as isize).clamp(0, divisions_y as isize - 1) as usize;
+    // Truncating: a negative value lands on cell 0 either way, and `floor` is a
+    // library call per coordinate on the baseline CPU target.
+    let ix = (fx as isize).clamp(0, divisions_x as isize - 1) as usize;
+    let iy = (fy as isize).clamp(0, divisions_y as isize - 1) as usize;
     let tx = fx - ix as f32;
     let ty = fy - iy as f32;
 
@@ -881,9 +890,9 @@ fn warp_point(grid: &[(f32, f32)], divisions_x: usize, divisions_y: usize, point
 
 /// Places a point in a rotation deformer's frame: `origin + R(angle) * (p * scale)`.
 ///
-/// `scale` is the deformer's total scale, the product down the rotation chain.
-fn rotate_point(origin: (f32, f32), angle: f32, scale: f32, point: (f32, f32)) -> (f32, f32) {
-    let (sin, cos) = angle.to_radians().sin_cos();
+/// The angle comes as its sine and cosine. `scale` is the deformer's total
+/// scale, the product down the rotation chain.
+fn rotate_point(origin: (f32, f32), (sin, cos): (f32, f32), scale: f32, point: (f32, f32)) -> (f32, f32) {
     let x = point.0 * scale;
     let y = point.1 * scale;
     (origin.0 + x * cos - y * sin, origin.1 + x * sin + y * cos)
@@ -1367,11 +1376,16 @@ mod tests {
         let grid = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 20.0), (10.0, 20.0)];
         let out = warp_point(&grid, 1, 1, (2.0, 0.0));
         assert_eq!(out, (20.0, 0.0), "the cell should be extended, not clamped to the border");
+        // Left of and above the grid it is the first cell, which here is narrower
+        // and lower than the last.
+        let grid: Vec<_> = [0.0, 20.0, 60.0].iter().flat_map(|y| [0.0, 10.0, 30.0].map(|x| (x, *y))).collect();
+        let out = warp_point(&grid, 2, 2, (-0.5, -0.5));
+        assert_eq!(out, (-10.0, -20.0), "the first cell should be extended");
     }
 
     #[test]
     fn a_rotation_frame_places_turns_and_scales() {
-        let out = rotate_point((100.0, 50.0), 90.0, 2.0, (1.0, 0.0));
+        let out = rotate_point((100.0, 50.0), 90.0f32.to_radians().sin_cos(), 2.0, (1.0, 0.0));
         // Two units along x, turned a quarter turn, from the origin.
         assert!((out.0 - 100.0).abs() < 1e-4, "{out:?}");
         assert!((out.1 - 52.0).abs() < 1e-4, "{out:?}");
@@ -1379,7 +1393,7 @@ mod tests {
 
     #[test]
     fn an_identity_frame_leaves_a_point_where_it_was() {
-        let out = rotate_point((0.0, 0.0), 0.0, 1.0, (3.0, -4.0));
+        let out = rotate_point((0.0, 0.0), 0.0f32.sin_cos(), 1.0, (3.0, -4.0));
         assert!((out.0 - 3.0).abs() < 1e-6 && (out.1 + 4.0).abs() < 1e-6, "{out:?}");
     }
 
