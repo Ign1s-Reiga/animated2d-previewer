@@ -93,8 +93,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   macos:
-    # The nightly publishes a macOS viewer that nobody runs by hand.
-    name: Viewer (macOS)
+    # The nightly publishes a macOS viewer that nobody runs by hand, and only
+    # this job draws through Metal.
+    name: Viewer and rendering (macOS)
     timeout-minutes: 30
     runs-on: macos-latest
     steps:
@@ -105,6 +106,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test -p a2d-render --test render --locked
+        env:
+          A2D_REQUIRE_GPU: 1
 
       - run: cargo test -p a2d-cli --test viewer_process --locked
         env:
