@@ -75,7 +75,7 @@ jobs:
 
   windows:
     # The DirectComposition surface and the global cursor query are compiled
-    # only on Windows, so no other run checks them.
+    # only on Windows, so no other job here checks them.
     name: Lints and tests (Windows)
     timeout-minutes: 30
     runs-on: windows-latest
@@ -89,6 +89,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The old key holds a build for lints only and is never saved again.
+          key: tests
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

@@ -24,7 +24,7 @@
 //!
 //! They skip when there is no GPU or no desktop session, unless
 //! `A2D_REQUIRE_GPU` is set, which turns the skip into a failure. CI sets it on
-//! Linux, with a virtual screen, and on macOS.
+//! every system, on Linux with a virtual screen.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
