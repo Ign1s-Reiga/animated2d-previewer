@@ -4,10 +4,11 @@
 //! [`LoadReport`] alongside the model, and every CLI surface prints it. A
 //! warning that no surface prints is a bug.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// One thing that was dropped, approximated, or could not be resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Degradation {
     /// A timeline type the decoder recognised but does not translate.
     UnsupportedTimeline { animation: String, kind: String },
@@ -55,10 +56,18 @@ impl fmt::Display for Degradation {
     }
 }
 
+/// The most bytes of text a report lists. Real assets give a few kilobytes; a
+/// small broken file can repeat one long name in thousands of entries.
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+
 /// Collected degradations from one load.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct LoadReport {
     warnings: Vec<Degradation>,
+    /// The same entries, to find a repeated one quickly.
+    seen: HashSet<Degradation>,
+    /// Bytes of text in `seen`.
+    text: usize,
 }
 
 impl LoadReport {
@@ -66,11 +75,28 @@ impl LoadReport {
         LoadReport::default()
     }
 
+    /// Adds an entry unless the report already has it. One that no longer fits is
+    /// replaced by a single line that says so.
     pub fn warn(&mut self, d: Degradation) {
         // Decoders hit the same unsupported feature once per keyframe; collapsing
         // here keeps the report readable without callers having to deduplicate.
-        if !self.warnings.contains(&d) {
+        if self.seen.contains(&d) {
+            return;
+        }
+        let text = self.text + d.to_string().len();
+        if text <= MAX_TEXT {
+            self.text = text;
+            self.seen.insert(d.clone());
             self.warnings.push(d);
+            return;
+        }
+        // Left-out information must not fail `validate`, and a left-out problem must.
+        let rest = match d {
+            Degradation::Info(_) => Degradation::Info("some information is not listed: there was too much text".into()),
+            _ => Degradation::Note("some problems are not listed: there was too much text".into()),
+        };
+        if self.seen.insert(rest.clone()) {
+            self.warnings.push(rest);
         }
     }
 
@@ -162,6 +188,40 @@ mod tests {
         b.note("two");
         a.absorb(b);
         assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn many_short_entries_do_not_hide_a_later_one() {
+        let mut r = LoadReport::new();
+        for i in 0..20_000 {
+            r.note(format!("animations.idle.bones.arm.rotate[{i}]: ignored unknown key `icon`"));
+        }
+        let missing = Degradation::MissingReference { kind: "texture page".into(), name: "hero.png".into() };
+        r.warn(missing.clone());
+        assert_eq!((r.len(), r.warnings().last()), (20_001, Some(&missing)));
+    }
+
+    /// `validate` passes a package whose entries are all `Info`, so the lines that
+    /// stand in for the rest have to keep that distinction.
+    #[test]
+    fn text_that_does_not_fit_is_left_out_once_per_severity() {
+        let long = |c: &str| c.repeat(MAX_TEXT / 2);
+        let mut r = LoadReport::new();
+        r.note(long("a"));
+        r.note(long("b"));
+        r.note(long("a"));
+        r.info("i");
+        r.info("j");
+        assert!(matches!(r.warnings()[2..], [Degradation::Info(_)]), "{:?}", &r.warnings()[2..]);
+        r.warn(Degradation::MissingReference { kind: "slot".into(), name: "arm".into() });
+        r.note("n");
+        assert!(matches!(r.warnings()[2..], [Degradation::Info(_), Degradation::Note(_)]), "{:?}", &r.warnings()[2..]);
+
+        // Folding a full report into another keeps those lines, once.
+        let mut all = LoadReport::new();
+        all.absorb(r.clone());
+        all.absorb(r.clone());
+        assert!(all.warnings() == r.warnings());
     }
 
     #[test]
