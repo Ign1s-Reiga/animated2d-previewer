@@ -1,5 +1,5 @@
-//! Colour types. Components are non-premultiplied, linear-in-asset (i.e. exactly
-//! the values the source format stored) and clamped only at use sites.
+//! Colour types. Components are non-premultiplied, exactly the values the source
+//! format stored (no colour-space conversion), and clamped only at use sites.
 
 /// Opaque RGB triple, used for Spine "dark colour" (two-colour tint).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

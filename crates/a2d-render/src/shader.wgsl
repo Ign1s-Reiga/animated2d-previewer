@@ -1,7 +1,9 @@
 // Character shading.
 //
-// Colour is linear (pages are sampled through an sRGB view). Tints are straight
-// alpha; a page is straight or premultiplied, and each kind has its own fragment
+// Colours are the values the page stores, tinted and blended as they are, never
+// converted to linear light: the Cubism and Spine editors and their runtimes do
+// the same, and so does Windows when it puts the window over the desktop. Tints
+// are straight alpha; a page is straight or premultiplied, and each kind has its own fragment
 // entry points. Not an `override`: wgpu 26's OpenGL backend reuses a compiled
 // program without comparing override values. The fragment output is always
 // premultiplied, so the blend factors never depend on the page.

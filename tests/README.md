@@ -249,9 +249,9 @@ DirectComposition visual on DX12 (a swapchain bound to a window handle is opaque
 there; see the `a2d-desktop` crate doc). The default, hidden test
 `the_windows_viewer_presents_through_directcomposition_with_premultiplied_alpha`
 asserts the summary line reports `on Dx12 with PreMultiplied alpha` and that the
-"no transparent surface mode" note is absent. Like the other viewer tests it
-only skips when the viewer *exits non-zero* with an environmental message (no
-adapter, no window). A viewer that fails to start currently exits 0 with
+"no transparent surface mode" and "no plain 8-bit format" notes are absent. Like
+the other viewer tests it only skips when the viewer *exits non-zero* with an
+environmental message (no adapter, no window). A viewer that fails to start currently exits 0 with
 `Presented 0 frames`, so on a machine with no GPU or desktop this test fails on
 its assertions rather than skipping; `A2D_REQUIRE_GPU` only makes the non-zero
 exit case a failure too.

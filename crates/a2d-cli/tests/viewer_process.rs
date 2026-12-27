@@ -342,6 +342,7 @@ fn the_windows_viewer_presents_through_directcomposition_with_premultiplied_alph
         stdout.contains("on Dx12 with PreMultiplied alpha"),
         "expected the DX12 composition path with premultiplied alpha:\n{stdout}"
     );
+    assert!(!stdout.contains("no plain 8-bit format"), "the surface would change the colours:\n{stdout}");
 }
 
 #[test]

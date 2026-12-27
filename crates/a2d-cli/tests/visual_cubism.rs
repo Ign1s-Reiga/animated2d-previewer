@@ -355,7 +355,7 @@ fn a_mask_clips_by_the_alpha_of_its_texture_and_an_inverted_one_by_the_rest() {
     // 1 - m = 0.498 inverted, over A's own 0.502 of red:
     //   alpha = m + 0.502 * (1 - m), red = 0.502 * (1 - m) / alpha, blue = m / alpha
     let nothing = [0, 0, 0, 0];
-    for (inverted, b_alone, overlap) in [(false, nothing, [156, 0, 213, 192]), (true, BLUE, [157, 0, 213, 191])] {
+    for (inverted, b_alone, overlap) in [(false, nothing, [85, 0, 170, 192]), (true, BLUE, [85, 0, 170, 191])] {
         let mut package = support::cubism_draw_order_package(vec![0, 1]);
         let a2d_pack::package::PackageModel::Cubism(ir) = &mut package.model else { panic!("fixture is Cubism") };
         ir.drawables[1].masks = vec![0];

@@ -23,14 +23,13 @@ pub struct OffscreenTarget {
 impl OffscreenTarget {
     /// Creates a target of the given pixel size.
     ///
-    /// The format is sRGB so that read-back bytes are directly comparable with
-    /// the PNG a designer would export, rather than being linear values that
-    /// only match after a conversion nobody remembers to apply.
+    /// The format is not sRGB: what is drawn is already encoded (see
+    /// shader.wgsl), so read-back bytes compare directly with a PNG.
     pub fn new(gpu: &GpuContext, width: u32, height: u32) -> Result<OffscreenTarget, RenderError> {
         if width == 0 || height == 0 {
             return Err(RenderError::Unsupported(format!("offscreen target must have area, got {width}x{height}")));
         }
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("a2d offscreen target"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -192,13 +191,9 @@ fn wait_for_map(
 /// handed straight to a compositor. `Rgba8Image` and PNG are both straight
 /// alpha, so the read-back has to divide the colour back out.
 ///
-/// Two details make this more than a division.
+/// One detail makes this more than a division.
 ///
-/// The colour channels are sRGB-encoded and alpha is linear, so the division
-/// has to happen in linear space; doing it on the stored bytes would skew every
-/// mid-tone.
-///
-/// And additive draws deliberately add colour without adding alpha, so that a
+/// Additive draws deliberately add colour without adding alpha, so that a
 /// glow lights up what is behind the window instead of punching a hole in it.
 /// That leaves pixels whose colour exceeds their alpha. Such a pixel means
 /// something precise in premultiplied form — light contributed with no coverage
@@ -212,42 +207,18 @@ fn wait_for_map(
 /// exported PNG still shows it.
 fn straighten(pixels: &mut [u8]) {
     for px in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(px[0].max(px[1]).max(px[2]).max(px[3]));
         // An opaque pixel cannot have colour above its alpha, so it is already
         // straight. This is the common case and skipping it is worth a branch.
-        if px[3] == 255 {
+        // At 0 nothing was drawn, or only black light, which adds nothing.
+        if px[3] == 255 || alpha == 0 {
             continue;
         }
-        let linear = [srgb_to_linear(px[0]), srgb_to_linear(px[1]), srgb_to_linear(px[2])];
-        let peak = linear[0].max(linear[1]).max(linear[2]);
-        let scale = (px[3] as f32 / 255.0).max(peak);
-        if scale <= 0.0 {
-            // Nothing was drawn here, or only pure black light, which adds
-            // nothing to whatever is behind it.
-            px.fill(0);
-            continue;
+        for channel in &mut px[..3] {
+            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha) as u8;
         }
-        for i in 0..3 {
-            px[i] = linear_to_srgb(linear[i] / scale);
-        }
-        px[3] = (scale * 255.0).round() as u8;
+        px[3] = alpha as u8;
     }
-}
-
-/// Decodes one sRGB-encoded channel byte to a linear value.
-fn srgb_to_linear(byte: u8) -> f32 {
-    let c = byte as f32 / 255.0;
-    if c <= 0.040_448_237 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// Encodes a linear value back to an sRGB channel byte.
-fn linear_to_srgb(value: f32) -> u8 {
-    let v = value.clamp(0.0, 1.0);
-    let c = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-    (c * 255.0).round() as u8
 }
 
 /// The depth-stencil attachment clipping needs, resized to match its target.
@@ -348,7 +319,7 @@ impl Coverage {
 
 #[cfg(test)]
 mod tests {
-    use super::{linear_to_srgb, srgb_to_linear, straighten, wait_for_map};
+    use super::{straighten, wait_for_map};
     use crate::gpu::RenderError;
     use std::time::Duration;
 
@@ -439,15 +410,6 @@ mod tests {
         }
     }
 
-    /// Every byte has to survive a decode/encode round trip, or `straighten`
-    /// would shift the colour of pixels it is not otherwise changing.
-    #[test]
-    fn the_srgb_transfer_round_trips_every_byte() {
-        for byte in 0..=255u8 {
-            assert_eq!(linear_to_srgb(srgb_to_linear(byte)), byte, "byte {byte}");
-        }
-    }
-
     fn straightened(pixel: [u8; 4]) -> [u8; 4] {
         let mut pixels = pixel.to_vec();
         straighten(&mut pixels);
@@ -467,13 +429,11 @@ mod tests {
         assert_eq!(straightened([0, 0, 0, 0]), [0, 0, 0, 0]);
     }
 
-    /// White at half alpha lands in the frame as linear 0.5 -- sRGB 188 -- and
-    /// has to come back out as white, because that is the colour that was drawn.
+    /// White at half alpha lands in the frame as 128 and has to come back out as
+    /// white, because that is the colour that was drawn.
     #[test]
     fn a_half_alpha_draw_recovers_its_full_colour() {
-        let out = straightened([188, 188, 188, 128]);
-        assert_eq!(out[3], 128, "alpha should not move");
-        assert!(out[0] >= 253, "colour should come back to white, got {out:?}");
+        assert_eq!(straightened([128, 128, 128, 128]), [255, 255, 255, 128]);
     }
 
     /// The case that made a whole rig invisible: additive leaves colour with no
@@ -481,11 +441,8 @@ mod tests {
     /// straight. The alpha has to rise to carry the light.
     #[test]
     fn light_with_no_alpha_behind_it_becomes_visible() {
-        let out = straightened([188, 188, 188, 0]);
-        assert!(out[3] > 0, "additive light must not read back as transparent, got {out:?}");
-        assert!(out[0] >= 253, "and it must keep its colour, got {out:?}");
         // Half the light of a fully lit pixel, so half the alpha.
-        assert!((120..=136).contains(&out[3]), "alpha should carry the intensity, got {}", out[3]);
+        assert_eq!(straightened([128, 128, 128, 0]), [255, 255, 255, 128]);
     }
 
     /// Compositing the straightened pixel over black must reproduce the colour
@@ -493,11 +450,11 @@ mod tests {
     /// to preserve.
     #[test]
     fn straightening_preserves_what_the_frame_shows_over_black() {
-        for premultiplied in [[188u8, 94, 0, 128], [255, 128, 64, 0], [60, 60, 60, 200], [10, 250, 130, 20]] {
+        for premultiplied in [[128u8, 64, 0, 128], [255, 128, 64, 0], [60, 60, 60, 200], [10, 250, 130, 20]] {
             let out = straightened(premultiplied);
             for channel in 0..3 {
-                let want = srgb_to_linear(premultiplied[channel]);
-                let got = srgb_to_linear(out[channel]) * (out[3] as f32 / 255.0);
+                let want = premultiplied[channel] as f32 / 255.0;
+                let got = (out[channel] as f32 / 255.0) * (out[3] as f32 / 255.0);
                 assert!(
                     (want - got).abs() < 0.01,
                     "channel {channel} of {premultiplied:?} -> {out:?}: want {want}, got {got}"
