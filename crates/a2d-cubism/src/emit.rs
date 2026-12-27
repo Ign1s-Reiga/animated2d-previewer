@@ -6,10 +6,10 @@
 
 use std::collections::HashMap;
 
-use a2d_core::{MaskId, RenderList, Rgba, TextureId, Vec2};
+use a2d_core::{MaskId, RenderList, Rgb, Rgba, TextureId, Vec2};
 
 use crate::eval::Pose;
-use crate::moc3::{CubismIr, DrawOrderObject};
+use crate::moc3::{CubismIr, DrawOrderObject, KeyformColor};
 
 /// The draw order a drawable with no usable value is painted at, which is also
 /// where an unanimated drawable rests.
@@ -200,7 +200,13 @@ impl CubismEmit for CubismIr {
             mesh.uvs.extend(drawable.uvs.iter().map(|(u, v)| Vec2::new(*u, *v)));
             mesh.indices.extend_from_slice(&drawable.indices);
             mesh.texture = TextureId(drawable.texture);
-            mesh.color = Rgba::new(1.0, 1.0, 1.0, opacity);
+            // With multiply M and screen S the texel t becomes tM + S - tMS,
+            // which is the two-colour tint t*light + (1-t)*dark with these.
+            let KeyformColor { multiply: m, screen: s } =
+                pose.colors.get(index).copied().unwrap_or(KeyformColor::NEUTRAL);
+            let light = |m: f32, s: f32| s + m * (1.0 - s);
+            mesh.color = Rgba::new(light(m.r, s.r), light(m.g, s.g), light(m.b, s.b), opacity);
+            mesh.dark_color = (s != Rgb::BLACK).then_some(s);
             mesh.blend_mode = drawable.blend_mode();
             mesh.clipping_mask = clip;
             mesh.clip_inverted = clip.is_some() && drawable.inverted_mask();

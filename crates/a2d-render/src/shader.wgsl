@@ -8,7 +8,7 @@
 // program without comparing override values. The fragment output is always
 // premultiplied, so the blend factors never depend on the page.
 //
-// One fragment shader serves both tinting modes. Spine's two-colour tint
+// One fragment shader serves both tinting modes. The two-colour tint
 // formula degenerates exactly to a plain multiply when the dark colour is
 // (0, 0, 0, 0), so a mesh without a dark tint needs no separate pipeline and
 // no branch — it just carries zeroes.

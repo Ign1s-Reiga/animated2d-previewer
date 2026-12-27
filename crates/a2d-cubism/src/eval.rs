@@ -14,6 +14,13 @@
 //! inside its own canvas. That is not a reference render, but it is the first
 //! criterion here that a wrong pose cannot quietly pass.
 //!
+//! # Blend shapes and colours
+//!
+//! Blend shapes are added to an element's blended keyforms before the tree is
+//! walked, and each deformer's multiply and screen colours pass to what hangs
+//! off it. The rule, its sources and what is unverified are in
+//! `docs/cubism-moc3.md` section 6a.
+//!
 //! # How deformers compose
 //!
 //! Deformers are resolved into canvas space **parents first**, and a drawable
@@ -254,8 +261,12 @@
 //! glue that has a gap at rest.
 
 use a2d_core::ir::cubism::MAX_BLEND_AXES;
+use a2d_core::Rgb;
 
-use crate::moc3::{CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, RotationKeyform};
+use crate::moc3::{
+    BlendShape, BlendTarget, CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, KeyformColor,
+    RotationKeyform,
+};
 
 /// A posed model: where every drawable's vertices ended up.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -278,6 +289,10 @@ pub struct Pose {
     /// The blended draw order of the part that opens each draw-order group, by
     /// group index (the root's entry is unused). Empty for a flat model.
     pub group_draw_orders: Vec<f32>,
+    /// The multiply and screen colour of each drawable, its deformers' applied,
+    /// each in `0..=1`. Empty when the model has no colours, which leaves every
+    /// drawable as its texture has it.
+    pub colors: Vec<KeyformColor>,
     /// Drawables whose deformer chain produced something unusable, and which
     /// therefore hold their own coordinates rather than a posed result.
     ///
@@ -338,9 +353,28 @@ trait EvalInternals {
         &self,
         warps: &[Vec<(f32, f32)>],
         warp_opacities: &[f32],
+        warp_colors: &[KeyformColor],
         rotations: &[RotationKeyform],
+        rotation_colors: &[KeyformColor],
     ) -> Vec<Resolved>;
-    fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32]);
+    fn blends(&self, values: &[f32]) -> Vec<Blend<'_>>;
+    fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32], blends: &[Blend<'_>]);
+}
+
+/// A blend shape at the current values: the difference keyforms either side of
+/// its parameter, counted from its first, and the weight of each. The weights
+/// include the limit factor and are zero where the shape does nothing.
+struct Blend<'a> {
+    shape: &'a BlendShape,
+    weights: [(usize, f32); 2],
+}
+
+impl Blend<'_> {
+    /// The keyforms to add, as indices into the target's table.
+    fn keyforms(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
+        let begin = self.shape.keyform_begin as usize;
+        self.weights.iter().filter(|w| w.1 != 0.0).map(move |(k, w)| (begin + k, *w))
+    }
 }
 
 impl CubismEval for CubismIr {
@@ -352,10 +386,13 @@ impl CubismEval for CubismIr {
     fn pose(&self, values: &[f32]) -> Pose {
         let resolved = self.resolve_values(values);
 
-        // Each element's keyforms are blended first, then the tree is walked,
-        // because a deformer's own shape has to exist before it can move a child.
+        // Each element's keyforms are blended first, then its blend shapes are
+        // added, then the tree is walked, because a deformer's own shape has to
+        // exist before it can move a child.
+        let blends = self.blends(&resolved);
         let mut warp_opacities = Vec::with_capacity(self.warp_deformers.len());
-        let warps: Vec<Vec<(f32, f32)>> = self
+        let mut warp_colors = Vec::with_capacity(self.warp_deformers.len());
+        let mut warps: Vec<Vec<(f32, f32)>> = self
             .warp_deformers
             .iter()
             .map(|w| {
@@ -364,60 +401,113 @@ impl CubismEval for CubismIr {
                 // No track at all means the source never faded a warp, which
                 // is fully opaque rather than fully transparent.
                 let mut opacity = if self.warp_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
+                let mut color = base_color(&self.warp_keyform_colors);
                 for (keyform, weight) in &weights {
-                    if let Some(o) = self.warp_keyform_opacities.get(w.keyform_begin as usize + keyform) {
+                    let at = w.keyform_begin as usize + keyform;
+                    if let Some(o) = self.warp_keyform_opacities.get(at) {
                         opacity += o * weight;
                     }
-                    let Some(source) = self.keyforms.warp(w.keyform_begin as usize + keyform, grid.len()) else {
-                        continue;
-                    };
-                    for (out, pair) in grid.iter_mut().zip(source.chunks_exact(2)) {
-                        out.0 += pair[0] * weight;
-                        out.1 += pair[1] * weight;
+                    add_color(&mut color, &self.warp_keyform_colors, at, *weight);
+                    if let Some(source) = self.keyforms.warp(at, grid.len()) {
+                        add_points(&mut grid, source, *weight);
                     }
                 }
                 warp_opacities.push(opacity);
+                warp_colors.push(color);
                 grid
             })
             .collect();
+        for blend in &blends {
+            let BlendTarget::Warp(i) = blend.shape.target else { continue };
+            let i = i as usize;
+            let (Some(grid), Some(opacity), Some(color)) =
+                (warps.get_mut(i), warp_opacities.get_mut(i), warp_colors.get_mut(i))
+            else {
+                continue;
+            };
+            for (at, weight) in blend.keyforms() {
+                if let Some(o) = self.warp_keyform_opacities.get(at) {
+                    *opacity += o * weight;
+                }
+                add_color(color, &self.warp_keyform_colors, at, weight);
+                if let Some(source) = self.keyforms.warp(at, grid.len()) {
+                    add_points(grid, source, weight);
+                }
+            }
+        }
 
-        let rotations: Vec<RotationKeyform> = self
+        let mut rotation_colors = Vec::with_capacity(self.rotation_deformers.len());
+        let mut rotations: Vec<RotationKeyform> = self
             .rotation_deformers
             .iter()
             .map(|r| {
                 let weights = self.weights_for(r.keyform_binding, &resolved);
                 let mut out = RotationKeyform::default();
+                let mut color = base_color(&self.rotation_keyform_colors);
                 for (keyform, weight) in &weights {
-                    let Some(k) = self.rotation_keyforms.get(r.keyform_begin as usize + keyform) else { continue };
-                    out.origin.0 += k.origin.0 * weight;
-                    out.origin.1 += k.origin.1 * weight;
-                    out.angle += k.angle * weight;
-                    out.scale += k.scale * weight;
-                    out.opacity += k.opacity * weight;
+                    let at = r.keyform_begin as usize + keyform;
+                    add_color(&mut color, &self.rotation_keyform_colors, at, *weight);
+                    if let Some(k) = self.rotation_keyforms.get(at) {
+                        add_rotation(&mut out, k, *weight);
+                    }
                 }
-                // The keyforms are measured from the deformer's base angle, so
-                // the frame's real angle is the two together. The base is a
-                // constant of the deformer, not of a keyform, so it is added
-                // once rather than blended.
-                out.angle += r.base_angle;
+                rotation_colors.push(color);
                 out
             })
             .collect();
+        let mut blended = vec![false; rotations.len()];
+        for blend in &blends {
+            let BlendTarget::Rotation(i) = blend.shape.target else { continue };
+            let i = i as usize;
+            let (Some(out), Some(color)) = (rotations.get_mut(i), rotation_colors.get_mut(i)) else {
+                continue;
+            };
+            blended[i] = true;
+            for (at, weight) in blend.keyforms() {
+                add_color(color, &self.rotation_keyform_colors, at, weight);
+                if let Some(k) = self.rotation_keyforms.get(at) {
+                    add_rotation(out, k, weight);
+                }
+            }
+        }
+        // Only a blend shape can carry a value out of its range, so only the
+        // deformers that have one are held to it.
+        for d in &self.deformers {
+            let DeformerKind::Rotation(r) = d.kind else { continue };
+            let r = r as usize;
+            let Some(out) = rotations.get_mut(r).filter(|_| blended[r]) else { continue };
+            // A rotation with no other above it, whatever warps are, stores its
+            // scale in canvas units per pixel.
+            let ppu = self.canvas.pixels_per_unit;
+            let turned = |d: &&Deformer| matches!(d.kind, DeformerKind::Rotation(_));
+            let nested = d.parent.is_some_and(|p| self.deformer_chain(p).iter().any(turned));
+            let unit = if !nested && ppu > 0.0 { ppu } else { 1.0 };
+            out.scale = out.scale.clamp(0.0001 / unit, 100.0 / unit);
+            out.angle = out.angle.clamp(-3600.0, 3600.0);
+        }
+        // The keyforms are measured from the deformer's base angle, so the
+        // frame's real angle is the two together. The base is a constant of the
+        // deformer, not of a keyform, so it is added once rather than blended.
+        for (out, r) in rotations.iter_mut().zip(&self.rotation_deformers) {
+            out.angle += r.base_angle;
+        }
 
-        let resolved_deformers = self.resolve_deformers(&warps, &warp_opacities, &rotations);
+        let resolved_deformers =
+            self.resolve_deformers(&warps, &warp_opacities, &warp_colors, &rotations, &rotation_colors);
         let part_opacities = self.part_opacities(values);
 
-        let mut unstable = Vec::new();
         let mut drawables = Vec::with_capacity(self.drawables.len());
-        let mut opacities = Vec::with_capacity(self.drawables.len());
+        let mut own_opacities = Vec::with_capacity(self.drawables.len());
         let mut draw_orders = Vec::with_capacity(self.drawables.len());
-        for (index, d) in self.drawables.iter().enumerate() {
+        let mut own_colors = Vec::with_capacity(self.drawables.len());
+        for d in &self.drawables {
             let weights = self.weights_for(d.keyform_binding, &resolved);
             let mut points = vec![(0.0f32, 0.0f32); d.vertex_count()];
             let mut opacity = if self.drawable_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
             // The artist's animated value, which rests at 500 where a model
             // carries no track for it.
             let mut order = if self.drawable_keyform_draw_orders.is_empty() { 500.0 } else { 0.0 };
+            let mut color = base_color(&self.drawable_keyform_colors);
             for (keyform, weight) in &weights {
                 let at = d.keyform_begin as usize + keyform;
                 if let Some(o) = self.drawable_keyform_opacities.get(at) {
@@ -426,14 +516,53 @@ impl CubismEval for CubismIr {
                 if let Some(o) = self.drawable_keyform_draw_orders.get(at) {
                     order += o * weight;
                 }
-                let Some(source) = self.keyforms.drawable(at, points.len()) else {
-                    continue;
-                };
-                for (out, pair) in points.iter_mut().zip(source.chunks_exact(2)) {
-                    out.0 += pair[0] * weight;
-                    out.1 += pair[1] * weight;
+                add_color(&mut color, &self.drawable_keyform_colors, at, *weight);
+                if let Some(source) = self.keyforms.drawable(at, points.len()) {
+                    add_points(&mut points, source, *weight);
                 }
             }
+            drawables.push(points);
+            own_opacities.push(opacity);
+            draw_orders.push(order);
+            own_colors.push(color);
+        }
+        for blend in &blends {
+            let BlendTarget::Drawable(i) = blend.shape.target else { continue };
+            let i = i as usize;
+            let (Some(points), Some(opacity), Some(order), Some(color)) =
+                (drawables.get_mut(i), own_opacities.get_mut(i), draw_orders.get_mut(i), own_colors.get_mut(i))
+            else {
+                continue;
+            };
+            for (at, weight) in blend.keyforms() {
+                if let Some(o) = self.drawable_keyform_opacities.get(at) {
+                    *opacity += o * weight;
+                }
+                if let Some(o) = self.drawable_keyform_draw_orders.get(at) {
+                    *order += o * weight;
+                }
+                add_color(color, &self.drawable_keyform_colors, at, weight);
+                if let Some(source) = self.keyforms.drawable(at, points.len()) {
+                    add_points(points, source, weight);
+                }
+            }
+        }
+        for blend in &blends {
+            let BlendTarget::Drawable(i) = blend.shape.target else { continue };
+            if let Some(order) = draw_orders.get_mut(i as usize) {
+                *order = order.clamp(0.0, 1000.0);
+            }
+        }
+
+        let colored = !(self.warp_keyform_colors.is_empty()
+            && self.rotation_keyform_colors.is_empty()
+            && self.drawable_keyform_colors.is_empty());
+        let mut colors = Vec::new();
+        let mut unstable = Vec::new();
+        let mut opacities = Vec::with_capacity(self.drawables.len());
+        for (index, ((d, points), (opacity, color))) in
+            self.drawables.iter().zip(&mut drawables).zip(own_opacities.into_iter().zip(own_colors)).enumerate()
+        {
             let parent = d.parent_deformer.and_then(|p| resolved_deformers.get(p as usize));
             // What the artist hid by fading a deformer is hidden here too: the
             // drawable shows its own opacity times its parent's, which already
@@ -447,7 +576,9 @@ impl CubismEval for CubismIr {
             // part plays no role. Masks read geometry only, so are unaffected.
             let part = d.part.and_then(|p| part_opacities.get(p as usize));
             opacities.push(shown * part.copied().unwrap_or(1.0));
-            draw_orders.push(order);
+            if colored {
+                colors.push(under(parent.map_or(KeyformColor::NEUTRAL, |p| p.color), color));
+            }
 
             // Keep the un-deformed coordinates: if the chain produces something
             // unusable they are what is reported, so a caller never receives a
@@ -459,17 +590,15 @@ impl CubismEval for CubismIr {
                 }
             }
             if points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
-                points = local;
+                *points = local;
                 unstable.push(index);
             }
-
-            drawables.push(points);
         }
 
         // Glue runs last of everything that moves a vertex: it joins positions
         // that only exist once every drawable has been carried up its own
         // chain, and it is what closes the seams those chains open.
-        self.apply_glue(&mut drawables, &unstable, &resolved);
+        self.apply_glue(&mut drawables, &unstable, &resolved, &blends);
 
         // A MOC3 stores y running down the canvas, the way an image's rows
         // do; everything downstream of `formats/` takes y as running up.
@@ -496,8 +625,21 @@ impl CubismEval for CubismIr {
                 .filter_map(|(keyform, weight)| keyed.get(*keyform).map(|o| o * weight))
                 .sum();
         }
+        for blend in &blends {
+            let BlendTarget::Group { group, draw_orders: keyed } = &blend.shape.target else { continue };
+            let Some(slot) = group_draw_orders.get_mut(*group as usize) else { continue };
+            for (k, weight) in blend.weights {
+                *slot += keyed.get(k).map_or(0.0, |o| o * weight);
+            }
+        }
+        for blend in &blends {
+            let BlendTarget::Group { group, .. } = blend.shape.target else { continue };
+            if let Some(slot) = group_draw_orders.get_mut(group as usize) {
+                *slot = slot.clamp(0.0, 1000.0);
+            }
+        }
 
-        Pose { drawables, opacities, draw_orders, group_draw_orders, unstable }
+        Pose { drawables, opacities, draw_orders, group_draw_orders, colors, unstable }
     }
     /// The deformer chain above an element, root last.
     fn deformer_chain(&self, from: u32) -> Vec<&Deformer> {
@@ -616,6 +758,35 @@ impl EvalInternals for CubismIr {
         out
     }
 
+    /// Where every blend shape stands.
+    fn blends(&self, values: &[f32]) -> Vec<Blend<'_>> {
+        let value_of = |parameter: u32| values.get(parameter as usize).copied().unwrap_or(0.0);
+        self.blend_shapes
+            .iter()
+            .map(|shape| {
+                let value = value_of(shape.parameter);
+                // The differences at the key 0 are all zero.
+                let factor = if value == 0.0 && shape.keys.contains(&0.0) {
+                    0.0
+                } else {
+                    shape
+                        .limits
+                        .iter()
+                        .filter_map(|l| self.blend_limits.get(*l as usize))
+                        .map(|l| limit_at(&l.points, value_of(l.parameter)))
+                        .fold(1.0, f32::min)
+                };
+                let weights = if factor == 0.0 {
+                    [(0, 0.0); 2]
+                } else {
+                    let AxisPosition { lower, fraction } = locate(&shape.keys, value);
+                    [(lower, (1.0 - fraction) * factor), (lower + 1, fraction * factor)]
+                };
+                Blend { shape, weights }
+            })
+            .collect()
+    }
+
     /// Pulls each glue's vertex pairs together.
     ///
     /// The intensity is blended through the glue's own keyform binding, with
@@ -626,8 +797,18 @@ impl EvalInternals for CubismIr {
     ///
     /// A glue is skipped when either mesh is unstable: such a mesh holds its
     /// own un-deformed coordinates, which are in the wrong space to join to.
-    fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32]) {
-        for glue in &self.glues {
+    fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32], blends: &[Blend<'_>]) {
+        // What the blend shapes add to each glue's intensity, where any does.
+        let mut added: Vec<Option<f32>> = vec![None; self.glues.len()];
+        for blend in blends {
+            let BlendTarget::Glue(i) = blend.shape.target else { continue };
+            let Some(slot) = added.get_mut(i as usize) else { continue };
+            let sum = slot.get_or_insert(0.0);
+            for (at, weight) in blend.keyforms() {
+                *sum += self.glue_intensities.get(at).map_or(0.0, |i| i * weight);
+            }
+        }
+        for (glue, added) in self.glues.iter().zip(added) {
             let (a, b) = (glue.mesh_a as usize, glue.mesh_b as usize);
             if unstable.contains(&a) || unstable.contains(&b) {
                 continue;
@@ -637,6 +818,9 @@ impl EvalInternals for CubismIr {
                 if let Some(i) = self.glue_intensities.get(glue.keyform_begin as usize + keyform) {
                     intensity += i * weight;
                 }
+            }
+            if let Some(added) = added {
+                intensity = (intensity + added).clamp(0.0, 1.0);
             }
             if intensity == 0.0 || !intensity.is_finite() {
                 continue;
@@ -678,7 +862,9 @@ impl EvalInternals for CubismIr {
         &self,
         warps: &[Vec<(f32, f32)>],
         warp_opacities: &[f32],
+        warp_colors: &[KeyformColor],
         rotations: &[RotationKeyform],
+        rotation_colors: &[KeyformColor],
     ) -> Vec<Resolved> {
         let count = self.deformers.len();
         let mut done: Vec<Option<Resolved>> = (0..count).map(|_| None).collect();
@@ -701,18 +887,23 @@ impl EvalInternals for CubismIr {
             for &i in chain.iter().rev() {
                 let deformer = &self.deformers[i];
                 let parent = deformer.parent.and_then(|p| done.get(p as usize)).and_then(|p| p.as_ref());
-                let resolved = match deformer.kind {
+                let (mut resolved, own_color) = match deformer.kind {
                     DeformerKind::Warp(w) => {
                         let shape = self.warp_deformers.get(w as usize);
-                        resolve_warp(
+                        let resolved = resolve_warp(
                             warps.get(w as usize),
                             warp_opacities.get(w as usize).copied().unwrap_or(1.0),
                             shape.map(|s| s.divisions),
                             parent,
-                        )
+                        );
+                        (resolved, warp_colors.get(w as usize))
                     }
-                    DeformerKind::Rotation(r) => resolve_rotation(rotations.get(r as usize), parent),
+                    DeformerKind::Rotation(r) => {
+                        (resolve_rotation(rotations.get(r as usize), parent), rotation_colors.get(r as usize))
+                    }
                 };
+                let inherited = parent.map_or(KeyformColor::NEUTRAL, |p| p.color);
+                resolved.color = under(inherited, own_color.copied().unwrap_or(KeyformColor::NEUTRAL));
                 done[i] = Some(resolved);
             }
         }
@@ -730,6 +921,70 @@ struct Resolved {
     /// The product of every deformer's opacity from the root down to here,
     /// this one included. `1.0` is fully opaque.
     opacity: f32,
+    /// The colours of every deformer from the root down to here, this one
+    /// included.
+    color: KeyformColor,
+}
+
+/// What an element's colour starts from before its keyforms are added: nothing
+/// where the model holds colours for its kind, else the colours that change
+/// nothing.
+fn base_color(table: &[KeyformColor]) -> KeyformColor {
+    if table.is_empty() {
+        KeyformColor::NEUTRAL
+    } else {
+        KeyformColor::default()
+    }
+}
+
+fn add_color(out: &mut KeyformColor, table: &[KeyformColor], at: usize, weight: f32) {
+    let Some(c) = table.get(at) else { return };
+    let add = |out: &mut Rgb, c: Rgb| {
+        out.r += c.r * weight;
+        out.g += c.g * weight;
+        out.b += c.b * weight;
+    };
+    add(&mut out.multiply, c.multiply);
+    add(&mut out.screen, c.screen);
+}
+
+/// `own` colours, held to `0..=1`, seen through a parent's: multiply colours
+/// multiply, screen colours screen. That they combine this way is assumed, not
+/// taken from Cubism.
+fn under(parent: KeyformColor, own: KeyformColor) -> KeyformColor {
+    let each = |p: Rgb, o: Rgb, f: fn(f32, f32) -> f32| {
+        Rgb::new(f(p.r, o.r.clamp(0.0, 1.0)), f(p.g, o.g.clamp(0.0, 1.0)), f(p.b, o.b.clamp(0.0, 1.0)))
+    };
+    KeyformColor {
+        multiply: each(parent.multiply, own.multiply, |p, o| p * o),
+        screen: each(parent.screen, own.screen, |p, o| p + o - p * o),
+    }
+}
+
+fn add_points(out: &mut [(f32, f32)], source: &[f32], weight: f32) {
+    for (out, pair) in out.iter_mut().zip(source.chunks_exact(2)) {
+        out.0 += pair[0] * weight;
+        out.1 += pair[1] * weight;
+    }
+}
+
+fn add_rotation(out: &mut RotationKeyform, k: &RotationKeyform, weight: f32) {
+    out.origin.0 += k.origin.0 * weight;
+    out.origin.1 += k.origin.1 * weight;
+    out.angle += k.angle * weight;
+    out.scale += k.scale * weight;
+    out.opacity += k.opacity * weight;
+}
+
+/// A limit's weight at `value`: linear between its points, held beyond them.
+fn limit_at(points: &[(f32, f32)], value: f32) -> f32 {
+    let upper = points.partition_point(|p| p.0 <= value);
+    match (upper.checked_sub(1).and_then(|i| points.get(i)), points.get(upper)) {
+        (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (value - a.0) / (b.0 - a.0),
+        (Some(a), None) => a.1,
+        (None, Some(b)) => b.1,
+        (None, None) => 1.0,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -752,7 +1007,7 @@ impl Frame {
 
 impl Resolved {
     fn identity() -> Self {
-        Self { frame: Frame::Identity, total_scale: 1.0, opacity: 1.0 }
+        Self { frame: Frame::Identity, total_scale: 1.0, opacity: 1.0, color: KeyformColor::NEUTRAL }
     }
 
     /// Carries a point from this deformer's child space into canvas space.
@@ -780,7 +1035,8 @@ fn resolve_warp(
         None => (local.to_vec(), 1.0),
     };
     let opacity = parent.map_or(1.0, |p| p.opacity) * opacity.clamp(0.0, 1.0);
-    Resolved { frame: Frame::Warp { grid, columns: columns as usize, rows: rows as usize }, total_scale, opacity }
+    let frame = Frame::Warp { grid, columns: columns as usize, rows: rows as usize };
+    Resolved { frame, total_scale, opacity, color: KeyformColor::NEUTRAL }
 }
 
 /// How far along a warp's own up axis the probe that reads a rotation's turn
@@ -794,6 +1050,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
             frame: Frame::rotation(key.origin, key.angle),
             total_scale: key.scale,
             opacity: key.opacity.clamp(0.0, 1.0),
+            color: KeyformColor::NEUTRAL,
         };
     };
     let (origin, angle) = match &p.frame {
@@ -836,6 +1093,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
         frame: Frame::rotation(origin, angle),
         total_scale: p.total_scale * key.scale,
         opacity: p.opacity * key.opacity.clamp(0.0, 1.0),
+        color: KeyformColor::NEUTRAL,
     }
 }
 
@@ -901,6 +1159,8 @@ fn rotate_point(origin: (f32, f32), (sin, cos): (f32, f32), scale: f32, point: (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moc3::testing::{Builder, Delta, Shape};
+    use crate::{CubismEmit, Moc3};
 
     #[test]
     fn a_binding_wider_than_the_cap_neither_panics_nor_loses_weight() {
@@ -1344,10 +1604,10 @@ mod tests {
         let moc = glued_pair(&[1.0; 3]);
         let start = vec![vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], vec![(5.0, 5.0), (6.0, 5.0), (5.0, 6.0)]];
         let mut stable = start.clone();
-        moc.apply_glue(&mut stable, &[], &[0.0]);
+        moc.apply_glue(&mut stable, &[], &[0.0], &[]);
         assert_ne!(stable, start, "the premise is that this glue moves these");
         let mut skipped = start.clone();
-        moc.apply_glue(&mut skipped, &[1], &[0.0]);
+        moc.apply_glue(&mut skipped, &[1], &[0.0], &[]);
         assert_eq!(skipped, start);
     }
 
@@ -1818,5 +2078,327 @@ mod tests {
         moc.part_parents = vec![Some(1), Some(0)];
         assert!(moc.part_parent_problem().is_some());
         assert_eq!(opacities(&moc, 0.5, 0.5).len(), 2);
+    }
+
+    // ---- Blend shapes ----
+
+    fn shape(target: BlendTarget, parameter: u32, keys: &[f32], deltas: &[Delta]) -> Shape {
+        Shape { target, parameter, keys: keys.to_vec(), deltas: deltas.to_vec(), limits: Vec::new() }
+    }
+
+    fn shift(x: f32, y: f32) -> Delta {
+        Delta { shift: (x, y), ..Delta::default() }
+    }
+
+    /// The fixture with a blend-shape parameter (index 2) running -1 to 2. Its
+    /// drawables hang off a warp whose resting grid is (0,0) (10,0) (0,20)
+    /// (10,20), so the unit triangle poses to (0,0) (10,0) (0,-20).
+    fn fixture() -> Builder {
+        Builder::new().version(5).parameter("ParamBlend", -1.0, 2.0, 0.0)
+    }
+
+    /// Drawables at the model root keep their own unit triangle.
+    fn rooted() -> Builder {
+        fixture().drawable_parents(&[u32::MAX])
+    }
+
+    fn posed_with(builder: Builder, values: &[f32]) -> Pose {
+        Moc3::parse(&builder.build()).expect("fixture").pose(values)
+    }
+
+    fn near(a: (f32, f32), b: (f32, f32)) {
+        assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{a:?} != {b:?}");
+    }
+
+    #[test]
+    fn a_blend_shape_grows_from_the_base_key_to_the_last_and_stays_there() {
+        let full = Delta { shift: (4.0, 0.0), opacity: -0.5, draw_order: 100.0, ..Delta::default() };
+        let model = || rooted().blend(shape(BlendTarget::Drawable(0), 2, &[0.0, 1.0], &[Delta::default(), full]));
+        // (value, x of the first vertex, opacity, draw order), from 1 and 510.
+        for (value, x, opacity, order) in
+            [(0.0, 0.0, 1.0, 510.0), (0.5, 2.0, 0.75, 560.0), (1.0, 4.0, 0.5, 610.0), (2.0, 4.0, 0.5, 610.0)]
+        {
+            let pose = posed_with(model(), &[0.0, 1.0, value]);
+            near(pose.drawables[0][0], (x, 0.0));
+            assert_eq!((pose.opacities[0], pose.draw_orders[0]), (opacity, order), "at {value}");
+        }
+    }
+
+    #[test]
+    fn the_negative_side_of_a_blend_shape_has_its_own_keyform() {
+        let model = rooted().blend(shape(
+            BlendTarget::Drawable(0),
+            2,
+            &[-1.0, 0.0, 1.0],
+            &[shift(-6.0, 0.0), Delta::default(), shift(4.0, 0.0)],
+        ));
+        // Half way from the base to -6.
+        near(posed_with(model, &[0.0, 1.0, -0.5]).drawables[0][0], (-3.0, 0.0));
+    }
+
+    #[test]
+    fn blend_shapes_add_up_and_the_smallest_limit_scales_each() {
+        let on = |x: f32, limits: Vec<u32>| Shape {
+            limits,
+            ..shape(BlendTarget::Drawable(0), 2, &[0.0, 1.0], &[Delta::default(), shift(x, 0.0)])
+        };
+        let model = || {
+            rooted()
+                .limit(0, &[(-30.0, 0.2), (30.0, 1.0)])
+                .limit(0, &[(0.0, 0.25), (10.0, 0.75)])
+                .blend(on(4.0, vec![0, 1]))
+                .blend(on(1.0, Vec::new()))
+        };
+        // At 0 the limits give 0.6 and 0.25 (held): 4 * 0.25 + 1.
+        near(posed_with(model(), &[0.0, 1.0, 1.0]).drawables[0][0], (2.0, 0.0));
+        // At 5 they give 0.6667 and 0.5 (between its points): 4 * 0.5 + 1.
+        near(posed_with(model(), &[5.0, 1.0, 1.0]).drawables[0][0], (3.0, 0.0));
+        // Below its first point the second holds 0.25, above the first's 0.2.
+        near(posed_with(model(), &[-30.0, 1.0, 1.0]).drawables[0][0], (1.8, 0.0));
+    }
+
+    #[test]
+    fn a_blended_draw_order_and_opacity_are_held_to_their_ranges() {
+        let delta = |draw_order: f32| Delta { draw_order, opacity: 1.0, ..Delta::default() };
+        let model = |order: f32| {
+            rooted().blend(shape(BlendTarget::Drawable(0), 2, &[0.0, 1.0], &[Delta::default(), delta(order)]))
+        };
+        let pose = posed_with(model(1000.0), &[0.0, 1.0, 1.0]);
+        assert_eq!((pose.draw_orders[0], pose.opacities[0]), (1000.0, 1.0));
+        assert_eq!(posed_with(model(-900.0), &[0.0, 1.0, 1.0]).draw_orders[0], 0.0);
+    }
+
+    #[test]
+    fn a_warp_blend_shape_moves_and_fades_the_drawable_under_it() {
+        let delta = Delta { opacity: -0.25, ..shift(3.0, 2.0) };
+        let model = fixture().blend(shape(BlendTarget::Warp(0), 2, &[0.0, 1.0], &[Delta::default(), delta]));
+        let pose = posed_with(model, &[0.0, 1.0, 1.0]);
+        near(pose.drawables[0][0], (3.0, -2.0));
+        near(pose.drawables[0][1], (13.0, -2.0));
+        assert_eq!(pose.opacities[0], 0.75);
+    }
+
+    #[test]
+    fn a_rotation_blend_shape_turns_scales_and_moves_what_hangs_off_it() {
+        let model = |delta: Delta| {
+            fixture().rotation_base_angle(30.0).blend(shape(
+                BlendTarget::Rotation(0),
+                2,
+                &[0.0, 1.0],
+                &[Delta::default(), delta],
+            ))
+        };
+        // One canvas unit a pixel, so the fixture's root scale of 1 is in range.
+        let posed = |delta: Delta| {
+            let mut moc = Moc3::parse(&model(delta).build()).expect("fixture");
+            moc.model.canvas.pixels_per_unit = 1.0;
+            moc.pose(&[0.0, 1.0, 1.0])
+        };
+        // A quarter turn in all (30 + 60), twice the size, 5 to the right: the
+        // grid's (10, 0) becomes (20, 0), turned to (0, 20), moved to (5, 20).
+        let delta = Delta { angle: 60.0, scale: 1.0, origin: (5.0, 0.0), ..Delta::default() };
+        near(posed(delta).drawables[0][1], (5.0, -20.0));
+        // 4000 is held to 3600, ten whole turns, before the base angle of 30.
+        let delta = Delta { angle: 4000.0, ..Delta::default() };
+        near(posed(delta).drawables[0][1], (8.6603, -5.0));
+        // A scale of -1 is held to 0.0001.
+        let delta = Delta { scale: -2.0, ..Delta::default() };
+        near(posed(delta).drawables[0][1], (0.000_866, -0.0005));
+    }
+
+    #[test]
+    fn a_glue_blend_shape_changes_how_far_the_seam_closes() {
+        let intensity = |intensity: f32| Delta { intensity, ..Delta::default() };
+        // The second mesh is pushed 8 to the right, so vertex 1 of the two sits
+        // at x = 1 and x = 9, and the first moves 0.25 * I of the way.
+        let model = |delta: f32| {
+            Builder::new()
+                .version(5)
+                .glued(&[1.0; 3])
+                .drawable_parents(&[u32::MAX, u32::MAX])
+                .parameter("ParamMove", 0.0, 1.0, 0.0)
+                .parameter("ParamGlue", 0.0, 1.0, 0.0)
+                .blend(shape(BlendTarget::Drawable(1), 2, &[0.0, 1.0], &[Delta::default(), shift(8.0, 0.0)]))
+                .blend(shape(BlendTarget::Glue(0), 3, &[0.0, 1.0], &[Delta::default(), intensity(delta)]))
+        };
+        let x = |delta: f32, value: f32| posed_with(model(delta), &[0.0, 1.0, 1.0, value]).drawables[0][1].0;
+        assert_eq!(x(-1.0, 0.0), 3.0);
+        assert_eq!(x(-1.0, 0.5), 2.0);
+        assert_eq!(x(-1.0, 1.0), 1.0);
+        assert_eq!(x(1.0, 1.0), 3.0, "an intensity of 2 is held to 1");
+    }
+
+    #[test]
+    fn a_part_blend_shape_moves_the_draw_order_of_its_group() {
+        const NONE: u32 = u32::MAX;
+        let part = BlendTarget::Group { group: 0, draw_orders: Vec::new() };
+        let order = Delta { draw_order: 50.0, ..Delta::default() };
+        let model = Builder::new()
+            .version(5)
+            .drawables(2)
+            .parameter("ParamBlend", 0.0, 1.0, 0.0)
+            .group_shape(&[(0, 1, NONE), (1, 0, 1), (0, 0, NONE)], &[(0, 2), (2, 1)])
+            .blend(shape(part, 2, &[0.0, 1.0], &[Delta::default(), order]));
+        assert_eq!(posed_with(model, &[0.0, 1.0, 1.0]).group_draw_orders[1], 550.0);
+    }
+
+    /// A rotation under a warp and one nested in it, on a canvas of 100 pixels
+    /// per unit, both at the scale a real file gives them, with `delta` blended
+    /// onto rotation `target`.
+    fn scaled(target: u32, delta: f32) -> Pose {
+        let rotation = |parent, scale| Node::Rotation { parent: Some(parent), origin: (0.0, 0.0), angle: 0.0, scale };
+        let warp =
+            Node::Warp { parent: None, divisions: (1, 1), grid: vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] };
+        let mut moc = hand_model(&[warp, rotation(0, 0.01), rotation(1, 1.0)], Some(2), &[(10.0, 0.0)]);
+        moc.canvas.pixels_per_unit = 100.0;
+        moc.parameters.push(a2d_core::ir::cubism::Parameter {
+            id: "ParamBlend".into(),
+            minimum: 0.0,
+            maximum: 1.0,
+            default: 0.0,
+        });
+        moc.blend_shapes.push(BlendShape {
+            target: BlendTarget::Rotation(target),
+            parameter: 0,
+            keys: vec![0.0, 1.0],
+            keyform_begin: 2,
+            limits: Vec::new(),
+        });
+        for scale in [0.0, delta] {
+            moc.rotation_keyforms.push(RotationKeyform { scale, ..RotationKeyform::default() });
+        }
+        moc.pose(&[1.0])
+    }
+
+    #[test]
+    fn a_blended_scale_is_held_to_its_range_in_the_units_it_is_stored_in() {
+        let x = |target, delta| scaled(target, delta).drawables[0][0].0;
+        let near = |a: f32, b: f32| assert!((a - b).abs() <= b * 1e-4, "{a} != {b}");
+        // The outer one's range is 0.000001 to 1: twice its size is within it, and
+        // the chain's product times the point of 10 is what shows.
+        near(x(0, 0.01), 0.2);
+        near(x(0, 5.0), 10.0);
+        near(x(0, -1.0), 0.000_01);
+        // The nested one's is 0.0001 to 100, under the outer one's 0.01.
+        near(x(1, 1.0), 0.2);
+        near(x(1, 500.0), 10.0);
+        near(x(1, -5.0), 0.000_01);
+    }
+
+    #[test]
+    fn a_shape_whose_keys_do_not_contain_zero_still_applies_at_zero() {
+        let model =
+            rooted().blend(shape(BlendTarget::Drawable(0), 2, &[-1.0, 1.0], &[shift(-2.0, 0.0), shift(4.0, 0.0)]));
+        near(posed_with(model, &[0.0, 1.0, 0.0]).drawables[0][0], (1.0, 0.0));
+    }
+
+    #[test]
+    fn a_blend_parameter_starts_from_its_default_and_is_held_to_its_range() {
+        let model = || {
+            Builder::new()
+                .version(5)
+                .parameter("ParamBlend", -1.0, 0.5, 0.25)
+                .drawable_parents(&[u32::MAX])
+                // Its last key lies past the parameter's maximum.
+                .blend(shape(BlendTarget::Drawable(0), 2, &[0.0, 1.0], &[Delta::default(), shift(8.0, 0.0)]))
+        };
+        near(posed_with(model(), &[0.0, 1.0]).drawables[0][0], (2.0, 0.0));
+        near(posed_with(model(), &[0.0, 1.0, 1.0]).drawables[0][0], (4.0, 0.0));
+    }
+
+    #[test]
+    fn a_blended_group_draw_order_is_held_to_its_range() {
+        const NONE: u32 = u32::MAX;
+        for (delta, order) in [(900.0, 1000.0), (-900.0, 0.0)] {
+            let part = BlendTarget::Group { group: 0, draw_orders: Vec::new() };
+            let delta = Delta { draw_order: delta, ..Delta::default() };
+            let model = Builder::new()
+                .version(5)
+                .drawables(2)
+                .parameter("ParamBlend", 0.0, 1.0, 0.0)
+                .group_shape(&[(0, 1, NONE), (1, 0, 1), (0, 0, NONE)], &[(0, 2), (2, 1)])
+                .blend(shape(part, 2, &[0.0, 1.0], &[Delta::default(), delta]));
+            assert_eq!(posed_with(model, &[0.0, 1.0, 1.0]).group_draw_orders[1], order);
+        }
+    }
+
+    // ---- Keyform colours ----
+
+    fn color(multiply: [f32; 3], screen: [f32; 3]) -> KeyformColor {
+        let rgb = |c: [f32; 3]| Rgb::new(c[0], c[1], c[2]);
+        KeyformColor { multiply: rgb(multiply), screen: rgb(screen) }
+    }
+
+    /// Drawable colours that differ between the first two keys, under a warp
+    /// and a rotation with colours of their own.
+    fn coloured(version: u8) -> Builder {
+        let warp = color([0.5, 0.5, 1.0], [0.0, 0.5, 0.0]);
+        let rotation = color([1.0, 1.0, 0.5], [0.0, 0.0, 0.5]);
+        Builder::new()
+            .version(version)
+            .parameter("ParamBlend", 0.0, 1.0, 0.0)
+            .drawable_colors(&[color([1.0, 0.0, 0.0], [0.0; 3]), color([0.5, 1.0, 1.0], [0.2, 0.0, 0.0])])
+            .warp_colors(&[warp; 3])
+            .rotation_colors(&[rotation; 3])
+    }
+
+    #[test]
+    fn colours_blend_between_keyforms_and_pass_down_the_deformers_into_the_tint() {
+        for version in [4, 5] {
+            let moc = Moc3::parse(&coloured(version).build()).expect("fixture");
+            let pose = moc.pose(&[-15.0, 1.0, 0.0]);
+            // Own (0.75, 0.5, 0.5) / (0.1, 0, 0), times the warp's and the
+            // rotation's: multiply colours multiply, screen colours screen.
+            assert_eq!(pose.colors, [color([0.375, 0.25, 0.25], [0.1, 0.5, 0.5])], "v{version}");
+
+            let mut list = a2d_core::RenderList::new();
+            moc.emit(&pose, &mut list);
+            let mesh = &list.meshes()[0];
+            let (light, dark) = (mesh.color, mesh.dark_color.expect("a screen colour"));
+            // The renderer's t*light + (1-t)*dark is what multiplying by M and
+            // then screening by S gives.
+            for t in [[0.8, 0.4, 1.0], [0.0, 1.0, 0.25]] {
+                for (i, (l, d)) in [(light.r, dark.r), (light.g, dark.g), (light.b, dark.b)].into_iter().enumerate() {
+                    let (m, s) = ([0.375, 0.25, 0.25][i], [0.1, 0.5, 0.5][i]);
+                    let direct = t[i] * m + s - t[i] * m * s;
+                    assert!((t[i] * l + (1.0 - t[i]) * d - direct).abs() < 1e-6, "channel {i} at {t:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blend_shape_adds_to_colours_which_stay_within_zero_to_one() {
+        let delta = Delta { color: color([-0.25, 2.0, 0.0], [0.0; 3]), ..Delta::default() };
+        let model = coloured(5).blend(shape(BlendTarget::Drawable(0), 2, &[0.0, 1.0], &[Delta::default(), delta]));
+        // Own multiply (0.75, 0.5, 0.5) becomes (0.5, 1 held, 0.5).
+        let pose = posed_with(model, &[-15.0, 1.0, 1.0]);
+        assert_eq!(pose.colors, [color([0.25, 0.5, 0.25], [0.1, 0.5, 0.5])]);
+    }
+
+    #[test]
+    fn a_blend_shape_adds_to_the_colours_of_a_warp_and_of_a_rotation() {
+        // On the second key the drawable is (0.5, 1, 1) / (0.2, 0, 0).
+        let delta = Delta { color: color([-0.25, 0.0, -0.25], [0.0, 0.0, 0.25]), ..Delta::default() };
+        for (target, expected) in [
+            // The warp's (0.5, 0.5, 1) / (0, 0.5, 0) becomes (0.25, 0.5, 0.75) / (0, 0.5, 0.25).
+            (BlendTarget::Warp(0), color([0.125, 0.5, 0.375], [0.2, 0.5, 0.625])),
+            // The rotation's (1, 1, 0.5) / (0, 0, 0.5) becomes (0.75, 1, 0.25) / (0, 0, 0.75).
+            (BlendTarget::Rotation(0), color([0.1875, 0.5, 0.25], [0.2, 0.5, 0.75])),
+        ] {
+            let model = coloured(5).blend(shape(target, 2, &[0.0, 1.0], &[Delta::default(), delta]));
+            assert_eq!(posed_with(model, &[0.0, 1.0, 1.0]).colors, [expected]);
+        }
+    }
+
+    #[test]
+    fn a_model_without_colours_is_drawn_plain() {
+        let moc = Moc3::parse(&Builder::new().version(5).build()).expect("fixture");
+        let pose = moc.pose(&[]);
+        assert!(pose.colors.is_empty());
+        let mut list = a2d_core::RenderList::new();
+        moc.emit(&pose, &mut list);
+        let mesh = &list.meshes()[0];
+        assert_eq!((mesh.color.r, mesh.color.g, mesh.color.b, mesh.dark_color), (1.0, 1.0, 1.0, None));
     }
 }

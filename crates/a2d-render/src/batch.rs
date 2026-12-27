@@ -19,7 +19,7 @@ pub struct Vertex {
     pub position: [f32; 2],
     pub uv: [f32; 2],
     pub light: [f32; 4],
-    /// Spine's second tint colour. All zeroes means "no dark tint", which the
+    /// The dark colour of a two-colour tint. All zeroes means "no dark tint", which the
     /// shader's formula handles without a branch.
     pub dark: [f32; 4],
 }

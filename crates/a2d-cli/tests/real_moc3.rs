@@ -16,6 +16,7 @@
 //! the importer that does it (§3 dependency direction). The CLI may depend on
 //! everything, so the test belongs here.
 
+use a2d_core::ir::cubism::BlendTarget;
 use a2d_core::LoadReport;
 use a2d_cubism::{CubismEval, Moc3};
 
@@ -233,6 +234,25 @@ fn every_element_reaches_its_own_keyforms() {
         }
     }
 
+    // A blend shape's keyforms follow the ordinary ones in the same tables.
+    for shape in &moc.blend_shapes {
+        for k in shape.keyform_begin as usize..shape.keyform_begin as usize + shape.keys.len() {
+            match shape.target {
+                BlendTarget::Warp(i) => {
+                    let points = moc.warp_deformers[i as usize].point_count as usize;
+                    assert!(moc.keyforms.warp(k, points).is_some(), "warp blend keyform {k} is unreachable");
+                    warp_keyforms += 1;
+                }
+                BlendTarget::Drawable(i) => {
+                    let points = moc.drawables[i as usize].vertex_count();
+                    assert!(moc.keyforms.drawable(k, points).is_some(), "drawable blend keyform {k} is unreachable");
+                    drawable_keyforms += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
     assert_eq!(warp_keyforms + drawable_keyforms, moc.keyforms.len());
     println!(
         "{} warp deformers own {warp_keyforms} keyforms; {} drawables own {drawable_keyforms}",
@@ -252,9 +272,14 @@ fn a_real_keyform_pool_is_consistent_with_its_offsets() {
     for value in &moc.keyforms.positions {
         assert!(value.is_finite(), "the keyform pool holds a non-finite coordinate");
     }
-    // Offsets are non-decreasing and stay inside the pool.
+    // Offsets are non-decreasing and stay inside the pool, in pool order: the
+    // ordinary warp and drawable keyforms, then the blend shapes' of each.
+    let warps: usize = moc.warp_deformers.iter().map(|w| w.keyform_count as usize).sum();
+    let drawables: usize = moc.drawables.iter().map(|d| d.keyform_count as usize).sum();
+    let (warp, blend_warp) = moc.keyforms.warp_offsets.split_at(warps);
+    let (drawable, blend_drawable) = moc.keyforms.drawable_offsets.split_at(drawables);
     let mut previous = 0u32;
-    for (i, &offset) in moc.keyforms.warp_offsets.iter().chain(&moc.keyforms.drawable_offsets).enumerate() {
+    for (i, &offset) in [warp, drawable, blend_warp, blend_drawable].into_iter().flatten().enumerate() {
         assert!(offset >= previous, "keyform {i} starts before its predecessor");
         assert!((offset as usize) <= moc.keyforms.positions.len(), "keyform {i} starts past the pool");
         previous = offset;

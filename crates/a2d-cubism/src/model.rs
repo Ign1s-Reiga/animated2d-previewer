@@ -3079,6 +3079,7 @@ mod hit_tests {
             opacities: vec![0.0; shapes.len()],
             draw_orders: vec![500.0; shapes.len()],
             group_draw_orders: Vec::new(),
+            colors: Vec::new(),
             unstable: Vec::new(),
         };
         m

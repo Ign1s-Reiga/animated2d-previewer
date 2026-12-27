@@ -315,10 +315,17 @@ impl Package {
                 && matches!(self.model, PackageModel::Cubism(_))
                 && w.contains("the rig states a frame rate of")
         };
+        // Blend shapes and keyform colours were once left out of models under
+        // this warning. The phrase is frozen wording from old manifests.
+        let lost_blend = |w: &str| {
+            self.manifest.format_version < 16
+                && matches!(self.model, PackageModel::Cubism(_))
+                && w.contains("is newer than any layout checked against a real model")
+        };
         let mut report = LoadReport::new();
         for warning in &self.manifest.import_warnings {
             // The notes below say it better than the recorded warning.
-            if !derived.contains(warning) && !lost_groups(warning) && !lost_rate(warning) {
+            if !derived.contains(warning) && !lost_groups(warning) && !lost_rate(warning) && !lost_blend(warning) {
                 report.note(format!("recorded at import: {warning}"));
             }
         }
@@ -338,6 +345,12 @@ impl Package {
             report.note(
                 "this package predates the stored physics frame rate (format 14): the rig states one, but physics \
                  takes 60 steps a second and may swing differently; re-import the source to include it",
+            );
+        }
+        if self.manifest.import_warnings.iter().any(|w| lost_blend(w)) {
+            report.note(
+                "this package predates stored blend shapes and keyform colours (format 16): if the source has \
+                 blend shapes or keyform colours they are not included; import it again to get them",
             );
         }
         // Likewise part opacity. Such a package either recorded that its curves
@@ -824,8 +837,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 15);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 15);
+        assert_eq!(FORMAT_VERSION, 16);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 16);
     }
 
     #[test]

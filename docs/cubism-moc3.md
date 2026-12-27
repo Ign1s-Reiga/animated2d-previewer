@@ -84,6 +84,7 @@ used by the parser:
 | 39 | drawable part index | | 41 | drawable texture index |
 | 42 | drawable flags (**bytes**) | | 47 | drawable mask begin |
 | 48 | drawable mask count | | 80 | drawable mask list |
+| 70 | drawable keyform position offsets | | 105-151 | keyform colours and blend shapes, see §6a |
 
 Sections 17 and 18 together name every warp and every rotation exactly once. The
 declared counts agree with that and all eight real models loaded satisfy it. The
@@ -257,7 +258,8 @@ mesh.
 the pool — warp deformers first, each keyform padded to a multiple of eight
 points, then drawables under the same rule — reproduces every one of the 9554
 stored offsets and ends precisely on the declared total. A wrong padding rule or
-a wrong ordering misses on the very first deformer.
+a wrong ordering misses on the very first deformer. Blend shapes' keyforms
+follow all of these (§6a).
 
 **Warp grid orientation.** Two division counts arrive with nothing to say which
 is rows and which is columns, and for a square grid it cannot matter. Reading
@@ -497,8 +499,8 @@ Two per-keyform tracks sit beside the coordinates and blend by exactly the same
 weights.
 
 **Opacity** (section 68) is one float per drawable keyform. On the models it was
-identified on every value is inside `[0, 1]`; later ones go beyond it (below).
-Cubism hides a part by taking it to zero opacity rather than by
+identified on every value is inside `[0, 1]`; later ones go beyond it (below),
+and a blend shape's keyforms hold differences (section 6a). Cubism hides a part by taking it to zero opacity rather than by
 removing it, so a decoder that paints every drawable opaque covers whatever
 should have shown through. A fully transparent drawable is not emitted at all.
 
@@ -585,7 +587,7 @@ Every deformer keyform carries an opacity as well: section 61 for rotations
 is identified like section 68: exactly one float per warp keyform (count slot 7
 equals the number of warp keyforms, and the room before section 60 holds that
 many floats after padding), every value inside `[0, 1]` on the models it was
-identified on, only two or three distinct values per model, and a few dozen to a
+identified on (ordinary keyforms only; section 6a), only two or three distinct values per model, and a few dozen to a
 hundred and forty zeros. In a later set of 271 models two hold values outside
 that range: -0.088 to 1.091 on four rotation keyforms of one, 1.0000001 on eight
 warp keyforms of the other. Drawable keyforms (section 68) range from -0.21 to
@@ -902,6 +904,128 @@ to linear light, a bundle does not say whether its own was, and such a game
 would show softer blends than its assets' editor does. With HDR on, Windows
 combines windows in linear light, where neither way is exact.
 
+## 6a. Blend shapes and keyform colours (versions 4 and 5)
+
+A blend shape is a stored *difference* from an element's default form, weighted
+by one blend-shape parameter and added on top of what the ordinary keyforms
+blend to. Versions 4 and 5 also give every keyform a multiply and a screen
+colour.
+
+### Layout
+
+Count slots: 23 multiply colours, 24 screen colours, 25 blend-parameter
+bindings, 26 blend-shape bindings, 27 blended warps, 28 blended drawables, 29
+limit references, 30 limits, 31 limit points; version 5 only: 32 blended parts,
+33 blended rotations, 34 blended glues. Before version 4, slots 23 and up are
+padding or garbage, and in version 4 slots 32 and up are garbage, so they are
+not read there.
+
+| # | Per | Contents |
+|---|---|---|
+| 101 | warp | a `u32` flag, not read (exists from version 3); see below |
+| 102 | parameter | 8 zero bytes (runtime space) |
+| 103, 104 | parameter | key range begin and count, not needed |
+| 105, 106, 107 | warp, rotation, drawable | where the element's keyform colours begin |
+| 108 to 110 | slot 23 | multiply r, g, b (`f32`) |
+| 111 to 113 | slot 24 | screen r, g, b (`f32`) |
+| 114 | parameter | `u32` kind: 0 normal, 1 blend shape (not read) |
+| 115, 116 | parameter | its blend-parameter bindings: begin, count |
+| 117, 118, 119 | slot 25 | keys begin and count (into 77), index of the base key (not read) |
+| 120 | slot 26 | the blend-parameter binding it follows |
+| 121, 122 | slot 26 | keyforms begin and count, in the tables of the target's kind |
+| 123, 124 | slot 26 | limit references begin and count (into 131) |
+| 125 to 127 | slot 27 | target warp, blend-shape bindings begin, count |
+| 128 to 130 | slot 28 | target drawable, begin, count |
+| 131 | slot 29 | index of a limit |
+| 132 to 134 | slot 30 | parameter that drives the limit, points begin, count |
+| 135, 136 | slot 31 | parameter value, weight |
+| 137 to 142 | warp, rotation, drawable keyform | version 5: index of its multiply and screen colour |
+| 143 to 151 | slots 32 to 34 | version 5: target part, rotation, glue, each with begin and count |
+
+Section 101 is a flag per warp: 1 on 46,454 and 0 on 1,618 warps of 97 files of
+version 3 to 5, with 22 files holding some 0. Live2D's manual says the warp
+conversion changed in 3.3 and that the old one can still be chosen, so 0, and
+files without the section, very likely mean the older conversion. Every warp is
+posed with the same bilinear rule here, which is a known gap.
+
+### What established it
+
+Measured on 271 models, of which 35 are version 4 and 61 version 5. All of the
+following held in every one of those 96 unless noted.
+
+* Every section starts at a multiple of 64 and its size, padded to 64, is
+  exactly count times width.
+* A blend-shape parameter has 0 in both section 56 and section 57, not the
+  `u32::MAX` of an unused parameter: a count of 0 drives nothing, whatever the
+  begin says. Some models have such parameters and no blend shapes.
+* Every blend-parameter binding is owned by exactly one blend-shape parameter and
+  every blend-shape binding by exactly one target; targets of a kind are unique
+  and sorted. A blend shape's keyform count equals its binding's key count.
+* Keys increase strictly, and the base key's value is 0 in every binding (it need
+  not be the parameter's default). One model has a key outside its parameter's
+  range.
+* The keyforms of blend shapes come after all ordinary ones of their kind and
+  fill the table to its end, in binding order (count slots 6 to 9 and 22 include
+  them).
+* They are differences: at the base key everything is exactly 0. Seen: opacity -1
+  to 1, draw order -120 to 47 (parts to -412), angle -360 to 360, scale -2.27 to
+  7, glue -1 to 0. In version 4 only positions differ.
+* The coordinate pool holds the ordinary warp keyforms, the ordinary drawable
+  keyforms, then the blend shapes' warp and drawable keyforms. Sections 60 and 70
+  state every offset and agree with that walk.
+* In version 4, keyform `k` of an element has colour `begin + k`, one per
+  ordinary keyform and none for blend shapes. In version 5 the per-keyform
+  indices give the same for ordinary keyforms in all 61, the multiply and screen
+  index are equal, and none is -1. Blend-shape keyforms hold colour differences
+  there (8 keyforms in all, -0.18 to 1.0).
+* Ordinary colours lie in 0 to 1. Limit values increase strictly, weights lie in
+  0 to 1, a blend shape has at most 3 limits, and a limit is driven by an
+  ordinary parameter or a blend-shape one.
+
+The parser checks ownership, the counts, the keyform ranges and both offset
+tables, and refuses a file that breaks them.
+
+### Evaluation
+
+From the public editor manual (blend shape, limit settings for blend-shape
+weights, multiply and screen colour): a blend shape stores the difference from
+the default form; its weight runs from 0 at the base key to 100% at a key; the
+effective weight is that times the smallest of its limits; a property that would
+leave its range is held at the end of it; a parent deformer's colour is
+reflected in its children.
+
+Per element, after its ordinary keyforms are blended and before anything is
+carried down the deformer tree:
+
+1. the two difference keyforms either side of the parameter's value are blended
+   linearly (outside the keys, the end key);
+2. the result is scaled by the smallest of the piecewise-linear limit values,
+   each held beyond its ends (1 without limits);
+3. it is added to positions, opacity, draw order, colours, angle, origin, scale,
+   glue intensity or a part's draw order, and several shapes add up;
+4. on elements that have a blend shape, draw order is then held to 0..1000, glue
+   intensity to 0..1, scale to 0.0001..100 and angle to -3600..3600 (before the
+   base angle). Opacity is clamped where it is used, colours always to 0..1.
+   The scale range is in the editor's units. A rotation with no other rotation
+   above it stores its scale divided by the canvas's pixels per unit, so there
+   both ends are divided by it: the median of stored scale times pixels per unit
+   is 1 over 1158 real rotations with no parent, and also over the 66 with only
+   warps above them. Rotations nested in another store 1.
+
+A part matters only through the draw-order group it opens; a blend shape on any
+other part is reported and dropped.
+
+A colour passes down the deformer chain: multiply colours multiply, screen
+colours combine as `p + c - p*c`. Drawing a texel `t` with multiply `M` and
+screen `S` is `c = t*M`, then `c + S - c*S`, alpha untouched, which is the
+renderer's two-colour tint `t*light + (1-t)*dark` with `dark = S` and
+`light = S + M*(1-S)`. Masks ignore colours.
+
+**Not verified.** How a parent's and a child's colours combine is not stated
+anywhere read; the rule above is what applying the two one after the other would
+give for each kind alone. Where exactly the ranges are enforced is likewise an
+assumption, and nothing here has been compared with the official runtime.
+
 ## 7. How correctness is judged without a reference runtime
 
 No reference *runtime* has been compared against. What the chain is judged by
@@ -1015,6 +1139,11 @@ names.
   still stretch it. Whether Cubism shows the same pull needs a reference. A
   glue with a gap at rest is mostly between alternate pieces that deformer
   opacity hides in that pose (section 6), so the pull is not on screen.
+- **Warp conversion.** Section 101 (section 6a) very likely selects the older
+  conversion on some warps; all are posed with the bilinear rule.
+- **Blend shapes and colours.** The combination of parent and child colours,
+  where the ranges are enforced, and any comparison with the official runtime
+  (section 6a).
 - **Deformer opacity.** Applied as a product down the deformer chain (section
   6). Unverified: multiplication against a minimum or the direct parent only;
   how a partial opacity should look; the visibility and enabled flags
