@@ -80,6 +80,7 @@ pub struct ViewerState {
     always_on_top: bool,
     click_through: bool,
     follow_cursor: bool,
+    half_rate: bool,
     drag: Option<Drag>,
     /// Set whenever something changed that the config should remember.
     dirty: bool,
@@ -101,6 +102,7 @@ impl Default for ViewerState {
             always_on_top: true,
             click_through: false,
             follow_cursor: false,
+            half_rate: false,
             drag: None,
             dirty: false,
         }
@@ -130,6 +132,7 @@ impl ViewerState {
             always_on_top: config.window.always_on_top,
             click_through: config.window.click_through,
             follow_cursor: config.window.follow_cursor,
+            half_rate: config.window.half_rate,
             models,
             ..ViewerState::default()
         };
@@ -209,6 +212,7 @@ impl ViewerState {
         config.window.always_on_top = self.always_on_top;
         config.window.click_through = self.click_through;
         config.window.follow_cursor = self.follow_cursor;
+        config.window.half_rate = self.half_rate;
         let mut active = config.active;
         // The active model goes last: a package listed under two spellings is
         // loaded twice, and what the user just set must win.
@@ -308,6 +312,11 @@ impl ViewerState {
     /// Whether the character should look toward the mouse pointer.
     pub fn follow_cursor(&self) -> bool {
         self.follow_cursor
+    }
+
+    /// Whether to draw on every second display refresh only.
+    pub fn half_rate(&self) -> bool {
+        self.half_rate
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -434,6 +443,12 @@ impl ViewerState {
         self.follow_cursor = !self.follow_cursor;
         self.dirty = true;
         self.follow_cursor
+    }
+
+    pub fn toggle_half_rate(&mut self) -> bool {
+        self.half_rate = !self.half_rate;
+        self.dirty = true;
+        self.half_rate
     }
 
     pub fn toggle_always_on_top(&mut self) -> bool {
@@ -870,6 +885,18 @@ mod tests {
         assert!(config.window.follow_cursor);
         let back = ViewerState::from_config(&config, Vec::new());
         assert!(back.follow_cursor());
+    }
+
+    #[test]
+    fn half_rate_is_off_by_default_and_round_trips() {
+        let mut s = ViewerState::default();
+        assert!(!s.half_rate());
+        assert!(s.toggle_half_rate());
+        assert!(s.is_dirty());
+        let mut config = Config::default();
+        s.write_into(&mut config);
+        let (config, _) = Config::from_json(&config.to_json().unwrap()).unwrap();
+        assert!(ViewerState::from_config(&config, Vec::new()).half_rate());
     }
 
     #[test]
