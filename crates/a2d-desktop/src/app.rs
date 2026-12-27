@@ -7,6 +7,7 @@
 //! with no display.
 
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -103,7 +104,8 @@ fn idle_wake(minimized: bool, hidden: bool, now: Instant) -> Option<Instant> {
 /// How to run the viewer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
-    /// Packages to open, tried in order. Whatever loads becomes the model list.
+    /// Packages to open. The first is the one shown and has to load; whatever
+    /// else loads joins the model list.
     /// Empty, with nothing preloaded, reopens the model that was last active.
     pub packages: Vec<PathBuf>,
     /// Quit automatically after this long.
@@ -125,6 +127,24 @@ pub struct RunOptions {
     ///
     /// On Wayland winit cannot hide a window, so this has no effect there.
     pub hidden: bool,
+    /// The arguments that make this program show a package, up to its path.
+    /// The tray's "Open in new window" starts the program again with them.
+    pub relaunch: Vec<String>,
+}
+
+/// The command that shows `package` in a viewer of its own.
+fn another_viewer(program: &Path, relaunch: &[String], package: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.args(relaunch).arg(package).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: no console pops up, and closing ours leaves it open.
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    }
+    // Its own group: Ctrl+C or a closed terminal ends only the first viewer.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command
 }
 
 /// What a run did.
@@ -223,6 +243,10 @@ pub fn run_with(
     if models.is_empty() {
         return Err(ViewerError::NoModels);
     }
+    // Another character in its place would pass for the one asked for.
+    if let Some(missing) = preferred.as_ref().filter(|p| !models.iter().any(|m| m.package_path == **p)) {
+        return Err(ViewerError::NotOpened(missing.clone()));
+    }
     let entries: Vec<_> = models.iter().map(LoadedModel::entry).collect();
     let state = ViewerState::from_config_preferring(&config, entries, preferred.as_deref());
     if let Some(shown) = state.active_model().filter(|_| state.is_stand_in()) {
@@ -273,6 +297,9 @@ pub fn run_with(
         report: std::mem::take(report),
         exit_after: options.exit_after,
         hidden: options.hidden,
+        relaunch: options.relaunch,
+        program: std::env::current_exe().unwrap_or_default(),
+        opened: Vec::new(),
         deadline: None,
         active_since: None,
         frames: 0,
@@ -282,6 +309,14 @@ pub fn run_with(
         failure: None,
     };
     let result = event_loop.run_app(&mut app);
+    // Their own output goes nowhere, so a failure is told here.
+    for (name, viewer) in &mut app.opened {
+        if let Ok(Some(status)) = viewer.try_wait() {
+            if !status.success() {
+                app.report.note(format!("the new window for {name} failed ({status})"));
+            }
+        }
+    }
     *report = std::mem::take(&mut app.report);
     // A run that ended without passing through a quit path — a platform error,
     // say — still gets its settings written.
@@ -534,6 +569,12 @@ struct App {
     exit_after: Option<Duration>,
     /// Whether the window is created invisible and unfocused.
     hidden: bool,
+    relaunch: Vec<String>,
+    /// This program, asked for at the start: Linux loses the path once a newer
+    /// build replaces the file.
+    program: PathBuf,
+    /// The viewers opened from the tray, by the character's name.
+    opened: Vec<(String, Child)>,
     /// The instant that deadline falls due, once there is a window.
     deadline: Option<Instant>,
     /// When the window came up, so the reported frame rate measures drawing
@@ -1046,6 +1087,7 @@ impl App {
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
             TrayCommand::NextModel => self.change_model(|s| s.next_model()),
             TrayCommand::SelectModel(index) => self.change_model(move |s| s.select_model(index)),
+            TrayCommand::OpenModel(index) => self.open_model(index),
             TrayCommand::ResetPlacement => {
                 self.state.set_scale(1.0);
                 self.state.set_offset(Vec2::ZERO);
@@ -1053,6 +1095,14 @@ impl App {
         }
         if let Some(tray) = &mut self.tray {
             tray.sync(&self.state);
+        }
+    }
+
+    fn open_model(&mut self, index: usize) {
+        let Some(model) = self.state.models().get(index) else { return };
+        match another_viewer(&self.program, &self.relaunch, &model.package).spawn() {
+            Ok(viewer) => self.opened.push((model.display_name.clone(), viewer)),
+            Err(e) => self.report.note(format!("{} could not be opened in a new window: {e}", model.display_name)),
         }
     }
 
@@ -1463,5 +1513,12 @@ mod tests {
         for (zone, icon) in pairs {
             assert_eq!(cursor_icon(zone), icon, "{zone:?}");
         }
+    }
+
+    #[test]
+    fn another_viewer_gets_the_package_after_the_relaunch_arguments() {
+        let command = another_viewer(Path::new("viewer"), &["preview".into()], Path::new("a b/hero.a2dpack"));
+        assert_eq!(command.get_program(), "viewer");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["preview", "a b/hero.a2dpack"]);
     }
 }

@@ -499,7 +499,7 @@ Opening {} in the desktop viewer.",
     }
     writeln!(out)?;
 
-    let options = a2d_desktop::RunOptions { packages: Vec::new(), exit_after: flags.exit_after, hidden: flags.hidden };
+    let options = run_options(None, flags);
     let result = a2d_desktop::run_with(options, vec![loaded], &open_package, &mut report);
     print_report(out, &report)?;
 
@@ -677,7 +677,7 @@ Opening {} in the desktop viewer.",
     }
     writeln!(out)?;
 
-    let options = a2d_desktop::RunOptions { packages: Vec::new(), exit_after: flags.exit_after, hidden: flags.hidden };
+    let options = run_options(None, flags);
     let result = a2d_desktop::run_with(options, vec![loaded], &open_package, &mut report);
     print_report(out, &report)?;
 
@@ -811,6 +811,16 @@ pub struct ViewerFlags {
     pub game: Option<Importer>,
 }
 
+/// How `preview` runs the viewer. A second viewer is started as `preview` too.
+fn run_options(package: Option<&Path>, flags: ViewerFlags) -> a2d_desktop::RunOptions {
+    a2d_desktop::RunOptions {
+        packages: package.map(Path::to_path_buf).into_iter().collect(),
+        exit_after: flags.exit_after,
+        hidden: flags.hidden,
+        relaunch: vec!["preview".into()],
+    }
+}
+
 pub fn preview(
     out: &mut dyn std::io::Write,
     package_dir: &Path,
@@ -892,11 +902,7 @@ pub fn open_viewer(
     writeln!(out)?;
 
     let mut report = LoadReport::new();
-    let options = a2d_desktop::RunOptions {
-        packages: package_dir.map(Path::to_path_buf).into_iter().collect(),
-        exit_after: flags.exit_after,
-        hidden: flags.hidden,
-    };
+    let options = run_options(package_dir, flags);
     let result = a2d_desktop::run_with(options, Vec::new(), &open_package, &mut report);
     if package_dir.is_none() && report.is_empty() && matches!(result, Err(ViewerError::NoModels)) {
         writeln!(out, "No character is remembered yet. Open one with: animated2d preview <package>")?;
@@ -1389,6 +1395,21 @@ fn classify_path(path: &Path) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use a2d_core::Degradation;
+
+    #[test]
+    fn a_second_viewer_is_started_with_arguments_the_parser_takes() {
+        let hidden = ViewerFlags { hidden: true, exit_after: Some(Duration::from_secs(1)), game: None };
+        let mut args = run_options(None, hidden).relaunch;
+        args.push("p".into());
+        let expected = crate::args::Command::Preview {
+            package: Some("p".into()),
+            out: None,
+            exit_after: None,
+            hidden: false,
+            game: None,
+        };
+        assert_eq!(crate::args::parse(args).expect("it should parse"), expected);
+    }
 
     #[test]
     fn a_loose_cubism_folder_is_inspected_imported_and_validated() {
