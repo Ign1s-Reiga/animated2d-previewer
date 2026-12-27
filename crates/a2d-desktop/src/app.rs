@@ -1087,6 +1087,9 @@ impl App {
             return;
         }
         self.saved = true;
+        // What another viewer saved since this one started stays.
+        let (mut config, reloaded) = self.config.reload();
+        report.absorb(reloaded);
         if let Some(active) = &self.active {
             // A minimized window reports a parked position and a 0x0 size;
             // saving them would reopen it off-screen at the minimum size.
@@ -1094,17 +1097,17 @@ impl App {
             let usable = active.window.is_minimized() != Some(true) && size.width > 0 && size.height > 0;
             if usable {
                 if let Ok(position) = active.window.outer_position() {
-                    self.config.window.position = Some((position.x, position.y));
+                    config.window.position = Some((position.x, position.y));
                 }
                 // Logical, as `open_window` reads it back: the physical size
                 // would grow by the scale factor on every restart.
-                self.config.window.size = edge::logical_size((size.width, size.height), active.window.scale_factor());
-                self.config.window.size_is_physical = false;
-                self.config.version = CONFIG_VERSION;
+                config.window.size = edge::logical_size((size.width, size.height), active.window.scale_factor());
+                config.window.size_is_physical = false;
+                config.version = CONFIG_VERSION;
             }
         }
-        self.state.write_into(&mut self.config);
-        if let Err(e) = self.config.save() {
+        self.state.write_into(&mut config);
+        if let Err(e) = config.save() {
             report.note(format!("settings could not be saved: {e}"));
         }
     }
