@@ -278,6 +278,20 @@ impl ViewerState {
         self.models.get(self.active)
     }
 
+    /// What the window and the tray icon are called, so that two viewers can be
+    /// told apart.
+    pub fn title(&self) -> String {
+        // Windows shows at most 127 UTF-16 units of a tray tooltip, and a NUL
+        // would end the text there and panic in winit on X11.
+        let name = self.active_model().map_or("", |m| &m.display_name);
+        let name: String = name.chars().filter(|c| !c.is_control()).take(50).collect();
+        if name.is_empty() {
+            "animated2d".to_string()
+        } else {
+            format!("{name} - animated2d")
+        }
+    }
+
     pub fn animation_index(&self) -> usize {
         self.animation
     }
@@ -1175,6 +1189,21 @@ mod tests {
         assert!(!s.is_stand_in());
         s.write_into(&mut config);
         assert_eq!(config.active, 0, "a model the user picked is the one to remember");
+    }
+
+    #[test]
+    fn the_title_names_the_character_and_fits_a_tray_tooltip() {
+        let mut s = state();
+        assert_eq!(s.title(), "hero - animated2d");
+        s.next_model();
+        assert_eq!(s.title(), "villain - animated2d");
+        s.models[1].display_name = "\u{1F600}".repeat(200);
+        assert!(s.title().encode_utf16().count() < 128);
+        s.models[1].display_name = "\0vil\nlain".to_string();
+        assert_eq!(s.title(), "villain - animated2d");
+        s.models[1].display_name.clear();
+        assert_eq!(s.title(), "animated2d");
+        assert_eq!(ViewerState::default().title(), "animated2d");
     }
 
     #[test]

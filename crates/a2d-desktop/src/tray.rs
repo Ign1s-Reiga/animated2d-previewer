@@ -151,7 +151,7 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("animated2d")
+            .with_tooltip(state.title())
             .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32)?)
             .build()?;
 
