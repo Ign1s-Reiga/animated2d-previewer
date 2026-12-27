@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use crate::{BlendMode, Handover};
+use crate::{BlendMode, Handover, Rgb};
 
 /// How many of each element the model declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -336,12 +336,68 @@ pub struct GluePair {
     pub weight_b: f32,
 }
 
+/// An offset from an element's default form, weighted by one blend-shape
+/// parameter and added to what the element's ordinary keyforms blend to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendShape {
+    pub target: BlendTarget,
+    /// The blend-shape parameter it follows.
+    pub parameter: u32,
+    /// Parameter values, strictly increasing. There is one difference keyform
+    /// per key, and the one at the value 0 is all zero.
+    pub keys: Vec<f32>,
+    /// Where those keyforms start in the target's keyform table (unused for
+    /// [`BlendTarget::Group`], which holds its own).
+    pub keyform_begin: u32,
+    /// Indices into [`CubismIr::blend_limits`]; the smallest value scales the
+    /// shape.
+    pub limits: Vec<u32>,
+}
+
+/// What a [`BlendShape`] is added to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlendTarget {
+    /// Index into [`CubismIr::warp_deformers`].
+    Warp(u32),
+    /// Index into [`CubismIr::rotation_deformers`].
+    Rotation(u32),
+    /// Index into [`CubismIr::drawables`].
+    Drawable(u32),
+    /// Index into [`CubismIr::glues`].
+    Glue(u32),
+    /// The draw order of the part that opens `group` in
+    /// [`CubismIr::draw_groups`], one difference per key.
+    Group { group: u32, draw_orders: Vec<f32> },
+}
+
+/// How far a blend shape may act, by the value of another parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendLimit {
+    pub parameter: u32,
+    /// `(parameter value, weight)`, values strictly increasing; linear between
+    /// them and held beyond the ends.
+    pub points: Vec<(f32, f32)>,
+}
+
+/// The multiply and screen colour of one keyform (or, for a blend-shape
+/// keyform, the differences). The `Default` is the zero difference.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct KeyformColor {
+    pub multiply: Rgb,
+    pub screen: Rgb,
+}
+
+impl KeyformColor {
+    /// The colours that change nothing: multiply white, screen black.
+    pub const NEUTRAL: KeyformColor = KeyformColor { multiply: Rgb::WHITE, screen: Rgb::BLACK };
+}
+
 /// The keyform coordinate pool.
 ///
-/// Warp deformer keyforms come first, then drawable keyforms, each element's
-/// keyforms contiguous and each keyform padded as above. Only the warp offsets
-/// are stored in the file; the drawable ones follow the same rule and are
-/// derived here.
+/// Warp deformer keyforms come first, then drawable keyforms, then those of
+/// blend shapes on warps and on drawables, each element's keyforms contiguous
+/// and each keyform padded as above. The offset lists are in keyform order, so
+/// they are not increasing across the blend shapes' keyforms.
 ///
 /// # These are not world coordinates
 ///
@@ -444,6 +500,16 @@ pub struct CubismIr {
     pub warp_keyform_opacities: Vec<f32>,
     /// Draw order of each drawable keyform, in the same order.
     pub drawable_keyform_draw_orders: Vec<f32>,
+    /// Blend shapes; empty when the source has none (or predates format 16).
+    pub blend_shapes: Vec<BlendShape>,
+    pub blend_limits: Vec<BlendLimit>,
+    /// Colour of each warp keyform, parallel to [`Keyforms::warp_offsets`].
+    /// Empty when none of them changes anything, as are the two below.
+    pub warp_keyform_colors: Vec<KeyformColor>,
+    /// Parallel to [`CubismIr::rotation_keyforms`].
+    pub rotation_keyform_colors: Vec<KeyformColor>,
+    /// Parallel to [`Keyforms::drawable_offsets`].
+    pub drawable_keyform_colors: Vec<KeyformColor>,
     /// The model's own motions. Empty when the source supplied none.
     pub motions: Vec<Motion>,
     /// Secondary motion (hair, cloth, ornaments) driven by the parameters.
@@ -1011,6 +1077,70 @@ impl CubismIr {
             }
         }
         (reached != groups).then(|| format!("{} groups are not reached from the root", groups - reached))
+    }
+
+    /// Why the blend shapes and keyform colours cannot be used, if they cannot.
+    pub fn blend_shape_problem(&self) -> Option<String> {
+        let parameters = self.parameters.len();
+        let increasing = |values: Vec<f32>| {
+            !values.is_empty() && values.iter().all(|v| v.is_finite()) && { values.windows(2).all(|w| w[0] < w[1]) }
+        };
+        for (i, limit) in self.blend_limits.iter().enumerate() {
+            if limit.parameter as usize >= parameters {
+                return Some(format!("blend limit {i} names parameter {} of {parameters}", limit.parameter));
+            }
+            if !increasing(limit.points.iter().map(|p| p.0).collect()) || limit.points.iter().any(|p| !p.1.is_finite())
+            {
+                return Some(format!("blend limit {i} needs finite points with increasing values"));
+            }
+        }
+        for (i, shape) in self.blend_shapes.iter().enumerate() {
+            if shape.parameter as usize >= parameters {
+                return Some(format!("blend shape {i} names parameter {} of {parameters}", shape.parameter));
+            }
+            if !increasing(shape.keys.clone()) {
+                return Some(format!("blend shape {i} needs finite, increasing keys"));
+            }
+            if let Some(bad) = shape.limits.iter().find(|l| **l as usize >= self.blend_limits.len()) {
+                return Some(format!("blend shape {i} names limit {bad} of {}", self.blend_limits.len()));
+            }
+            let (target, elements, table) = match &shape.target {
+                BlendTarget::Warp(t) => (*t, self.warp_deformers.len(), self.keyforms.warp_offsets.len()),
+                BlendTarget::Rotation(t) => (*t, self.rotation_deformers.len(), self.rotation_keyforms.len()),
+                BlendTarget::Drawable(t) => (*t, self.drawables.len(), self.keyforms.drawable_offsets.len()),
+                BlendTarget::Glue(t) => (*t, self.glues.len(), self.glue_intensities.len()),
+                BlendTarget::Group { group, draw_orders } => {
+                    if draw_orders.len() != shape.keys.len() || draw_orders.iter().any(|v| !v.is_finite()) {
+                        return Some(format!("blend shape {i} needs one finite draw order per key"));
+                    }
+                    // Group 0 is the root, which no part opens.
+                    if *group == 0 || *group as usize >= self.draw_groups.len() {
+                        return Some(format!("blend shape {i} names group {group} of {}", self.draw_groups.len()));
+                    }
+                    continue;
+                }
+            };
+            if target as usize >= elements {
+                return Some(format!("blend shape {i} names target {target} of {elements}"));
+            }
+            if shape.keyform_begin as usize + shape.keys.len() > table {
+                return Some(format!("blend shape {i} has keyforms past the {table} stored"));
+            }
+        }
+        for (what, colors, keyforms) in [
+            ("warp", &self.warp_keyform_colors, self.keyforms.warp_offsets.len()),
+            ("rotation", &self.rotation_keyform_colors, self.rotation_keyforms.len()),
+            ("drawable", &self.drawable_keyform_colors, self.keyforms.drawable_offsets.len()),
+        ] {
+            if !colors.is_empty() && colors.len() != keyforms {
+                return Some(format!("{} {what} keyform colours for {keyforms} {what} keyforms", colors.len()));
+            }
+            let finite = |c: Rgb| c.r.is_finite() && c.g.is_finite() && c.b.is_finite();
+            if colors.iter().any(|c| !finite(c.multiply) || !finite(c.screen)) {
+                return Some(format!("a {what} keyform colour is not finite"));
+            }
+        }
+        None
     }
 
     /// A parameter by identifier.

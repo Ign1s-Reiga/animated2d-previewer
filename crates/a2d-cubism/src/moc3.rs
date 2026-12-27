@@ -74,12 +74,13 @@
 //! Every section is an array addressed by offset, and sections are padded, so a
 //! section's size is only an upper bound on the bytes it uses.
 
-use a2d_core::DecodeError;
+use a2d_core::{DecodeError, Rgb};
 
 // The model's own types live in `a2d-core`, because a package stores them and
 // `a2d-pack` may not depend on a format crate. Re-exported rather than moved
 // out of reach: `a2d_cubism::Drawable` is where a reader of this crate expects
 // to find them.
+pub use a2d_core::ir::cubism::{BlendLimit, BlendShape, BlendTarget, KeyformColor};
 pub use a2d_core::ir::cubism::{
     Canvas, Counts, CubismIr, Deformer, DeformerKind, Drawable, KeyformBinding, Keyforms, Parameter, ParameterBinding,
     RotationDeformer, RotationKeyform, WarpDeformer,
@@ -273,17 +274,67 @@ mod section {
     ///
     /// Identified like [`DRAWABLE_KEYFORM_OPACITY`]: one float per warp
     /// keyform (the count is the number of warp keyforms, and the room before
-    /// the next section holds exactly that many after padding), every value
-    /// inside `[0, 1]`, two or three distinct values per model with a few
+    /// the next section holds exactly that many after padding), in the models it
+    /// was identified on every value inside `[0, 1]` (other real files hold a
+    /// few strays outside it), two or three distinct values per model with a few
     /// hundred zeros. It is the warp counterpart of
     /// [`ROTATION_KEYFORM_OPACITY`].
     pub const WARP_KEYFORM_OPACITY: usize = 59;
 
-    /// Where each *warp* keyform's coordinates begin, in floats. Drawable
-    /// keyforms are not listed; they follow the same rule after the warps.
+    /// Where each *warp* keyform's coordinates begin, in floats. The drawable
+    /// ones, listed by section 70, follow the same rule after the warps.
     pub const KEYFORM_POSITION_OFFSETS: usize = 60;
     /// Every keyform's vertex coordinates, end to end.
     pub const KEYFORM_POSITIONS: usize = 71;
+    /// Where each *drawable* keyform's coordinates begin, in floats.
+    pub const DRAWABLE_KEYFORM_POSITION_OFFSETS: usize = 70;
+
+    // Keyform colours and blend shapes, from version 4. Sections 101 to 104
+    // (a warp flag, eight zero bytes per parameter and each parameter's key
+    // range), 114 (parameter kind) and 119 (index of the base key) are not
+    // needed to pose a model.
+    /// Version 4: per warp, rotation and drawable, the colour of its first
+    /// keyform; the rest follow one by one.
+    pub const WARP_COLOR_BEGIN: usize = 105;
+    pub const ROTATION_COLOR_BEGIN: usize = 106;
+    pub const DRAWABLE_COLOR_BEGIN: usize = 107;
+    /// The colour tables, one section per channel: red, green, blue.
+    pub const MULTIPLY_COLORS: usize = 108;
+    pub const SCREEN_COLORS: usize = 111;
+    /// Per parameter, the range of blend-parameter bindings it owns.
+    pub const PARAMETER_BLEND_BEGIN: usize = 115;
+    pub const PARAMETER_BLEND_COUNT: usize = 116;
+    /// Per blend-parameter binding, its range in [`PARAMETER_KEYS`].
+    pub const BLEND_KEY_BEGIN: usize = 117;
+    pub const BLEND_KEY_COUNT: usize = 118;
+    /// Per blend-shape binding: the blend-parameter binding it follows, its
+    /// keyforms in the target kind's tables, and its range of limit references.
+    pub const BLEND_SHAPE_PARAMETER_BINDING: usize = 120;
+    pub const BLEND_SHAPE_KEYFORM_BEGIN: usize = 121;
+    pub const BLEND_SHAPE_KEYFORM_COUNT: usize = 122;
+    pub const BLEND_SHAPE_LIMIT_BEGIN: usize = 123;
+    pub const BLEND_SHAPE_LIMIT_COUNT: usize = 124;
+    /// The first of three sections per kind of target: the target, and its
+    /// range of blend-shape bindings (begin, count).
+    pub const BLEND_WARPS: usize = 125;
+    pub const BLEND_DRAWABLES: usize = 128;
+    /// Indices of limits.
+    pub const BLEND_LIMIT_REFS: usize = 131;
+    /// Per limit: the parameter that drives it and its range of points.
+    pub const LIMIT_PARAMETER: usize = 132;
+    pub const LIMIT_POINT_BEGIN: usize = 133;
+    pub const LIMIT_POINT_COUNT: usize = 134;
+    pub const LIMIT_POINT_VALUES: usize = 135;
+    pub const LIMIT_POINT_WEIGHTS: usize = 136;
+    /// Version 5: per keyform, the index of its multiply colour, followed by
+    /// the section of screen colour indices.
+    pub const WARP_COLOR_INDICES: usize = 137;
+    pub const ROTATION_COLOR_INDICES: usize = 139;
+    pub const DRAWABLE_COLOR_INDICES: usize = 141;
+    /// Version 5 targets, laid out like [`BLEND_WARPS`].
+    pub const BLEND_PARTS: usize = 143;
+    pub const BLEND_ROTATIONS: usize = 146;
+    pub const BLEND_GLUES: usize = 149;
 }
 
 /// Index into the count table.
@@ -317,6 +368,20 @@ mod count {
     pub const DRAWABLE_MASKS: usize = 17;
     pub const UV_FLOATS: usize = 15;
     pub const INDICES: usize = 16;
+    // Version 4 and later; earlier files hold padding or garbage here.
+    pub const MULTIPLY_COLORS: usize = 23;
+    pub const SCREEN_COLORS: usize = 24;
+    pub const BLEND_PARAMETER_BINDINGS: usize = 25;
+    pub const BLEND_SHAPE_BINDINGS: usize = 26;
+    pub const BLEND_WARPS: usize = 27;
+    pub const BLEND_DRAWABLES: usize = 28;
+    pub const BLEND_LIMIT_REFS: usize = 29;
+    pub const LIMITS: usize = 30;
+    pub const LIMIT_POINTS: usize = 31;
+    // Version 5 and later.
+    pub const BLEND_PARTS: usize = 32;
+    pub const BLEND_ROTATIONS: usize = 33;
+    pub const BLEND_GLUES: usize = 34;
 }
 
 /// Coordinates are stored padded to a multiple of eight points.
@@ -376,7 +441,7 @@ impl Moc3 {
     /// Later versions append sections rather than reorder them, so they are
     /// attempted; the per-section validation below is what catches it if that
     /// assumption ever fails.
-    pub const VERIFIED_VERSION: u8 = 2;
+    pub const VERIFIED_VERSION: u8 = 5;
 
     pub fn parse(bytes: &[u8]) -> Result<Moc3, DecodeError> {
         if bytes.len() < 0x40 {
@@ -450,10 +515,43 @@ impl Moc3 {
             }
         }
         check_keyform_grids(&keyform_bindings, &parameter_bindings, &warp_deformers, &rotation_deformers, &drawables)?;
-        let keyforms = read_keyforms(bytes, &sections, &warp_deformers, &drawables)?;
+        let (mut blend_shapes, blend_limits) =
+            if version >= 4 { read_blend_shapes(bytes, &sections, &counts, version)? } else { Default::default() };
+        // Each element's own keyforms come first in its kind's tables; those of
+        // blend shapes fill the rest.
+        let warp_ranges: Vec<_> = warp_deformers.iter().map(|w| (w.keyform_begin, w.keyform_count)).collect();
+        let rotation_ranges: Vec<_> = rotation_deformers.iter().map(|r| (r.keyform_begin, r.keyform_count)).collect();
+        let drawable_ranges: Vec<_> = drawables.iter().map(|d| (d.keyform_begin, d.keyform_count)).collect();
+        let (warp_kind, rotation_kind, drawable_kind) =
+            (BlendTarget::Warp(0), BlendTarget::Rotation(0), BlendTarget::Drawable(0));
+        for (what, kind, ranges, slot) in [
+            ("warp deformers", &warp_kind, &warp_ranges, count::WARP_KEYFORMS),
+            ("rotation deformers", &rotation_kind, &rotation_ranges, count::ROTATION_KEYFORMS),
+            ("drawables", &drawable_kind, &drawable_ranges, count::DRAWABLE_KEYFORMS),
+        ] {
+            if !ranges.is_empty() {
+                check_keyform_total(bytes, &sections, what, slot, ranges, &blend_shapes, kind)?;
+            }
+        }
+        let keyforms = read_keyforms(bytes, &sections, &warp_deformers, &drawables, &blend_shapes)?;
         let (glues, glue_intensities) =
-            read_glues(bytes, &sections, &counts, &drawables, &keyform_bindings, &parameter_bindings)?;
-        let (draw_order, draw_groups) = read_draw_order(bytes, &sections, &counts, drawables.len(), &mut notes)?;
+            read_glues(bytes, &sections, &counts, &drawables, &keyform_bindings, &parameter_bindings, &blend_shapes)?;
+        let [warp_keyform_colors, rotation_keyform_colors, drawable_keyform_colors] = if version >= 4 {
+            read_keyform_colors(
+                bytes,
+                &sections,
+                version,
+                [
+                    (&warp_ranges, keyforms.warp_offsets.len()),
+                    (&rotation_ranges, rotation_keyforms.len()),
+                    (&drawable_ranges, keyforms.drawable_offsets.len()),
+                ],
+            )?
+        } else {
+            Default::default()
+        };
+        let (draw_order, draw_groups, part_groups) =
+            read_draw_order(bytes, &sections, &counts, drawables.len(), &mut notes)?;
 
         // A model that predates these sections, or one whose layout moved them,
         // is read without them rather than refused: a drawn model missing its
@@ -534,6 +632,11 @@ impl Moc3 {
                 drawable_keyform_opacities,
                 warp_keyform_opacities,
                 drawable_keyform_draw_orders,
+                blend_shapes: Vec::new(),
+                blend_limits,
+                warp_keyform_colors,
+                rotation_keyform_colors,
+                drawable_keyform_colors,
                 // A MOC3 holds no motions; they live in separate files.
                 motions: Vec::new(),
                 // Nor physics, which is a separate file in the editor's export.
@@ -566,6 +669,34 @@ impl Moc3 {
                 "draw-order groups of an unsupported shape ({problem}); parts are ignored and drawables are painted \
                  by their own draw order, ties broken by their order in the object list"
             ));
+        }
+        // A part matters only through the draw-order group it opens; until here
+        // a part's blend shape names the part where its group goes.
+        let opened = !moc.model.draw_groups.is_empty();
+        let mut ungrouped = 0usize;
+        let mut group_of = std::collections::BTreeMap::new();
+        for (part, group) in &part_groups {
+            group_of.entry(*part).or_insert(*group);
+        }
+        blend_shapes.retain_mut(|shape| {
+            let BlendTarget::Group { group, .. } = &mut shape.target else { return true };
+            match group_of.get(group).filter(|_| opened) {
+                Some(g) => *group = *g,
+                None => {
+                    ungrouped += 1;
+                    return false;
+                }
+            }
+            true
+        });
+        if ungrouped > 0 {
+            moc.notes.push(format!(
+                "{ungrouped} blend shape(s) on parts that open no draw-order group are ignored; they would change nothing"
+            ));
+        }
+        moc.model.blend_shapes = blend_shapes;
+        if let Some(problem) = moc.model.blend_shape_problem() {
+            return Err(DecodeError::corrupt(problem));
         }
         Ok(moc)
     }
@@ -954,12 +1085,6 @@ fn read_drawables(
         }
         expect += d.keyform_count as u64;
     }
-    let declared = counts_at(bytes, sections, count::DRAWABLE_KEYFORMS)? as u64;
-    if expect != declared {
-        return Err(DecodeError::corrupt(format!(
-            "the drawables account for {expect} keyforms, but the count table declares {declared}"
-        )));
-    }
     Ok(out)
 }
 
@@ -994,11 +1119,12 @@ fn read_parameter_bindings(
     for p in 0..parameters {
         let begin = u32_at(bytes, owner_begin_at + p * 4)?;
         let n = u32_at(bytes, owner_count_at + p * 4)?;
-        if begin == u32::MAX {
-            if n != 0 {
-                return Err(DecodeError::corrupt(format!("parameter {p} drives nothing but declares {n} bindings")));
-            }
+        // A blend-shape parameter has no binding here and states a begin of 0.
+        if n == 0 {
             continue;
+        }
+        if begin == u32::MAX {
+            return Err(DecodeError::corrupt(format!("parameter {p} drives nothing but declares {n} bindings")));
         }
         if begin as u64 != expect {
             return Err(DecodeError::corrupt(format!(
@@ -1155,11 +1281,6 @@ fn read_rotation_deformers(
             base_angle: base_angle.get(i).copied().filter(|a| a.is_finite()).unwrap_or(0.0),
         });
     }
-    if expect != keyform_count as u64 {
-        return Err(DecodeError::corrupt(format!(
-            "the rotation deformers account for {expect} keyforms, but the count table declares {keyform_count}"
-        )));
-    }
 
     let floats = |index: usize, what: &str| -> Result<Vec<f32>, DecodeError> {
         let at = section_offset(sections, index, what)?;
@@ -1181,7 +1302,8 @@ fn read_rotation_deformers(
         .collect();
     // One real file has no origin on a keyform nothing is drawn at. It takes
     // the first one the same deformer has, rather than (0, 0), so a piece fading
-    // towards it stays near where it is drawn.
+    // towards it stays near where it is drawn. Only ordinary keyforms: a blend
+    // shape's hold differences, where an opacity of 0 does not mean transparent.
     let placed = |k: &RotationKeyform| k.origin.0.is_finite() && k.origin.1.is_finite();
     let mut replaced = 0usize;
     for d in &deformers {
@@ -1336,7 +1458,6 @@ fn read_warp_deformers(
     let div_a = u32s(section::WARP_DIVISIONS_A, "warp division")?;
     let div_b = u32s(section::WARP_DIVISIONS_B, "warp division")?;
 
-    let total = counts_at(bytes, sections, count::WARP_KEYFORMS)?;
     let mut expect = 0u64;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -1365,27 +1486,24 @@ fn read_warp_deformers(
             keyform_binding: binding[i],
         });
     }
-    if expect != total as u64 {
-        return Err(DecodeError::corrupt(format!(
-            "the warp deformers account for {expect} keyforms, but the count table declares {total}"
-        )));
-    }
     Ok(out)
 }
 
 /// Reads the keyform pool and divides it between warps and drawables.
 ///
-/// The file stores offsets only for the warp keyforms. That they are reproduced
-/// exactly by walking `padded_points * 2` per keyform is what establishes both
-/// the padding rule and the ordering — and once the warps are placed, the
-/// drawables follow by the same rule and must end precisely on the declared
-/// total. Nothing here is fitted; either every offset agrees or the read is
-/// wrong and says so.
+/// The pool holds the warps' own keyforms, then the drawables', then those of
+/// blend shapes on warps and on drawables. Section 60 states every warp offset
+/// and section 70 every drawable one. That they are reproduced exactly by
+/// walking `padded_points * 2` per keyform is what establishes both the padding
+/// rule and the ordering, and the walk must end precisely on the declared total.
+/// Nothing here is fitted; either every offset agrees or the read is wrong and
+/// says so.
 fn read_keyforms(
     bytes: &[u8],
     sections: &[u32],
     warps: &[WarpDeformer],
     drawables: &[Drawable],
+    blend_shapes: &[BlendShape],
 ) -> Result<Keyforms, DecodeError> {
     let float_count =
         checked_count(counts_at(bytes, sections, count::KEYFORM_POSITION_FLOATS)?, 4, bytes, "keyform coordinate")?;
@@ -1399,37 +1517,75 @@ fn read_keyforms(
     }
 
     let offsets_at = section_offset(sections, section::KEYFORM_POSITION_OFFSETS, "keyform offset")?;
+    // Every real file has it; only fixtures lack it, and the walk alone places
+    // their drawables.
+    let drawable_offsets_at =
+        section_offset(sections, section::DRAWABLE_KEYFORM_POSITION_OFFSETS, "drawable keyform offset").ok();
+    let place = |out: &mut Vec<u32>,
+                 stored_at: Option<usize>,
+                 what: &str,
+                 points: usize,
+                 keyforms: usize,
+                 at: &mut u64|
+     -> Result<(), DecodeError> {
+        let stride = padded_points(points as u32) * 2;
+        for _ in 0..keyforms {
+            let index = out.len();
+            if let Some(stored_at) = stored_at {
+                let stored = u32_at(bytes, stored_at + index * 4)? as u64;
+                if stored != *at {
+                    return Err(DecodeError::corrupt(format!(
+                        "{what} keyform {index} is stored at float {stored} but the layout puts it at {at};                          the keyform pool is not arranged the way this version arranges it"
+                    )));
+                }
+            }
+            out.push(*at as u32);
+            *at += stride;
+        }
+        Ok(())
+    };
+    // Blend shapes on one kind of target, in the order of their keyforms.
+    let blended = |pick: fn(&BlendTarget) -> Option<u32>| {
+        let mut out: Vec<(u32, usize, usize)> = blend_shapes
+            .iter()
+            .filter_map(|s| pick(&s.target).map(|t| (s.keyform_begin, t as usize, s.keys.len())))
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let blended_warps = blended(|t| match t {
+        BlendTarget::Warp(i) => Some(*i),
+        _ => None,
+    });
+    let blended_drawables = blended(|t| match t {
+        BlendTarget::Drawable(i) => Some(*i),
+        _ => None,
+    });
+
     let mut warp_offsets = Vec::with_capacity(warp_keyforms);
+    let mut drawable_offsets = Vec::with_capacity(drawable_keyforms);
     let mut at = 0u64;
     for warp in warps {
-        let stride = padded_points(warp.point_count) * 2;
-        for k in 0..warp.keyform_count as usize {
-            let index = warp.keyform_begin as usize + k;
-            let stored = u32_at(bytes, offsets_at + index * 4)? as u64;
-            if stored != at {
-                return Err(DecodeError::corrupt(format!(
-                    "warp keyform {index} is stored at float {stored} but the layout puts it at {at};                      the keyform pool is not arranged the way this version arranges it"
-                )));
-            }
-            warp_offsets.push(at as u32);
-            at += stride;
-        }
+        let points = warp.point_count as usize;
+        place(&mut warp_offsets, Some(offsets_at), "warp", points, warp.keyform_count as usize, &mut at)?;
+    }
+    for drawable in drawables {
+        let (points, keyforms) = (drawable.vertex_count(), drawable.keyform_count as usize);
+        place(&mut drawable_offsets, drawable_offsets_at, "drawable", points, keyforms, &mut at)?;
+    }
+    for (_, target, keyforms) in blended_warps {
+        let points = warps.get(target).map_or(0, |w| w.point_count as usize);
+        place(&mut warp_offsets, Some(offsets_at), "warp", points, keyforms, &mut at)?;
+    }
+    for (_, target, keyforms) in blended_drawables {
+        let points = drawables.get(target).map_or(0, Drawable::vertex_count);
+        place(&mut drawable_offsets, drawable_offsets_at, "drawable", points, keyforms, &mut at)?;
     }
     if warp_offsets.len() != warp_keyforms {
         return Err(DecodeError::corrupt(format!(
             "the warp deformers own {} keyforms but the count table declares {warp_keyforms}",
             warp_offsets.len()
         )));
-    }
-
-    // Drawable keyforms are not listed; they continue where the warps stopped.
-    let mut drawable_offsets = Vec::with_capacity(drawable_keyforms);
-    for drawable in drawables {
-        let stride = padded_points(drawable.vertex_count() as u32) * 2;
-        for _ in 0..drawable.keyform_count {
-            drawable_offsets.push(at as u32);
-            at += stride;
-        }
     }
     if drawable_offsets.len() != drawable_keyforms {
         return Err(DecodeError::corrupt(format!(
@@ -1451,6 +1607,263 @@ fn read_keyforms(
     Ok(Keyforms { positions, warp_offsets, drawable_offsets })
 }
 
+/// The elements' own keyform ranges (which each start where the one before
+/// ends), followed by those of the blend shapes on that kind of target, must
+/// cover exactly what the count table declares.
+fn check_keyform_total(
+    bytes: &[u8],
+    sections: &[u32],
+    what: &str,
+    slot: usize,
+    elements: &[(u32, u32)],
+    blend_shapes: &[BlendShape],
+    kind: &BlendTarget,
+) -> Result<(), DecodeError> {
+    let total = u64::from(counts_at(bytes, sections, slot)?);
+    let mut blended: Vec<(u64, u64)> = blend_shapes
+        .iter()
+        .filter(|s| std::mem::discriminant(&s.target) == std::mem::discriminant(kind))
+        .map(|s| (u64::from(s.keyform_begin), s.keys.len() as u64))
+        .collect();
+    blended.sort_unstable();
+    let mut at: u64 = elements.iter().map(|e| u64::from(e.1)).sum();
+    for (begin, keyforms) in blended {
+        if begin != at {
+            return Err(DecodeError::corrupt(format!(
+                "a blend shape of the {what} claims keyforms from {begin} where {at} was expected"
+            )));
+        }
+        at += keyforms;
+    }
+    if at != total {
+        return Err(DecodeError::corrupt(format!(
+            "the {what} account for {at} keyforms, but the count table declares {total}"
+        )));
+    }
+    Ok(())
+}
+
+fn read_u32s(bytes: &[u8], sections: &[u32], index: usize, n: usize, what: &str) -> Result<Vec<u32>, DecodeError> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let at = section_offset(sections, index, what)?;
+    (0..n).map(|i| u32_at(bytes, at + i * 4)).collect()
+}
+
+/// `begin..begin + n` as indices, when all of it lies below `len`.
+fn range_in(begin: u32, n: u32, len: usize, what: &str) -> Result<std::ops::Range<usize>, DecodeError> {
+    let end = u64::from(begin) + u64::from(n);
+    if end > len as u64 {
+        return Err(DecodeError::corrupt(format!("{what} {begin}+{n} reaches past the {len} there are")));
+    }
+    Ok(begin as usize..end as usize)
+}
+
+/// Reads the blend shapes and their limits of a version 4 or later file.
+///
+/// A shape on a part comes back as [`BlendTarget::Group`] naming the *part*;
+/// the caller turns that into the group the part opens.
+fn read_blend_shapes(
+    bytes: &[u8],
+    sections: &[u32],
+    counts: &Counts,
+    version: u8,
+) -> Result<(Vec<BlendShape>, Vec<BlendLimit>), DecodeError> {
+    let total = |slot: usize, what: &str| checked_count(counts_at(bytes, sections, slot)?, 4, bytes, what);
+    let column = |index: usize, n: usize, what: &str| read_u32s(bytes, sections, index, n, what);
+    let parameters = counts.parameters as usize;
+
+    // Which parameter owns each blend-parameter binding, and its keys.
+    let bindings = total(count::BLEND_PARAMETER_BINDINGS, "blend parameter binding")?;
+    let begin = column(section::PARAMETER_BLEND_BEGIN, parameters, "parameter blend binding")?;
+    let size = column(section::PARAMETER_BLEND_COUNT, parameters, "parameter blend binding")?;
+    let mut owner: Vec<Option<u32>> = vec![None; bindings];
+    for (p, (begin, size)) in begin.into_iter().zip(size).enumerate() {
+        if size == 0 {
+            continue;
+        }
+        for b in range_in(begin, size, bindings, "a parameter's blend bindings")? {
+            if owner[b].replace(p as u32).is_some() {
+                return Err(DecodeError::corrupt(format!("blend parameter binding {b} has two owners")));
+            }
+        }
+    }
+    let key_total = total(count::PARAMETER_KEYS, "parameter key")?;
+    let key_begin = column(section::BLEND_KEY_BEGIN, bindings, "blend key")?;
+    let key_count = column(section::BLEND_KEY_COUNT, bindings, "blend key")?;
+
+    // Ranges may overlap, so what they copy is bounded as a whole.
+    let mut copied = 0usize;
+    let mut charge = |n: usize| {
+        copied = copied.saturating_add(n);
+        if copied > bytes.len() / 4 {
+            return Err(DecodeError::corrupt("the blend shape tables name more entries than the file holds"));
+        }
+        Ok(())
+    };
+    let floats = |index: usize, range: std::ops::Range<usize>, what: &str| -> Result<Vec<f32>, DecodeError> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let at = section_offset(sections, index, what)?;
+        range.map(|i| f32_at(bytes, at + i * 4)).collect()
+    };
+
+    let limit_count = total(count::LIMITS, "blend limit")?;
+    let point_total = total(count::LIMIT_POINTS, "blend limit point")?;
+    let limit_parameter = column(section::LIMIT_PARAMETER, limit_count, "blend limit parameter")?;
+    let point_begin = column(section::LIMIT_POINT_BEGIN, limit_count, "blend limit point")?;
+    let point_count = column(section::LIMIT_POINT_COUNT, limit_count, "blend limit point")?;
+    let mut limits = Vec::with_capacity(limit_count);
+    for i in 0..limit_count {
+        let points = range_in(point_begin[i], point_count[i], point_total, "a blend limit's points")?;
+        charge(points.len())?;
+        let values = floats(section::LIMIT_POINT_VALUES, points.clone(), "blend limit value")?;
+        let weights = floats(section::LIMIT_POINT_WEIGHTS, points, "blend limit weight")?;
+        limits.push(BlendLimit { parameter: limit_parameter[i], points: values.into_iter().zip(weights).collect() });
+    }
+
+    let shapes = total(count::BLEND_SHAPE_BINDINGS, "blend shape binding")?;
+    let binding = column(section::BLEND_SHAPE_PARAMETER_BINDING, shapes, "blend shape binding")?;
+    let keyform_begin = column(section::BLEND_SHAPE_KEYFORM_BEGIN, shapes, "blend shape keyform")?;
+    let keyform_count = column(section::BLEND_SHAPE_KEYFORM_COUNT, shapes, "blend shape keyform")?;
+    let limit_begin = column(section::BLEND_SHAPE_LIMIT_BEGIN, shapes, "blend shape limit")?;
+    let limit_size = column(section::BLEND_SHAPE_LIMIT_COUNT, shapes, "blend shape limit")?;
+    let ref_total = total(count::BLEND_LIMIT_REFS, "blend limit reference")?;
+    let refs = column(section::BLEND_LIMIT_REFS, ref_total, "blend limit reference")?;
+
+    type Target = fn(u32) -> BlendTarget;
+    let mut kinds: Vec<(&str, usize, usize, u32, Target)> = vec![
+        ("warp", count::BLEND_WARPS, section::BLEND_WARPS, counts.warp_deformers, BlendTarget::Warp),
+        ("drawable", count::BLEND_DRAWABLES, section::BLEND_DRAWABLES, counts.drawables, BlendTarget::Drawable),
+    ];
+    if version >= 5 {
+        let part: Target = |group| BlendTarget::Group { group, draw_orders: Vec::new() };
+        kinds.extend([
+            ("part", count::BLEND_PARTS, section::BLEND_PARTS, counts.parts, part),
+            (
+                "rotation",
+                count::BLEND_ROTATIONS,
+                section::BLEND_ROTATIONS,
+                counts.rotation_deformers,
+                BlendTarget::Rotation as Target,
+            ),
+            ("glue", count::BLEND_GLUES, section::BLEND_GLUES, counts.glues, BlendTarget::Glue as Target),
+        ]);
+    }
+
+    let mut claimed = vec![false; shapes];
+    let mut out = Vec::new();
+    for (what, slot, first, elements, make) in kinds {
+        let n = total(slot, "blended element")?;
+        let target = column(first, n, "blend shape target")?;
+        let begin = column(first + 1, n, "blend shape target")?;
+        let size = column(first + 2, n, "blend shape target")?;
+        for i in 0..n {
+            if target[i] >= elements {
+                return Err(DecodeError::corrupt(format!("a blend shape names {what} {} of {elements}", target[i])));
+            }
+            for s in range_in(begin[i], size[i], shapes, "a target's blend shapes")? {
+                if std::mem::replace(&mut claimed[s], true) {
+                    return Err(DecodeError::corrupt(format!("blend shape binding {s} has two targets")));
+                }
+                let b = binding[s] as usize;
+                let Some(&Some(parameter)) = owner.get(b) else {
+                    return Err(DecodeError::corrupt(format!("blend shape binding {s} follows no parameter")));
+                };
+                let range = range_in(key_begin[b], key_count[b], key_total, "a blend binding's keys")?;
+                if range.len() != keyform_count[s] as usize {
+                    return Err(DecodeError::corrupt(format!(
+                        "blend shape binding {s} has {} keyforms for {} keys",
+                        keyform_count[s],
+                        range.len()
+                    )));
+                }
+                charge(range.len())?;
+                let keys = floats(section::PARAMETER_KEYS, range, "blend key")?;
+                let named = range_in(limit_begin[s], limit_size[s], refs.len(), "a blend shape's limits")?;
+                charge(named.len())?;
+                let mut target = make(target[i]);
+                let mut keyform_begin = keyform_begin[s];
+                if let BlendTarget::Group { draw_orders, .. } = &mut target {
+                    let parts = total(count::PART_KEYFORMS, "part keyform")?;
+                    let range = range_in(keyform_begin, keyform_count[s], parts, "a blended part's keyforms")?;
+                    *draw_orders = floats(section::PART_DRAW_ORDER, range, "part draw order")?;
+                    keyform_begin = 0;
+                }
+                out.push(BlendShape { target, parameter, keys, keyform_begin, limits: refs[named].to_vec() });
+            }
+        }
+    }
+    if let Some(s) = claimed.iter().position(|c| !c) {
+        return Err(DecodeError::corrupt(format!("blend shape binding {s} has no target")));
+    }
+    Ok((out, limits))
+}
+
+/// Reads the colours of the warp, rotation and drawable keyforms of a version 4
+/// or later file, in that order. `kinds` holds each kind's own keyform ranges
+/// and how many keyforms it has in all.
+fn read_keyform_colors(
+    bytes: &[u8],
+    sections: &[u32],
+    version: u8,
+    kinds: [(&[(u32, u32)], usize); 3],
+) -> Result<[Vec<KeyformColor>; 3], DecodeError> {
+    let palette = |slot: usize, first: usize, what: &str| -> Result<Vec<Rgb>, DecodeError> {
+        let n = checked_count(counts_at(bytes, sections, slot)?, 4, bytes, what)? as u32;
+        let channel = |i: usize| read_floats(bytes, sections, first + i, n, what);
+        let (r, g, b) = (channel(0)?, channel(1)?, channel(2)?);
+        Ok((0..n as usize).map(|i| Rgb::new(r[i], g[i], b[i])).collect())
+    };
+    let multiply = palette(count::MULTIPLY_COLORS, section::MULTIPLY_COLORS, "multiply colour")?;
+    let screen = palette(count::SCREEN_COLORS, section::SCREEN_COLORS, "screen colour")?;
+    let pick = |table: &[Rgb], index: u32| {
+        table
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| DecodeError::corrupt(format!("a keyform names colour {index} of {}", table.len())))
+    };
+
+    let sections_of = [
+        (section::WARP_COLOR_BEGIN, section::WARP_COLOR_INDICES),
+        (section::ROTATION_COLOR_BEGIN, section::ROTATION_COLOR_INDICES),
+        (section::DRAWABLE_COLOR_BEGIN, section::DRAWABLE_COLOR_INDICES),
+    ];
+    let mut out: [Vec<KeyformColor>; 3] = Default::default();
+    for ((out, (elements, total)), (begins, indices)) in out.iter_mut().zip(kinds).zip(sections_of) {
+        let own: usize = elements.iter().map(|e| e.1 as usize).sum();
+        let mut colors = vec![KeyformColor::NEUTRAL; own];
+        colors.resize(total, KeyformColor::default());
+        if version >= 5 {
+            let m = read_u32s(bytes, sections, indices, total, "keyform colour index")?;
+            let s = read_u32s(bytes, sections, indices + 1, total, "keyform colour index")?;
+            for ((color, m), s) in colors.iter_mut().zip(m).zip(s) {
+                *color = KeyformColor { multiply: pick(&multiply, m)?, screen: pick(&screen, s)? };
+            }
+        } else {
+            // Blend-shape keyforms have none here; their colours never differ.
+            let begin = read_u32s(bytes, sections, begins, elements.len(), "keyform colour begin")?;
+            for (&(keyform, n), begin) in elements.iter().zip(begin) {
+                for k in 0..n {
+                    let index = begin.saturating_add(k);
+                    if let Some(color) = colors.get_mut(keyform as usize + k as usize) {
+                        *color = KeyformColor { multiply: pick(&multiply, index)?, screen: pick(&screen, index)? };
+                    }
+                }
+            }
+        }
+        let plain = |(k, c): (usize, &KeyformColor)| {
+            *c == if k < own { KeyformColor::NEUTRAL } else { KeyformColor::default() }
+        };
+        if !colors.iter().enumerate().all(plain) {
+            *out = colors;
+        }
+    }
+    Ok(out)
+}
+
 /// Reads every glue: the vertex pairs it stitches and the keyforms of its
 /// intensity.
 ///
@@ -1469,6 +1882,7 @@ fn read_glues(
     drawables: &[Drawable],
     keyform_bindings: &[KeyformBinding],
     parameter_bindings: &[ParameterBinding],
+    blend_shapes: &[BlendShape],
 ) -> Result<(Vec<Glue>, Vec<f32>), DecodeError> {
     let n = counts.glues as usize;
     if n == 0 {
@@ -1593,11 +2007,9 @@ fn read_glues(
             "the glues account for {expect_entry} pair entries, but the count table declares {entries}"
         )));
     }
-    if expect_keyform != keyform_total as u64 {
-        return Err(DecodeError::corrupt(format!(
-            "the glues account for {expect_keyform} keyforms, but the count table declares {keyform_total}"
-        )));
-    }
+    let ranges: Vec<_> = glues.iter().map(|g| (g.keyform_begin, g.keyform_count)).collect();
+    let kind = BlendTarget::Glue(0);
+    check_keyform_total(bytes, sections, "glues", count::GLUE_KEYFORMS, &ranges, blend_shapes, &kind)?;
 
     let mut intensities = Vec::with_capacity(keyform_total);
     for k in 0..keyform_total {
@@ -1647,10 +2059,10 @@ fn read_draw_order(
     counts: &Counts,
     drawables: usize,
     notes: &mut Vec<String>,
-) -> Result<(Vec<u32>, DrawGroups), DecodeError> {
+) -> Result<(Vec<u32>, DrawGroups, PartGroups), DecodeError> {
     let list_at = section_offset(sections, section::DRAW_OBJECT_INDEX, "draw-order object list")?;
     if drawables == 0 {
-        return Ok((Vec::new(), Ok(Vec::new())));
+        return Ok((Vec::new(), Ok(Vec::new()), Vec::new()));
     }
     let group_sections = [
         section::DRAW_GROUP_OBJECT_BEGIN,
@@ -1719,8 +2131,12 @@ fn read_draw_order(
     // Drawables the list left out go last, in model order.
     order.extend((0..drawables as u32).filter(|i| !seen[*i as usize]));
     let tree = if flat { Ok(Vec::new()) } else { read_draw_groups(bytes, sections, counts, &groups, &objects) };
-    Ok((order, tree))
+    let part_groups = objects.iter().filter(|o| o.0 == 1).map(|o| (o.1, o.2)).collect();
+    Ok((order, tree, part_groups))
 }
+
+/// `(part, group)` for each part that opens a draw-order group.
+type PartGroups = Vec<(u32, u32)>;
 
 /// The draw-order groups of a model that is not flat, or why they cannot be read.
 type DrawGroups = Result<Vec<DrawOrderGroup>, String>;
@@ -1854,6 +2270,32 @@ fn read_floats(bytes: &[u8], sections: &[u32], index: usize, count: u32, what: &
 pub mod testing {
     use super::*;
 
+    /// A blend shape for [`Builder::blend`]. A part is named by
+    /// `BlendTarget::Group { group: part, .. }`, as the reader first sees it.
+    #[derive(Clone, Debug)]
+    pub struct Shape {
+        pub target: BlendTarget,
+        pub parameter: u32,
+        pub keys: Vec<f32>,
+        /// One per key.
+        pub deltas: Vec<Delta>,
+        pub limits: Vec<u32>,
+    }
+
+    /// What one blend-shape keyform adds; each kind of target reads its own.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Delta {
+        /// Added to every point of a warp or a drawable.
+        pub shift: (f32, f32),
+        pub opacity: f32,
+        pub draw_order: f32,
+        pub angle: f32,
+        pub origin: (f32, f32),
+        pub scale: f32,
+        pub intensity: f32,
+        pub color: KeyformColor,
+    }
+
     /// Builds a MOC3 with the section layout this parser expects.
     ///
     /// Laid out by hand from the module docs, so a disagreement between the two
@@ -1921,6 +2363,12 @@ pub mod testing {
         omit_repeats: bool,
         /// What a flagged slot holds; 1 unless a test wants it refused.
         repeat_value: u32,
+        /// Blend shapes and their limits, written from version 4.
+        shapes: Vec<Shape>,
+        limits: Vec<BlendLimit>,
+        /// Colours of the warp, rotation and drawable keyforms, in keyform
+        /// order; a keyform not listed is neutral.
+        colors: [Vec<KeyformColor>; 3],
     }
 
     impl Default for Builder {
@@ -1963,7 +2411,49 @@ pub mod testing {
                 repeating: Vec::new(),
                 omit_repeats: false,
                 repeat_value: 1,
+                shapes: Vec::new(),
+                limits: Vec::new(),
+                colors: Default::default(),
             }
+        }
+
+        /// The format version in the header; 4 and 5 add the blend shape and
+        /// colour sections.
+        pub fn version(mut self, version: u8) -> Self {
+            self.version = version;
+            self
+        }
+
+        /// Adds a parameter that drives no ordinary keyform.
+        pub fn parameter(mut self, id: &'static str, minimum: f32, maximum: f32, default: f32) -> Self {
+            self.parameters.push((id, minimum, maximum, default));
+            self
+        }
+
+        pub fn blend(mut self, shape: Shape) -> Self {
+            self.shapes.push(shape);
+            self
+        }
+
+        /// Adds a limit; shapes name limits by the order they were added.
+        pub fn limit(mut self, parameter: u32, points: &[(f32, f32)]) -> Self {
+            self.limits.push(BlendLimit { parameter, points: points.to_vec() });
+            self
+        }
+
+        pub fn warp_colors(mut self, values: &[KeyformColor]) -> Self {
+            self.colors[0] = values.to_vec();
+            self
+        }
+
+        pub fn rotation_colors(mut self, values: &[KeyformColor]) -> Self {
+            self.colors[1] = values.to_vec();
+            self
+        }
+
+        pub fn drawable_colors(mut self, values: &[KeyformColor]) -> Self {
+            self.colors[2] = values.to_vec();
+            self
         }
 
         /// Flags these parameters (by index) as repeating in section 54.
@@ -2145,7 +2635,7 @@ pub mod testing {
         }
 
         pub fn build(&self) -> Vec<u8> {
-            const SECTIONS: usize = 101;
+            const SECTIONS: usize = 152;
             let table_bytes = SECTIONS * 4;
             let mut body: Vec<u8> = Vec::new();
             let base = 0x40 + table_bytes;
@@ -2158,7 +2648,7 @@ pub mod testing {
             };
 
             // Counts.
-            let mut counts = [0u32; 32];
+            let mut counts = [0u32; 35];
             counts[count::PARTS] = self.parts.len() as u32;
             counts[count::DRAWABLES] = self.drawables.len() as u32;
             counts[count::PARAMETERS] = self.parameters.len() as u32;
@@ -2166,7 +2656,7 @@ pub mod testing {
             // Reserved now, filled in at the end: the geometry below decides
             // several of these.
             let counts_at = body.len();
-            offsets[section::COUNTS] = place(&mut body, &[0u8; 128]);
+            offsets[section::COUNTS] = place(&mut body, &[0u8; 140]);
 
             // Canvas: origin at the centre, as a real model has it.
             let canvas: Vec<u8> = [3792.0f32, 1784.0, 3138.5, 3568.0, 6277.0]
@@ -2270,6 +2760,9 @@ pub mod testing {
                 *slot = i as u32;
                 owner_count[i] = 1;
             }
+            for slot in owner_begin.iter_mut().skip(2) {
+                *slot = 0;
+            }
             offsets[section::PARAMETER_BINDING_BEGIN] = place(&mut body, &u32_array(&owner_begin));
             offsets[section::PARAMETER_BINDING_COUNT] = place(&mut body, &u32_array(&owner_count));
 
@@ -2282,8 +2775,6 @@ pub mod testing {
             offsets[section::PARAMETER_KEY_BEGIN] = place(&mut body, &u32_array(&key_begin));
             let key_count: Vec<u32> = axes.iter().map(|a| a.len() as u32).collect();
             offsets[section::PARAMETER_KEY_COUNT] = place(&mut body, &u32_array(&key_count));
-            let key_bytes: Vec<u8> = all_keys.iter().flat_map(|v| v.to_le_bytes()).collect();
-            offsets[section::PARAMETER_KEYS] = place(&mut body, &key_bytes);
 
             // One keyform binding naming those parameter bindings, in order.
             // Binding 1 has no axes, for a part to be bound to.
@@ -2293,6 +2784,23 @@ pub mod testing {
             offsets[section::PARAMETER_BINDING_REFS] = place(&mut body, &u32_array(&refs));
 
             let per_element: usize = axes.iter().map(|a| a.len()).product();
+
+            // --- blend shapes ---------------------------------------------
+            let kind_of = |target: &BlendTarget| match target {
+                BlendTarget::Warp(i) => (0, *i),
+                BlendTarget::Drawable(i) => (1, *i),
+                BlendTarget::Group { group, .. } => (2, *group),
+                BlendTarget::Rotation(i) => (3, *i),
+                BlendTarget::Glue(i) => (4, *i),
+            };
+            // The bindings of one target sit together.
+            let mut shapes = if self.version >= 4 { self.shapes.clone() } else { Vec::new() };
+            shapes.sort_by_key(|s| kind_of(&s.target));
+            let of = |kind: u32| shapes.iter().filter(|s| kind_of(&s.target).0 == kind).collect::<Vec<_>>();
+            let deltas = |kind: u32| of(kind).iter().flat_map(|s| s.deltas.clone()).collect::<Vec<Delta>>();
+            let (warp_deltas, drawable_deltas, part_deltas) = (deltas(0), deltas(1), deltas(2));
+            let (rotation_deltas, glue_deltas) = (deltas(3), deltas(4));
+            let f_array = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
 
             // --- drawables ------------------------------------------------
             let d_begin: Vec<u32> = (0..d).map(|i| (i * per_element) as u32).collect();
@@ -2330,7 +2838,7 @@ pub mod testing {
                 let owners = self.drawable_parts.clone().unwrap_or_else(|| vec![u32::MAX; self.drawables.len()]);
                 offsets[section::DRAWABLE_PART] = place(&mut body, &u32_array(&owners));
             }
-            counts[count::PART_KEYFORMS] = (parts * per_element) as u32;
+            counts[count::PART_KEYFORMS] = (parts * per_element + part_deltas.len()) as u32;
             let part_begin: Vec<u32> = (0..parts).map(|i| (i * per_element) as u32).collect();
             offsets[section::PART_KEYFORM_BINDING] = place(&mut body, &u32_array(&vec![0; parts]));
             offsets[section::PART_KEYFORM_BEGIN] = place(&mut body, &u32_array(&part_begin));
@@ -2339,6 +2847,7 @@ pub mod testing {
             for (slot, v) in part_orders.iter_mut().zip(self.part_draw_orders.iter().flatten()) {
                 *slot = *v;
             }
+            part_orders.extend(part_deltas.iter().map(|d| d.draw_order));
             let part_orders: Vec<u8> = part_orders.iter().flat_map(|v| v.to_le_bytes()).collect();
             offsets[section::PART_DRAW_ORDER] = place(&mut body, &part_orders);
             offsets[section::DRAWABLE_KEYFORM_BINDING] = place(&mut body, &u32_array(&vec![0u32; d]));
@@ -2378,24 +2887,34 @@ pub mod testing {
             offsets[section::ROTATION_KEYFORM_BINDING] = place(&mut body, &u32_array(&[0]));
             offsets[section::ROTATION_KEYFORM_BEGIN] = place(&mut body, &u32_array(&[0]));
             offsets[section::ROTATION_KEYFORM_COUNT] = place(&mut body, &u32_array(&[per_element as u32]));
-            let f_array = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
             let mut rotation_opacity = vec![1.0f32; per_element];
             for (slot, v) in rotation_opacity.iter_mut().zip(self.rotation_opacities.iter().flatten()) {
                 *slot = *v;
             }
+            rotation_opacity.extend(rotation_deltas.iter().map(|d| d.opacity));
             offsets[section::ROTATION_KEYFORM_OPACITY] = place(&mut body, &f_array(&rotation_opacity));
             let mut warp_opacity = vec![1.0f32; warps * per_element];
             for (slot, v) in warp_opacity.iter_mut().zip(self.warp_opacities.iter().flatten()) {
                 *slot = *v;
             }
+            warp_opacity.extend(warp_deltas.iter().map(|d| d.opacity));
             if !self.omit_warp_opacity {
                 offsets[section::WARP_KEYFORM_OPACITY] = place(&mut body, &f_array(&warp_opacity));
             }
+            // A track of the rotation keyforms: the ordinary ones, then the
+            // blend shapes'.
+            let track = |own: Vec<f32>, delta: fn(&Delta) -> f32| -> Vec<u8> {
+                let all: Vec<f32> = own.into_iter().chain(rotation_deltas.iter().map(delta)).collect();
+                f_array(&all)
+            };
             let angles = self.rotation_angles.clone().unwrap_or_else(|| vec![0.0; per_element]);
-            offsets[section::ROTATION_KEYFORM_ANGLE] = place(&mut body, &f_array(&angles));
-            offsets[section::ROTATION_KEYFORM_ORIGIN_X] = place(&mut body, &f_array(&vec![0.0; per_element]));
-            offsets[section::ROTATION_KEYFORM_ORIGIN_Y] = place(&mut body, &f_array(&vec![0.0; per_element]));
-            offsets[section::ROTATION_KEYFORM_SCALE] = place(&mut body, &f_array(&vec![1.0; per_element]));
+            offsets[section::ROTATION_KEYFORM_ANGLE] = place(&mut body, &track(angles, |d| d.angle));
+            let x = track(vec![0.0; per_element], |d| d.origin.0);
+            offsets[section::ROTATION_KEYFORM_ORIGIN_X] = place(&mut body, &x);
+            let y = track(vec![0.0; per_element], |d| d.origin.1);
+            offsets[section::ROTATION_KEYFORM_ORIGIN_Y] = place(&mut body, &y);
+            let scale = track(vec![1.0; per_element], |d| d.scale);
+            offsets[section::ROTATION_KEYFORM_SCALE] = place(&mut body, &scale);
             // One base angle per rotation deformer, which its keyforms are
             // measured from.
             offsets[section::ROTATION_BASE_ANGLE] = place(&mut body, &f_array(&[self.rotation_base_angle]));
@@ -2415,8 +2934,8 @@ pub mod testing {
             let warp_floats = warp_stride * warp_keyforms;
             let draw_floats: usize = verts.iter().map(|v| padded_points(*v as u32) as usize * 2 * per_element).sum();
 
-            let warp_kf_offsets: Vec<u32> = (0..warp_keyforms).map(|k| (k * warp_stride) as u32).collect();
-            offsets[section::KEYFORM_POSITION_OFFSETS] = place(&mut body, &u32_array(&warp_kf_offsets));
+            let mut warp_kf_offsets: Vec<u32> = (0..warp_keyforms).map(|k| (k * warp_stride) as u32).collect();
+            let mut drawable_kf_offsets = Vec::new();
 
             let mut pool = vec![0.0f32; warp_floats + draw_floats];
             // The grid is a regular lattice spanning 10 across by 20 down that
@@ -2443,6 +2962,7 @@ pub mod testing {
             for &count in &verts {
                 let stride = padded_points(count as u32) as usize * 2;
                 for k in 0..per_element {
+                    drawable_kf_offsets.push(at as u32);
                     let reach = if self.two_axis { k as f32 + 1.0 } else { 1.0 };
                     let corners = [0.0, 0.0, reach, 0.0, 0.0, reach];
                     for v in 0..count {
@@ -2453,14 +2973,37 @@ pub mod testing {
                     at += stride;
                 }
             }
+            // Blend-shape keyforms follow: the warps', then the drawables'.
+            for (kind, points, offsets_of) in
+                [(0, vec![grid_points as usize], &mut warp_kf_offsets), (1, verts.clone(), &mut drawable_kf_offsets)]
+            {
+                for shape in of(kind) {
+                    let count = points[kind_of(&shape.target).1 as usize];
+                    for delta in &shape.deltas {
+                        offsets_of.push(pool.len() as u32);
+                        let start = pool.len();
+                        pool.resize(start + padded_points(count as u32) as usize * 2, 0.0);
+                        for v in 0..count {
+                            pool[start + v * 2] = delta.shift.0;
+                            pool[start + v * 2 + 1] = delta.shift.1;
+                        }
+                    }
+                }
+            }
+            offsets[section::KEYFORM_POSITION_OFFSETS] = place(&mut body, &u32_array(&warp_kf_offsets));
+            if self.version >= 4 {
+                let section = section::DRAWABLE_KEYFORM_POSITION_OFFSETS;
+                offsets[section] = place(&mut body, &u32_array(&drawable_kf_offsets));
+            }
             let pool_bytes: Vec<u8> = pool.iter().flat_map(|v| v.to_le_bytes()).collect();
             offsets[section::KEYFORM_POSITIONS] = place(&mut body, &pool_bytes);
 
-            if self.opacities.is_some() || self.draw_orders.is_some() {
+            if self.opacities.is_some() || self.draw_orders.is_some() || self.version >= 4 {
                 let mut opacity = vec![1.0f32; d * per_element];
                 for (slot, v) in opacity.iter_mut().zip(self.opacities.iter().flatten()) {
                     *slot = *v;
                 }
+                opacity.extend(drawable_deltas.iter().map(|d| d.opacity));
                 let bytes: Vec<u8> = opacity.iter().flat_map(|v| v.to_le_bytes()).collect();
                 offsets[section::DRAWABLE_KEYFORM_OPACITY] = place(&mut body, &bytes);
             }
@@ -2469,6 +3012,7 @@ pub mod testing {
                 for (slot, v) in order.iter_mut().zip(self.draw_orders.iter().flatten()) {
                     *slot = *v;
                 }
+                order.extend(drawable_deltas.iter().map(|d| d.draw_order));
                 let orders: Vec<u8> = order.iter().flat_map(|v| v.to_le_bytes()).collect();
                 offsets[section::DRAWABLE_KEYFORM_DRAW_ORDER] = place(&mut body, &orders);
             }
@@ -2486,18 +3030,168 @@ pub mod testing {
                 offsets[section::GLUE_WEIGHTS] = place(&mut body, &f_array(&[0.25, 0.75, 0.5, 0.5]));
                 let vertices: Vec<u8> = [1u16, 1, 2, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
                 offsets[section::GLUE_VERTICES] = place(&mut body, &vertices);
-                offsets[section::GLUE_INTENSITIES] = place(&mut body, &f_array(&self.glue_intensities));
+                let intensities: Vec<f32> =
+                    self.glue_intensities.iter().copied().chain(glue_deltas.iter().map(|d| d.intensity)).collect();
+                offsets[section::GLUE_INTENSITIES] = place(&mut body, &f_array(&intensities));
                 counts[count::GLUE_PAIR_ENTRIES] = 4;
-                counts[count::GLUE_KEYFORMS] = self.glue_intensities.len() as u32;
+                counts[count::GLUE_KEYFORMS] = intensities.len() as u32;
             }
+
+            // --- blend shape tables, keys and colours -----------------------
+            let mut all_keys = all_keys;
+            if self.version >= 4 {
+                // Blend-parameter bindings, one per shape, grouped by parameter.
+                let mut owned: Vec<usize> = (0..shapes.len()).collect();
+                owned.sort_by_key(|i| shapes[*i].parameter);
+                let mut binding_of = vec![0u32; shapes.len()];
+                let (mut blend_begin, mut blend_count) =
+                    (vec![0u32; self.parameters.len()], vec![0u32; self.parameters.len()]);
+                let (mut key_begin, mut key_count) = (Vec::new(), Vec::new());
+                for (binding, &shape) in owned.iter().enumerate() {
+                    let s = &shapes[shape];
+                    binding_of[shape] = binding as u32;
+                    let p = s.parameter as usize;
+                    if blend_count[p] == 0 {
+                        blend_begin[p] = binding as u32;
+                    }
+                    blend_count[p] += 1;
+                    key_begin.push(all_keys.len() as u32);
+                    key_count.push(s.keys.len() as u32);
+                    all_keys.extend(&s.keys);
+                }
+                offsets[section::PARAMETER_BLEND_BEGIN] = place(&mut body, &u32_array(&blend_begin));
+                offsets[section::PARAMETER_BLEND_COUNT] = place(&mut body, &u32_array(&blend_count));
+                offsets[section::BLEND_KEY_BEGIN] = place(&mut body, &u32_array(&key_begin));
+                offsets[section::BLEND_KEY_COUNT] = place(&mut body, &u32_array(&key_count));
+                counts[count::BLEND_PARAMETER_BINDINGS] = shapes.len() as u32;
+
+                let mut next = [
+                    per_element,
+                    d * per_element,
+                    parts * per_element,
+                    per_element,
+                    if self.glue { self.glue_intensities.len() } else { 0 },
+                ];
+                let (mut kf_begin, mut kf_count) = (Vec::new(), Vec::new());
+                let (mut limit_begin, mut limit_count, mut refs) = (Vec::new(), Vec::new(), Vec::new());
+                for s in &shapes {
+                    let kind = kind_of(&s.target).0 as usize;
+                    kf_begin.push(next[kind] as u32);
+                    kf_count.push(s.deltas.len() as u32);
+                    next[kind] += s.deltas.len();
+                    limit_begin.push(refs.len() as u32);
+                    limit_count.push(s.limits.len() as u32);
+                    refs.extend(&s.limits);
+                }
+                offsets[section::BLEND_SHAPE_PARAMETER_BINDING] = place(&mut body, &u32_array(&binding_of));
+                offsets[section::BLEND_SHAPE_KEYFORM_BEGIN] = place(&mut body, &u32_array(&kf_begin));
+                offsets[section::BLEND_SHAPE_KEYFORM_COUNT] = place(&mut body, &u32_array(&kf_count));
+                offsets[section::BLEND_SHAPE_LIMIT_BEGIN] = place(&mut body, &u32_array(&limit_begin));
+                offsets[section::BLEND_SHAPE_LIMIT_COUNT] = place(&mut body, &u32_array(&limit_count));
+                offsets[section::BLEND_LIMIT_REFS] = place(&mut body, &u32_array(&refs));
+                counts[count::BLEND_SHAPE_BINDINGS] = shapes.len() as u32;
+                counts[count::BLEND_LIMIT_REFS] = refs.len() as u32;
+
+                let limit_parameters: Vec<u32> = self.limits.iter().map(|l| l.parameter).collect();
+                let points: Vec<(f32, f32)> = self.limits.iter().flat_map(|l| l.points.clone()).collect();
+                let sizes: Vec<u32> = self.limits.iter().map(|l| l.points.len() as u32).collect();
+                let begins: Vec<u32> = sizes.iter().scan(0, |at, n| Some(std::mem::replace(at, *at + n))).collect();
+                offsets[section::LIMIT_PARAMETER] = place(&mut body, &u32_array(&limit_parameters));
+                offsets[section::LIMIT_POINT_BEGIN] = place(&mut body, &u32_array(&begins));
+                offsets[section::LIMIT_POINT_COUNT] = place(&mut body, &u32_array(&sizes));
+                let values: Vec<f32> = points.iter().map(|p| p.0).collect();
+                let weights: Vec<f32> = points.iter().map(|p| p.1).collect();
+                offsets[section::LIMIT_POINT_VALUES] = place(&mut body, &f_array(&values));
+                offsets[section::LIMIT_POINT_WEIGHTS] = place(&mut body, &f_array(&weights));
+                counts[count::LIMITS] = self.limits.len() as u32;
+                counts[count::LIMIT_POINTS] = points.len() as u32;
+
+                let targets = [
+                    (0, count::BLEND_WARPS, section::BLEND_WARPS),
+                    (1, count::BLEND_DRAWABLES, section::BLEND_DRAWABLES),
+                    (2, count::BLEND_PARTS, section::BLEND_PARTS),
+                    (3, count::BLEND_ROTATIONS, section::BLEND_ROTATIONS),
+                    (4, count::BLEND_GLUES, section::BLEND_GLUES),
+                ];
+                for (kind, slot, first) in targets {
+                    let (mut target, mut begin, mut size) = (Vec::new(), Vec::new(), Vec::new());
+                    for (i, s) in shapes.iter().enumerate() {
+                        let (k, t) = kind_of(&s.target);
+                        if k != kind {
+                            continue;
+                        }
+                        match size.last_mut() {
+                            Some(n) if target.last() == Some(&t) => *n += 1,
+                            _ => {
+                                target.push(t);
+                                begin.push(i as u32);
+                                size.push(1);
+                            }
+                        }
+                    }
+                    if kind >= 2 && self.version < 5 {
+                        assert!(target.is_empty(), "version 4 blends warps and drawables only");
+                        continue;
+                    }
+                    counts[slot] = target.len() as u32;
+                    offsets[first] = place(&mut body, &u32_array(&target));
+                    offsets[first + 1] = place(&mut body, &u32_array(&begin));
+                    offsets[first + 2] = place(&mut body, &u32_array(&size));
+                }
+
+                // The palette holds the ordinary keyforms' colours, kind after
+                // kind, then in version 5 the blend shapes'.
+                let own = [per_element, per_element, d * per_element];
+                let blended = [&warp_deltas, &rotation_deltas, &drawable_deltas];
+                let mut palette: Vec<KeyformColor> = Vec::new();
+                let mut index: [Vec<u32>; 3] = Default::default();
+                for kind in 0..3 {
+                    for k in 0..own[kind] {
+                        index[kind].push(palette.len() as u32);
+                        palette.push(self.colors[kind].get(k).copied().unwrap_or(KeyformColor::NEUTRAL));
+                    }
+                }
+                if self.version >= 5 {
+                    for kind in 0..3 {
+                        for delta in blended[kind] {
+                            index[kind].push(palette.len() as u32);
+                            palette.push(delta.color);
+                        }
+                    }
+                    let firsts =
+                        [section::WARP_COLOR_INDICES, section::ROTATION_COLOR_INDICES, section::DRAWABLE_COLOR_INDICES];
+                    for (first, index) in firsts.into_iter().zip(&index) {
+                        offsets[first] = place(&mut body, &u32_array(index));
+                        offsets[first + 1] = place(&mut body, &u32_array(index));
+                    }
+                } else {
+                    let draw_begin: Vec<u32> = (0..d).map(|i| index[2][i * per_element]).collect();
+                    offsets[section::WARP_COLOR_BEGIN] = place(&mut body, &u32_array(&[index[0][0]]));
+                    offsets[section::ROTATION_COLOR_BEGIN] = place(&mut body, &u32_array(&[index[1][0]]));
+                    offsets[section::DRAWABLE_COLOR_BEGIN] = place(&mut body, &u32_array(&draw_begin));
+                }
+                for (first, pick) in [
+                    (section::MULTIPLY_COLORS, (|c| c.multiply) as fn(&KeyformColor) -> Rgb),
+                    (section::SCREEN_COLORS, |c| c.screen),
+                ] {
+                    let colors: Vec<Rgb> = palette.iter().map(pick).collect();
+                    offsets[first] = place(&mut body, &f_array(&colors.iter().map(|c| c.r).collect::<Vec<_>>()));
+                    offsets[first + 1] = place(&mut body, &f_array(&colors.iter().map(|c| c.g).collect::<Vec<_>>()));
+                    offsets[first + 2] = place(&mut body, &f_array(&colors.iter().map(|c| c.b).collect::<Vec<_>>()));
+                }
+                counts[count::MULTIPLY_COLORS] = palette.len() as u32;
+                counts[count::SCREEN_COLORS] = palette.len() as u32;
+            }
+            let key_bytes: Vec<u8> = all_keys.iter().flat_map(|v| v.to_le_bytes()).collect();
+            offsets[section::PARAMETER_KEYS] = place(&mut body, &key_bytes);
 
             counts[count::DEFORMERS] = (warps + rotations) as u32;
             counts[count::WARP_DEFORMERS] = warps as u32;
             counts[count::ROTATION_DEFORMERS] = rotations as u32;
-            counts[count::WARP_KEYFORMS] = warp_keyforms as u32;
-            counts[count::ROTATION_KEYFORMS] = (rotations * per_element) as u32;
-            counts[count::DRAWABLE_KEYFORMS] = draw_keyforms as u32;
-            counts[count::KEYFORM_POSITION_FLOATS] = (warp_floats + draw_floats) as u32;
+            counts[count::WARP_KEYFORMS] = (warp_keyforms + warp_deltas.len()) as u32;
+            counts[count::ROTATION_KEYFORMS] = (rotations * per_element + rotation_deltas.len()) as u32;
+            counts[count::DRAWABLE_KEYFORMS] = (draw_keyforms + drawable_deltas.len()) as u32;
+            counts[count::KEYFORM_POSITION_FLOATS] = pool.len() as u32;
             counts[count::PARAMETER_BINDINGS] = param_bindings as u32;
             counts[count::PARAMETER_KEYS] = all_keys.len() as u32;
             counts[count::KEYFORM_BINDINGS] = 2;
@@ -2527,6 +3221,7 @@ pub mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::testing::{Delta, Shape};
     use super::*;
     use crate::CubismEval;
 
@@ -2658,8 +3353,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_missing_rotation_origin_is_replaced_only_where_nothing_is_drawn() {
+        // The fixture's rotation has keyforms 0 to 2; its blend shape's follow.
         let parse = |opacities: &[f32], places: &[(usize, usize)]| {
-            let mut bytes = Builder::new().rotation_opacities(opacities).build();
+            let shape = Shape {
+                target: BlendTarget::Rotation(0),
+                parameter: 2,
+                keys: vec![0.0, 1.0],
+                deltas: vec![Delta::default(); 2],
+                limits: Vec::new(),
+            };
+            let blended = Builder::new().version(5).parameter("ParamBlend", 0.0, 1.0, 0.0).blend(shape);
+            let mut bytes = blended.rotation_opacities(opacities).build();
             patch_u32(&mut bytes, section::ROTATION_KEYFORM_ORIGIN_X, 0, 7.0f32.to_bits());
             for (section, keyform) in places {
                 patch_u32(&mut bytes, *section, *keyform, f32::NAN.to_bits());
@@ -2674,9 +3378,11 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 1, "one note for both: {notes:?}");
         assert!(notes[0].starts_with("2 "), "{notes:?}");
 
+        let clear = [0.0; 3];
         for (opacities, places, why) in [
             (&[1.0, 0.5, 1.0], &[(X, 1)][..], "a visible keyform"),
-            (&[0.0; 3], &[(X, 0), (X, 1), (Y, 2)], "no keyform to take one from"),
+            (&clear, &[(X, 0), (X, 1), (Y, 2)], "no keyform to take one from"),
+            (&clear, &[(X, 3)], "a blend shape's keyform, transparent or not"),
         ] {
             let err = parse(opacities, places).expect_err(why);
             assert!(err.to_string().contains("non-finite"), "{why}: {err}");
@@ -3499,6 +4205,146 @@ pub(crate) mod tests {
                     let pose = crate::CubismEval::pose(&*moc, &[]);
                     crate::CubismEmit::emit(&*moc, &pose, &mut a2d_core::RenderList::new());
                 });
+            });
+        }
+    }
+
+    // ---- Blend shapes and keyform colours (versions 4 and 5) ----
+
+    fn shape(target: BlendTarget, keys: &[f32], deltas: &[Delta]) -> Shape {
+        Shape { target, parameter: 2, keys: keys.to_vec(), deltas: deltas.to_vec(), limits: Vec::new() }
+    }
+
+    /// One blend shape on the warp and one, limited, on the drawable, both on a
+    /// blend-shape parameter.
+    fn blended(version: u8) -> Builder {
+        let delta = Delta { shift: (1.0, 2.0), ..Delta::default() };
+        let mut drawable = shape(BlendTarget::Drawable(0), &[0.0, 1.0], &[Delta::default(), delta]);
+        drawable.limits = vec![0];
+        Builder::new()
+            .version(version)
+            .parameter("ParamBlend", -1.0, 1.0, 0.0)
+            .limit(0, &[(-30.0, 0.0), (30.0, 1.0)])
+            .blend(shape(BlendTarget::Warp(0), &[0.0, 1.0], &[Delta::default(), delta]))
+            .blend(drawable)
+    }
+
+    #[test]
+    fn blend_shapes_are_read_with_their_keys_limits_and_keyforms_after_the_ordinary_ones() {
+        for version in [4, 5] {
+            let moc = Moc3::parse(&blended(version).build()).expect("fixture");
+            assert!(moc.notes.is_empty(), "{:?}", moc.notes);
+            assert!(moc.is_verified_version());
+            assert_eq!(moc.blend_shapes.len(), 2);
+            let warp = &moc.blend_shapes[0];
+            assert_eq!((&warp.target, warp.parameter, warp.keyform_begin), (&BlendTarget::Warp(0), 2, 3));
+            assert_eq!(warp.keys, [0.0, 1.0]);
+            let drawable = &moc.blend_shapes[1];
+            assert_eq!((&drawable.target, drawable.keyform_begin), (&BlendTarget::Drawable(0), 3));
+            assert_eq!(drawable.limits, [0]);
+            assert_eq!(moc.blend_limits, [BlendLimit { parameter: 0, points: vec![(-30.0, 0.0), (30.0, 1.0)] }]);
+            // Three warp keyforms of 16 floats, three drawable ones, then the
+            // blend shapes' two and two.
+            assert_eq!(moc.keyforms.warp_offsets, [0, 16, 32, 96, 112]);
+            assert_eq!(moc.keyforms.drawable_offsets, [48, 64, 80, 128, 144]);
+            assert!(moc.warp_keyform_colors.is_empty() && moc.drawable_keyform_colors.is_empty(), "all neutral");
+        }
+    }
+
+    #[test]
+    fn a_parameter_with_no_bindings_drives_nothing_wherever_its_begin_points() {
+        for version in [2, 5] {
+            let bytes = Builder::new().version(version).parameter("ParamBlend", -1.0, 1.0, 0.0).build();
+            let moc = Moc3::parse(&bytes).expect("a begin of 0 with no bindings");
+            assert_eq!(moc.parameters.len(), 3);
+            assert!(moc.blend_shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn older_versions_do_not_read_the_counts_that_are_garbage_there() {
+        for (version, first) in [(3, 23), (4, 32)] {
+            let mut bytes = Builder::new().version(version).build();
+            for slot in first..35 {
+                patch_u32(&mut bytes, section::COUNTS, slot, u32::MAX);
+            }
+            Moc3::parse(&bytes).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        }
+    }
+
+    #[test]
+    fn only_a_version_newer_than_five_is_noted_as_unchecked() {
+        for (version, verified) in [(4, true), (5, true), (6, false)] {
+            let moc = Moc3::parse(&blended(version).build()).expect("fixture");
+            assert_eq!(moc.is_verified_version(), verified, "v{version}");
+        }
+    }
+
+    #[test]
+    fn damaged_blend_shape_and_colour_tables_are_refused_by_name() {
+        let cases: [(usize, usize, u32, &str); 13] = [
+            (section::PARAMETER_BLEND_COUNT, 2, 9, "reaches past"),
+            (section::BLEND_KEY_BEGIN, 0, 99, "reaches past"),
+            (section::PARAMETER_KEYS, 4, (-1.0f32).to_bits(), "increasing keys"),
+            (section::BLEND_SHAPE_PARAMETER_BINDING, 0, 7, "follows no parameter"),
+            (section::BLEND_SHAPE_KEYFORM_COUNT, 0, 1, "keyforms for"),
+            (section::BLEND_SHAPE_KEYFORM_BEGIN, 0, 2, "claims keyforms from"),
+            (section::BLEND_WARPS, 0, 1, "names warp 1 of 1"),
+            (section::BLEND_DRAWABLES + 1, 0, 0, "two targets"),
+            (section::BLEND_LIMIT_REFS, 0, 3, "names limit 3 of 1"),
+            (section::LIMIT_PARAMETER, 0, 9, "names parameter 9 of 3"),
+            (section::LIMIT_POINT_COUNT, 0, 3, "reaches past"),
+            (section::DRAWABLE_KEYFORM_POSITION_OFFSETS, 3, 0, "is stored at float"),
+            (section::WARP_COLOR_INDICES, 0, 99, "names colour 99"),
+        ];
+        for (section, at, value, what) in cases {
+            let mut bytes = blended(5).build();
+            patch_u32(&mut bytes, section, at, value);
+            let err = Moc3::parse(&bytes).expect_err(what);
+            assert!(err.to_string().contains(what), "{what}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_blend_shape_that_no_target_claims_is_refused() {
+        let part = BlendTarget::Group { group: 0, draw_orders: Vec::new() };
+        let mut bytes = blended(5).blend(shape(part, &[0.0, 1.0], &[Delta::default(), Delta::default()])).build();
+        patch_u32(&mut bytes, section::COUNTS, count::BLEND_PARTS, 0);
+        let err = Moc3::parse(&bytes).expect_err("the part's shape is left over");
+        assert!(err.to_string().contains("has no target"), "{err}");
+    }
+
+    #[test]
+    fn blend_counts_the_file_cannot_hold_are_refused_before_allocating() {
+        for slot in count::MULTIPLY_COLORS..=count::BLEND_GLUES {
+            let mut bytes = blended(5).build();
+            patch_u32(&mut bytes, section::COUNTS, slot, u32::MAX);
+            let err = Moc3::parse(&bytes).expect_err("a count of four billion");
+            assert!(err.to_string().contains("more than its"), "slot {slot}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_part_that_opens_no_group_has_its_blend_shape_reported_and_dropped() {
+        let part = BlendTarget::Group { group: 1, draw_orders: Vec::new() };
+        let bytes = Builder::new()
+            .version(5)
+            .parameter("ParamBlend", -1.0, 1.0, 0.0)
+            .blend(shape(part, &[0.0, 1.0], &[Delta::default(), Delta::default()]))
+            .build();
+        let moc = Moc3::parse(&bytes).expect("still loads");
+        assert!(moc.blend_shapes.is_empty());
+        assert!(moc.notes.iter().any(|n| n.starts_with("1 blend shape(s) on parts")), "{:?}", moc.notes);
+    }
+
+    #[test]
+    fn corrupting_a_blended_model_anywhere_never_panics() {
+        for version in [4, 5] {
+            let bytes = blended(version).build();
+            a2d_core::sweep::sweep(&format!("moc3 v{version} with blend shapes"), &bytes, |b| {
+                if let Ok(moc) = Moc3::parse(b) {
+                    let _ = moc.pose(&[0.0, 1.0, 0.5]);
+                }
             });
         }
     }

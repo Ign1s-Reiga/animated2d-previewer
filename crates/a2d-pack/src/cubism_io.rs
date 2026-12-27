@@ -83,6 +83,19 @@
 //!   a gap, the model does not say whether its own were, and the manifest's
 //!   `sourceGame` is informational, not something to branch on here.
 //!
+//! * Version 16: appends `blend_shapes: seq`, `blend_limits: seq`, then the
+//!   keyform colours of the warps, the rotations and the drawables, each a `seq`
+//!   of six `f32` (multiply r, g, b, screen r, g, b) that is empty when none of
+//!   them changes anything. A blend shape is a `u8` target kind (0 warp,
+//!   1 rotation, 2 drawable, 3 glue, 4 draw-order group), the target or group as
+//!   `u32` (for kind 4 followed by `draw_orders: f32 seq`), then `parameter:
+//!   u32, keys: f32 seq, keyform_begin: u32, limits: u32 seq`. A limit is
+//!   `parameter: u32` then `points: seq` of two `f32`, value and weight. A
+//!   version 15 body is a prefix of a version 16 one, and a version 15 or older
+//!   model reads with none of it. They must pass
+//!   `CubismIr::blend_shape_problem`. [`crate::Package::validate`] tells an
+//!   older package whose import warned of a newer layout to import again.
+//!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
@@ -117,7 +130,7 @@
 //! question.
 
 use a2d_core::ir::cubism::*;
-use a2d_core::{DecodeError, Handover};
+use a2d_core::{DecodeError, Handover, Rgb};
 
 use crate::bin_io::{Reader, Writer};
 
@@ -139,6 +152,7 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     validate_draw_groups(ir)?;
     validate_part_parents(ir)?;
     validate_drawable_parts(ir)?;
+    validate_blend_shapes(ir)?;
     write_canvas(w, &ir.canvas);
     w.seq(&ir.parameters, write_parameter);
     write_ids(w, &ir.part_ids);
@@ -196,6 +210,12 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     for m in &ir.motions {
         w.f32(m.loop_gap);
     }
+    // Added in format version 16.
+    w.seq(&ir.blend_shapes, write_blend_shape);
+    w.seq(&ir.blend_limits, write_blend_limit);
+    for colors in [&ir.warp_keyform_colors, &ir.rotation_keyform_colors, &ir.drawable_keyform_colors] {
+        w.seq(colors, write_color);
+    }
     Ok(())
 }
 
@@ -239,6 +259,11 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         handovers: Vec::new(),
         look: None,
         hit_areas: Vec::new(),
+        blend_shapes: Vec::new(),
+        blend_limits: Vec::new(),
+        warp_keyform_colors: Vec::new(),
+        rotation_keyform_colors: Vec::new(),
+        drawable_keyform_colors: Vec::new(),
     };
     if version >= 2 {
         ir.motions = r.seq("motion", 20, read_motion)?;
@@ -301,6 +326,20 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
             validate_motion(m)?;
         }
     }
+    if version >= 16 {
+        ir.blend_shapes = r.seq("blend shape", 21, read_blend_shape)?;
+        ir.blend_limits = r.seq("blend limit", 8, |r| {
+            Ok(BlendLimit { parameter: r.u32()?, points: r.seq("blend limit point", 8, |r| Ok((r.f32()?, r.f32()?)))? })
+        })?;
+        for colors in [&mut ir.warp_keyform_colors, &mut ir.rotation_keyform_colors, &mut ir.drawable_keyform_colors] {
+            *colors = r.seq("keyform colour", 24, |r| {
+                Ok(KeyformColor {
+                    multiply: Rgb::new(r.f32()?, r.f32()?, r.f32()?),
+                    screen: Rgb::new(r.f32()?, r.f32()?, r.f32()?),
+                })
+            })?;
+        }
+    }
     validate_references(&ir)?;
     validate_glues(&ir)?;
     validate_warp_opacities(&ir)?;
@@ -312,7 +351,61 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     validate_hit_areas(&ir)?;
     validate_draw_groups(&ir)?;
     validate_part_parents(&ir)?;
+    validate_blend_shapes(&ir)?;
     Ok(ir)
+}
+
+fn validate_blend_shapes(ir: &CubismIr) -> Result<(), DecodeError> {
+    match ir.blend_shape_problem() {
+        Some(problem) => Err(DecodeError::corrupt(format!("blend shapes: {problem}"))),
+        None => Ok(()),
+    }
+}
+
+fn write_blend_limit(w: &mut Writer, l: &BlendLimit) {
+    w.u32(l.parameter);
+    w.seq(&l.points, |w, p| {
+        w.f32(p.0);
+        w.f32(p.1);
+    });
+}
+
+fn write_color(w: &mut Writer, c: &KeyformColor) {
+    for v in [c.multiply.r, c.multiply.g, c.multiply.b, c.screen.r, c.screen.g, c.screen.b] {
+        w.f32(v);
+    }
+}
+
+fn write_blend_shape(w: &mut Writer, s: &BlendShape) {
+    let (kind, target) = match &s.target {
+        BlendTarget::Warp(i) => (0, *i),
+        BlendTarget::Rotation(i) => (1, *i),
+        BlendTarget::Drawable(i) => (2, *i),
+        BlendTarget::Glue(i) => (3, *i),
+        BlendTarget::Group { group, .. } => (4, *group),
+    };
+    w.u8(kind);
+    w.u32(target);
+    if let BlendTarget::Group { draw_orders, .. } = &s.target {
+        w.f32_seq(draw_orders);
+    }
+    w.u32(s.parameter);
+    w.f32_seq(&s.keys);
+    w.u32(s.keyform_begin);
+    w.u32_seq(&s.limits);
+}
+
+fn read_blend_shape(r: &mut Reader<'_>) -> Result<BlendShape, DecodeError> {
+    let (kind, target) = (r.u8()?, r.u32()?);
+    let target = match kind {
+        0 => BlendTarget::Warp(target),
+        1 => BlendTarget::Rotation(target),
+        2 => BlendTarget::Drawable(target),
+        3 => BlendTarget::Glue(target),
+        4 => BlendTarget::Group { group: target, draw_orders: r.f32_seq()? },
+        other => return Err(DecodeError::corrupt(format!("a blend target kind is {other}, not 0 to 4"))),
+    };
+    Ok(BlendShape { target, parameter: r.u32()?, keys: r.f32_seq()?, keyform_begin: r.u32()?, limits: r.u32_seq()? })
 }
 
 /// The default motion and the handovers must name motions the model has, each
@@ -775,9 +868,22 @@ fn validate_blend_work(ir: &CubismIr) -> Result<(), DecodeError> {
     let drawables = ir.drawables.iter().map(|d| (d.keyform_binding, d.vertex_count()));
     let rotations = ir.rotation_deformers.iter().map(|r| (r.keyform_binding, 0));
     let glues = ir.glues.iter().map(|g| (g.keyform_binding, 0));
+    let elements =
+        warps.chain(drawables).chain(rotations).chain(glues).map(|(b, p)| (grids.get(b as usize).copied(), p));
+    // A blend shape visits one keyform per key of its target's table.
+    let blended = ir.blend_shapes.iter().filter_map(|s| {
+        let points = match s.target {
+            BlendTarget::Warp(i) => ir.warp_deformers.get(i as usize).map_or(0, |w| w.point_count as usize),
+            BlendTarget::Drawable(i) => ir.drawables.get(i as usize).map_or(0, Drawable::vertex_count),
+            BlendTarget::Rotation(_) | BlendTarget::Glue(_) => 0,
+            // Its differences are its own.
+            BlendTarget::Group { .. } => return None,
+        };
+        Some((Some(s.keys.len()), points))
+    });
     let (mut keyforms, mut floats) = (0usize, 0usize);
-    for (binding, points) in warps.chain(drawables).chain(rotations).chain(glues) {
-        let grid = grids.get(binding as usize).copied().unwrap_or(1);
+    for (grid, points) in elements.chain(blended) {
+        let grid = grid.unwrap_or(1);
         keyforms = keyforms.saturating_add(grid);
         floats = floats.saturating_add(grid.saturating_mul(points).saturating_mul(2));
     }
@@ -1847,8 +1953,15 @@ mod tests {
     /// then the empty 4-byte hit area and draw-order group counts.
     const POST_V6_TAIL: usize = 1 + 4 + 1 + 4 + 4;
 
-    /// Removes the version 15 tail of a model with no loop gaps.
+    /// The version 16 tail of a model with no blend shapes and no colours:
+    /// five empty sequences.
+    const V16_TAIL: [u8; 20] = [0; 20];
+
+    /// Removes the version 16 tail, then the version 15 tail of a model with no
+    /// loop gaps.
     fn strip_v15(bytes: &mut Vec<u8>, ir: &CubismIr) {
+        assert!(bytes.ends_with(&V16_TAIL), "the version 16 tail of a model with none");
+        bytes.truncate(bytes.len() - V16_TAIL.len());
         let at = bytes.len() - 4 * ir.motions.len();
         assert!(bytes[at..].iter().all(|b| *b == 0), "the version 15 tail of a model with none");
         bytes.truncate(at);
@@ -2844,6 +2957,7 @@ mod tests {
                 w.f32(0.0); // no loop gap
             }
             bytes.extend(w.into_bytes());
+            bytes.extend(V16_TAIL);
             Package::decode_model(&bytes)
         };
         assert!(tail(&[None], 0.0).is_ok());
@@ -2910,6 +3024,7 @@ mod tests {
                 w.f32(0.0);
             }
             bytes.extend(w.into_bytes());
+            bytes.extend(V16_TAIL);
             Package::decode_model(&bytes)
         };
         for fps in [0.0, 0.5, -30.0, 1000.5, f32::NAN, f32::INFINITY] {
@@ -3002,6 +3117,26 @@ mod tests {
     }
 
     #[test]
+    fn a_version_15_model_reads_with_no_blend_shapes_or_colours() {
+        // Written by the version 15 writer from `with_loop_gap(1.0 / 30.0)`.
+        let bytes = include_bytes!("../tests/fixtures/cubism_v15.model.bin");
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 15);
+        let PackageModel::Cubism(ir) = Package::decode_model(bytes).expect("v15 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(ir, with_loop_gap(1.0 / 30.0));
+        // The current writer adds only the five empty tables.
+        let now = encode(&ir);
+        assert_eq!(&now[8..], [&bytes[8..], &V16_TAIL[..]].concat());
+        let mut short = now.clone();
+        short.truncate(now.len() - V16_TAIL.len());
+        assert!(Package::decode_model(&short).is_err(), "a version 16 header needs the tail");
+        let mut relabelled = bytes.to_vec();
+        relabelled[4..8].copy_from_slice(&16u32.to_le_bytes());
+        assert!(Package::decode_model(&relabelled).is_err());
+    }
+
+    #[test]
     fn a_bad_loop_gap_is_refused_by_the_writer_and_the_reader_alike() {
         let good = with_loop_gap(0.0);
         for gap in [-0.5, f32::NAN, f32::INFINITY] {
@@ -3015,6 +3150,7 @@ mod tests {
                 w.f32(0.0);
             }
             bytes.extend(w.into_bytes());
+            bytes.extend(V16_TAIL);
             let err = Package::decode_model(&bytes).expect_err("bad gap");
             assert!(err.to_string().contains("loop gap"), "{gap}: {err}");
         }
@@ -3034,6 +3170,7 @@ mod tests {
             ("parts", with_parts()),
             ("physics rate", with_rate(30.0)),
             ("loop gap", with_loop_gap(1.0 / 30.0)),
+            ("blend shapes", with_blend_shapes()),
         ];
         for (name, ir) in models {
             let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();
@@ -3042,5 +3179,77 @@ mod tests {
                 let _ = crate::Package::decode_model(b);
             });
         }
+    }
+
+    // ---- Version 16: blend shapes and keyform colours ----
+
+    #[test]
+    fn blend_shapes_and_colours_round_trip_and_re_encode_to_identical_bytes() {
+        let ir = with_blend_shapes();
+        let first = encode(&ir);
+        let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, ir);
+        assert_eq!(encode(&back), first);
+    }
+
+    #[test]
+    fn bad_blend_shapes_are_refused_by_the_writer_and_the_reader_alike() {
+        type Damage = fn(&mut CubismIr);
+        let cases: [(&str, Damage); 9] = [
+            ("names parameter 9", |ir| ir.blend_shapes[0].parameter = 9),
+            ("increasing keys", |ir| ir.blend_shapes[0].keys = vec![1.0, 0.0]),
+            ("names target 4", |ir| ir.blend_shapes[1].target = BlendTarget::Rotation(4)),
+            ("keyforms past", |ir| ir.blend_shapes[2].keyform_begin = 4),
+            ("names group 0", |ir| {
+                ir.blend_shapes[4].target = BlendTarget::Group { group: 0, draw_orders: vec![0.0, 1.0] }
+            }),
+            ("names limit 7", |ir| ir.blend_shapes[0].limits = vec![7]),
+            ("increasing values", |ir| ir.blend_limits[0].points = vec![]),
+            ("warp keyform colours for", |ir| ir.warp_keyform_colors.truncate(1)),
+            ("colour is not finite", |ir| ir.drawable_keyform_colors[0].screen.g = f32::NAN),
+        ];
+        for (what, damage) in cases {
+            let mut ir = with_blend_shapes();
+            damage(&mut ir);
+            let err = Package::from_cubism(ir.clone(), "test", "x").encode_model().expect_err("the writer must refuse");
+            assert!(err.to_string().contains(what), "{what}: {err}");
+            // The same damage, written without the writer's checks.
+            let good = with_blend_shapes();
+            let tail = |ir: &CubismIr| {
+                let mut w = Writer::new();
+                w.seq(&ir.blend_shapes, write_blend_shape);
+                w.seq(&ir.blend_limits, write_blend_limit);
+                for c in [&ir.warp_keyform_colors, &ir.rotation_keyform_colors, &ir.drawable_keyform_colors] {
+                    w.seq(c, write_color);
+                }
+                w.into_bytes()
+            };
+            let mut bytes = encode(&good);
+            bytes.truncate(bytes.len() - tail(&good).len());
+            bytes.extend(tail(&ir));
+            let err = Package::decode_model(&bytes).expect_err("the reader must refuse");
+            assert!(err.to_string().contains(what), "{what}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_older_package_of_a_newer_moc3_is_told_to_re_import() {
+        let notes = |warning: &str, format_version: u32| {
+            let mut package = Package::from_cubism(model(), "test", "x");
+            package.manifest.format_version = format_version;
+            package.manifest.import_warnings = vec![warning.to_string()];
+            package.validate().to_string()
+        };
+        let old =
+            "cubism-moc3-v5 is newer than any layout checked against a real model; it is read on the same layout \
+                   rather than refused";
+        let text = notes(old, 15);
+        assert!(text.contains("predates stored blend shapes") && !text.contains("recorded at import"), "{text}");
+        assert!(!notes(old, crate::FORMAT_VERSION).contains("predates stored blend shapes"));
+        // The warning's version does not matter: an old version 3 one gets it too.
+        assert!(notes(&old.replace("v5", "v3"), 15).contains("predates stored blend shapes"));
+        assert!(!notes("something else", 15).contains("predates stored blend shapes"));
     }
 }

@@ -43,7 +43,10 @@ use serde::{Deserialize, Serialize};
 ///   import recorded that the rig states a rate. Spine is unchanged.
 /// * 15 -- Cubism `model.bin` gains each motion's loop gap; an older package
 ///   wraps every loop at the motion's duration. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 15;
+/// * 16 -- Cubism `model.bin` gains blend shapes, their limits and keyform
+///   colours; an older package has none, which `validate` notes where the
+///   import warned of a newer layout. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 16;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

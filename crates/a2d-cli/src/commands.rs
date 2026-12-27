@@ -1033,6 +1033,14 @@ fn print_moc3(
         "  deformers:   {} ({} warp, {} rotation)",
         model.counts.deformers, model.counts.warp_deformers, model.counts.rotation_deformers
     )?;
+    if !model.blend_shapes.is_empty() {
+        writeln!(
+            out,
+            "  blend:       {} blend shape(s), {} limit(s)",
+            model.blend_shapes.len(),
+            model.blend_limits.len()
+        )?;
+    }
     if model.counts.glues > 0 {
         let pairs: usize = model.glues.iter().map(|g| g.pairs.len()).sum();
         writeln!(out, "  glues:       {} ({pairs} stitched vertex pairs, applied when posing)", model.counts.glues)?;

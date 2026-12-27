@@ -300,6 +300,11 @@ pub fn cubism_package(with_motion: bool) -> a2d_pack::Package {
         handovers: vec![],
         look: None,
         drawable_keyform_draw_orders: vec![500.0, 500.0],
+        blend_shapes: vec![],
+        blend_limits: vec![],
+        warp_keyform_colors: vec![],
+        rotation_keyform_colors: vec![],
+        drawable_keyform_colors: vec![],
         ..CubismIr::default()
     };
     if with_motion {
@@ -391,6 +396,11 @@ pub fn cubism_draw_order_package(tie_order: Vec<u32>) -> a2d_pack::Package {
         handovers: vec![],
         look: None,
         drawable_keyform_draw_orders: vec![400.0, 600.0, 500.0, 500.0],
+        blend_shapes: vec![],
+        blend_limits: vec![],
+        warp_keyform_colors: vec![],
+        rotation_keyform_colors: vec![],
+        drawable_keyform_colors: vec![],
         ..CubismIr::default()
     };
     // Value 0 -> 1 over one second at slope 1 per second: exactly linear.
@@ -554,6 +564,11 @@ pub fn cubism_deformation_package() -> a2d_pack::Package {
         handovers: vec![],
         look: None,
         drawable_keyform_draw_orders: vec![500.0; 4],
+        blend_shapes: vec![],
+        blend_limits: vec![],
+        warp_keyform_colors: vec![],
+        rotation_keyform_colors: vec![],
+        drawable_keyform_colors: vec![],
         ..CubismIr::default()
     };
     let key = |time: f32, value: f32, slope: f32, stepped: bool| CurveKey {

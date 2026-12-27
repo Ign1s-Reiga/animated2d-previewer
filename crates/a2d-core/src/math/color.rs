@@ -11,6 +11,7 @@ pub struct Rgb {
 
 impl Rgb {
     pub const BLACK: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 };
+    pub const WHITE: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 };
 
     #[inline]
     pub const fn new(r: f32, g: f32, b: f32) -> Self {

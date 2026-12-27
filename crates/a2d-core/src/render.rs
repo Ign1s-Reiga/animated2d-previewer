@@ -62,7 +62,8 @@ pub struct RenderMesh {
     pub texture: TextureId,
     /// Non-premultiplied tint: slot colour times model alpha.
     pub color: Rgba,
-    /// Spine two-colour tint. `None` means single-colour tinting.
+    /// The dark colour of a two-colour tint: a texel `t` is drawn as
+    /// `t * color + (1 - t) * dark_color`. `None` means single-colour tinting.
     pub dark_color: Option<Rgb>,
     pub blend_mode: BlendMode,
     pub clipping_mask: Option<MaskId>,

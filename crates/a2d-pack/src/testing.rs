@@ -2,7 +2,7 @@
 //! feature, by other crates' sweeps. Not part of the public API.
 
 use a2d_core::ir::cubism::*;
-use a2d_core::Handover;
+use a2d_core::{Handover, Rgb};
 
 /// A small model exercising every table the format writes: two deformers of
 /// different kinds, a masked drawable, a two-axis binding, and both
@@ -95,6 +95,11 @@ pub fn model() -> CubismIr {
         draw_groups: vec![],
         drawable_keyform_opacities: vec![1.0, 1.0, 0.0, 1.0, 0.5, 0.25],
         drawable_keyform_draw_orders: vec![500.0; 3],
+        blend_shapes: vec![],
+        blend_limits: vec![],
+        warp_keyform_colors: vec![],
+        rotation_keyform_colors: vec![],
+        drawable_keyform_colors: vec![],
         motions: vec![],
     }
 }
@@ -289,5 +294,40 @@ pub fn with_draw_groups() -> CubismIr {
         DrawOrderGroup { objects: vec![DrawOrderObject::Drawable(1), part] },
         DrawOrderGroup { objects: vec![DrawOrderObject::Drawable(0)] },
     ];
+    ir
+}
+
+/// `with_draw_groups()` with a blend shape on every kind of target, a limit and
+/// all three colour tables.
+pub fn with_blend_shapes() -> CubismIr {
+    let mut ir = with_draw_groups();
+    let glued = with_glue();
+    (ir.glue_ids, ir.glues, ir.glue_intensities) = (glued.glue_ids, glued.glues, glued.glue_intensities);
+    ir.warp_keyform_opacities = glued.warp_keyform_opacities;
+    // Two difference keyforms in every table, after the three ordinary ones,
+    // with coordinates of their own.
+    let pool = ir.keyforms.positions.len() as u32;
+    ir.keyforms.positions.resize(ir.keyforms.positions.len() + 2 * 12 + 2 * 6, 0.5);
+    ir.keyforms.warp_offsets.extend([pool, pool + 12]);
+    ir.keyforms.drawable_offsets.extend([pool + 24, pool + 30]);
+    ir.rotation_keyforms.extend([RotationKeyform::default(); 2]);
+    ir.glue_intensities.extend([0.0, -0.5]);
+    ir.warp_keyform_opacities.extend([0.0, -0.5]);
+    ir.drawable_keyform_opacities.truncate(3);
+    ir.drawable_keyform_opacities.extend([0.0, -0.5]);
+    ir.drawable_keyform_draw_orders.extend([0.0, -20.0]);
+    let shape = |target, limits| BlendShape { target, parameter: 1, keys: vec![0.0, 1.2], keyform_begin: 3, limits };
+    ir.blend_shapes = vec![
+        shape(BlendTarget::Warp(0), vec![0]),
+        shape(BlendTarget::Rotation(0), vec![]),
+        shape(BlendTarget::Drawable(1), vec![0, 0]),
+        shape(BlendTarget::Glue(0), vec![]),
+        shape(BlendTarget::Group { group: 1, draw_orders: vec![0.0, -20.0] }, vec![]),
+    ];
+    ir.blend_limits = vec![BlendLimit { parameter: 0, points: vec![(-30.0, 0.0), (30.0, 1.0)] }];
+    let color = |v: f32| KeyformColor { multiply: Rgb::new(v, 0.5, 1.0), screen: Rgb::new(0.0, v, 0.25) };
+    ir.warp_keyform_colors = (0..5).map(|i| color(i as f32 * 0.25)).collect();
+    ir.rotation_keyform_colors = (0..5).map(|i| color(i as f32 * 0.125)).collect();
+    ir.drawable_keyform_colors = (0..5).map(|i| color(i as f32 * 0.375)).collect();
     ir
 }
