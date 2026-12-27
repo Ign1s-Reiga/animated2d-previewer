@@ -28,8 +28,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use a2d_desktop::{Config, CONFIG_DIR_ENV};
 
@@ -256,6 +256,46 @@ fn a_second_run_restores_what_the_first_one_saved() {
     assert_eq!(second.active_model().map(|m| &m.package), first.active_model().map(|m| &m.package));
     assert_eq!(second.active_model().map(|m| m.scale), first.active_model().map(|m| m.scale));
     assert_eq!(second.window.size, first.window.size);
+}
+
+#[test]
+fn quitting_keeps_what_another_viewer_saved_meanwhile() {
+    let (dir, package, config_dir) = prepare("shared");
+    let config_file = config_dir.join("config.json");
+    let other = dir.path().join("other.a2dpack");
+    // The viewer forgets a deleted package once it has read the settings, and
+    // writes that down: the sign that it will not read them again before it
+    // quits.
+    let gone = dir.path().join("gone.a2dpack");
+    let mut config = Config::default();
+    config.add_or_select(&gone);
+    config.add_or_select(&package);
+    config.save_to(&config_file).expect("the config should be writable");
+
+    let quit = Arc::new(AtomicBool::new(false));
+    let meanwhile = std::thread::spawn({
+        let (config_file, other, quit) = (config_file.clone(), other.clone(), quit.clone());
+        move || {
+            while std::fs::read_to_string(&config_file).map_or(true, |text| text.contains("gone.a2dpack")) {
+                assert!(!quit.load(Ordering::Relaxed), "the viewer never forgot the deleted package");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let (mut config, _) = Config::load_from(&config_file);
+            config.models[0].scale = 2.5;
+            config.add_or_select(&other);
+            config.save_to(&config_file).expect("the config should be writable");
+        }
+    });
+    let ran = run_or_skip(&package, &config_dir);
+    quit.store(true, Ordering::Relaxed);
+    meanwhile.join().expect("the other viewer's save should work");
+    let Some(stdout) = ran else { return };
+
+    assert!(presented_frames(&stdout) > 0, "{stdout}");
+    let (config, _) = Config::load_from(&config_file);
+    let saved: Vec<_> = config.models.iter().map(|m| (&m.package, m.scale)).collect();
+    assert_eq!(saved, [(&package, 2.5), (&other, 1.0)]);
+    assert_eq!(config.active, 0, "the viewer that closed last is the one to reopen");
 }
 
 #[test]

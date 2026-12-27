@@ -82,6 +82,8 @@ pub struct ViewerState {
     follow_cursor: bool,
     half_rate: bool,
     drag: Option<Drag>,
+    /// The config this was built from, to tell what has changed since.
+    start: Config,
     /// Set whenever something changed that the config should remember.
     dirty: bool,
 }
@@ -104,6 +106,7 @@ impl Default for ViewerState {
             follow_cursor: false,
             half_rate: false,
             drag: None,
+            start: Config::default(),
             dirty: false,
         }
     }
@@ -134,6 +137,7 @@ impl ViewerState {
             follow_cursor: config.window.follow_cursor,
             half_rate: config.window.half_rate,
             models,
+            start: config.clone(),
             ..ViewerState::default()
         };
 
@@ -202,25 +206,37 @@ impl ViewerState {
         })
     }
 
-    /// Folds the current state back into a config for saving.
+    /// Folds what changed since this was built into a config for saving, which
+    /// may hold what another viewer saved in the meantime.
     ///
-    /// Every reopenable model's settings are written. Entries for models that
-    /// did not load are left as they are. `config.active` moves only when the
-    /// active model can be remembered and is not standing in for one that did
-    /// not load, which may be back next time.
+    /// A reopenable model the config lacks is added, changed or not. Entries for
+    /// models that did not load are left as they are. `config.active` moves only
+    /// when the active model can be remembered and is not standing in for one
+    /// that did not load, which may be back next time.
     pub fn write_into(&self, config: &mut Config) {
-        config.window.always_on_top = self.always_on_top;
-        config.window.click_through = self.click_through;
-        config.window.follow_cursor = self.follow_cursor;
-        config.window.half_rate = self.half_rate;
+        let start = &self.start.window;
+        for (now, before, saved) in [
+            (self.always_on_top, start.always_on_top, &mut config.window.always_on_top),
+            (self.click_through, start.click_through, &mut config.window.click_through),
+            (self.follow_cursor, start.follow_cursor, &mut config.window.follow_cursor),
+            (self.half_rate, start.half_rate, &mut config.window.half_rate),
+        ] {
+            if now != before {
+                *saved = now;
+            }
+        }
         let mut active = config.active;
         // The active model goes last: a package listed under two spellings is
         // loaded twice, and what the user just set must win.
         for i in (0..self.models.len()).filter(|i| *i != self.active).chain([self.active]) {
             let Some(model) = self.models.get(i).filter(|m| m.reopenable) else { continue };
             let entry = if i == self.active { self.snapshot() } else { self.settings.get(&i).cloned() };
+            let entry = entry.unwrap_or_else(|| ModelConfig::new(&model.package));
+            let before = self.start.models.iter().find(|m| m.package == model.package).cloned();
+            let changed = entry != before.unwrap_or_else(|| ModelConfig::new(&model.package));
+            let known = config.models.len();
             let at = config.add_or_select(&model.package);
-            if let Some(entry) = entry {
+            if changed || at == known {
                 config.models[at] = entry;
             }
             if i == self.active && !self.stand_in {
@@ -1133,6 +1149,76 @@ mod tests {
         assert!(!s.is_stand_in());
         s.write_into(&mut config);
         assert_eq!(config.active, 0, "a model the user picked is the one to remember");
+    }
+
+    #[test]
+    fn two_viewers_keep_what_the_other_changed() {
+        let start = Config {
+            window: WindowConfig { follow_cursor: true, ..Default::default() },
+            models: vec![settled("hero", "walk", 1.0), settled("villain", "laugh", 1.0)],
+            ..Default::default()
+        };
+        let mut models = state().models;
+        models.push(entry("new", &["idle"]));
+        let open = || ViewerState::from_config(&start, models.clone());
+
+        // One resizes the hero and the new character, and changes two options.
+        let mut one = open();
+        one.set_scale(3.0);
+        one.select_model(2);
+        one.set_scale(2.0);
+        one.toggle_always_on_top();
+        one.toggle_follow_cursor();
+        // The other mirrors the villain back and changes the other two.
+        let mut two = open();
+        two.next_model();
+        two.toggle_flip();
+        two.toggle_click_through();
+        two.toggle_half_rate();
+
+        for (first, last, active) in [(&one, &two, 1), (&two, &one, 2)] {
+            let mut file = start.clone();
+            first.write_into(&mut file);
+            last.write_into(&mut file);
+            let expected = Config {
+                window: WindowConfig {
+                    always_on_top: false,
+                    click_through: true,
+                    follow_cursor: false,
+                    half_rate: true,
+                    ..Default::default()
+                },
+                models: vec![
+                    ModelConfig { scale: 3.0, ..settled("hero", "walk", 1.0) },
+                    ModelConfig { flip_x: false, ..settled("villain", "laugh", 1.0) },
+                    ModelConfig { scale: 2.0, ..ModelConfig::new("new.a2dpack") },
+                ],
+                active,
+                ..Default::default()
+            };
+            assert_eq!(file, expected);
+        }
+    }
+
+    #[test]
+    fn a_viewer_with_no_character_of_its_own_to_remember_keeps_the_others_choice() {
+        let start = Config {
+            models: ["away", "hero", "villain"].map(|n| settled(n, "walk", 1.0)).to_vec(),
+            ..Default::default()
+        };
+        let stand_in = ViewerState::from_config(&start, state().models);
+        assert!(stand_in.is_stand_in());
+        let mut bundle = ModelEntry { reopenable: false, ..entry("bundle", &["idle"]) };
+        bundle.package = PathBuf::from("bundle.bin");
+        let raw = ViewerState::from_config_preferring(&start, vec![bundle], Some(std::path::Path::new("bundle.bin")));
+
+        // The other viewer has picked the villain and closed.
+        let file = Config { active: 2, ..start };
+        for viewer in [stand_in, raw] {
+            let mut saved = file.clone();
+            viewer.write_into(&mut saved);
+            assert_eq!(saved, file);
+        }
     }
 
     #[test]

@@ -182,6 +182,10 @@ animated2d preview  <package.a2dpack> -o <dir>  # 0.0 / 0.25 / 0.5 / 1.0 秒を 
 - 選択中のモデルと、キャラクターごとのアニメーション、拡大率、位置、左右反転（Spine と
   Cubism のパッケージ。直接開いた Unity バンドルだけは記憶しません）
 
+ビューアを同時に複数開いた場合、閉じるときに各ビューアは自分が変更した設定だけを
+書き込みます。ウィンドウの位置とサイズ、選択中のモデルは、原則として最後に閉じたものが
+残ります（最小化したまま閉じた場合など、記録できる値がないときは変わりません）。
+
 保存先は、Windows では `%APPDATA%\animated2d\config.json`、
 macOS では `~/Library/Application Support/animated2d/config.json`、それ以外では
 `$XDG_CONFIG_HOME/animated2d/config.json` です。環境変数 `A2D_CONFIG_DIR` で上書き

@@ -310,10 +310,15 @@ impl Config {
     /// inside the app. The next save replaces the file, so it is copied first;
     /// if that fails too, saving is off for this run.
     pub fn load_from(path: &Path) -> (Config, LoadReport) {
+        Config::load_or(path, Config::default())
+    }
+
+    /// [`load_from`](Config::load_from) with the settings to fall back to.
+    fn load_or(path: &Path, fallback: Config) -> (Config, LoadReport) {
         let mut report = LoadReport::new();
         let parsed = match std::fs::read_to_string(path) {
             Ok(text) => Config::from_json(&text).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), report),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (fallback, report),
             Err(e) => Err(e.to_string()),
         };
         match parsed {
@@ -327,8 +332,9 @@ impl Config {
                     Ok(copy) => format!("the old file is kept as {}", copy.display()),
                     Err(e) => format!("it could not be copied ({e}), so settings are not saved this time"),
                 };
-                report.note(format!("{} could not be read ({e}); using defaults; {kept}", path.display()));
-                (Config { keep_file: copied.is_err(), ..Config::default() }, report)
+                report
+                    .note(format!("{} could not be read ({e}), so its settings are not used; {kept}", path.display()));
+                (Config { keep_file: copied.is_err(), ..fallback }, report)
             }
         }
     }
@@ -372,6 +378,19 @@ impl Config {
     pub fn save(&self) -> Result<(), DecodeError> {
         let path = config_path().ok_or_else(|| DecodeError::corrupt("no writable config directory was found"))?;
         self.save_to(&path)
+    }
+
+    /// The settings as the file holds them now, to write this run's changes
+    /// into: another viewer may have saved since `self` was loaded. `self` where
+    /// there is no usable file.
+    // shortcut: nothing locks the file, so what one viewer saves between
+    // another's read and write, at its start or its end, is lost; lock it if
+    // that is ever seen.
+    pub(crate) fn reload(&self) -> (Config, LoadReport) {
+        match config_path() {
+            Some(path) => Config::load_or(&path, self.clone()),
+            None => (self.clone(), LoadReport::new()),
+        }
     }
 }
 
@@ -788,7 +807,7 @@ mod tests {
             let _ = Config::load_from(&path);
             let (config, report) = Config::load_from(&path);
             assert_eq!(config, Config::default());
-            assert!(report.to_string().contains("using defaults"), "{report}");
+            assert!(report.to_string().contains("its settings are not used"), "{report}");
             // Quitting replaces the file; what the user had must survive that.
             config.save_to(&path).unwrap();
         }
@@ -841,6 +860,21 @@ mod tests {
         let (loaded, report) = Config::load_from(&path);
         assert_eq!(loaded, sample());
         assert!(report.is_empty(), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reloading_a_file_that_is_gone_or_broken_gives_the_settings_at_hand() {
+        let dir = scratch("gone");
+        let path = dir.join("config.json");
+        let (config, report) = Config::load_or(&path, sample());
+        assert_eq!(config, sample());
+        assert!(report.is_empty(), "{report}");
+
+        std::fs::write(&path, "{ broken").unwrap();
+        let (config, report) = Config::load_or(&path, sample());
+        assert_eq!(config, sample());
+        assert!(report.to_string().contains("the old file is kept as"), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
