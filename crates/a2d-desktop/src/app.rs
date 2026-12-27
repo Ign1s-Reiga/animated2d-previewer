@@ -20,7 +20,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId, WindowLevel};
 
-use crate::config::{absolute_path, has_manifest, is_dead_entry, Config, CONFIG_VERSION, MAX_WINDOW, MIN_WINDOW};
+use crate::config::{
+    absolute_path, has_manifest, is_dead_entry, Config, Place, CONFIG_VERSION, MAX_WINDOW, MIN_WINDOW,
+};
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
 use crate::state::{Action, ViewerState};
@@ -603,13 +605,14 @@ impl App {
         event_loop: &ActiveEventLoop,
         no_redirection_bitmap: bool,
     ) -> Result<Arc<Window>, ViewerError> {
-        let (w, h) = self.config.window.size;
+        // Where this model last stood, else where the last window was.
+        let last = &self.config.window;
+        let own = self.state.place();
+        let Place { position, size: (w, h) } = own.unwrap_or(Place { position: last.position, size: last.size });
         // A version-1 config holds a physical size; later ones a logical one.
-        let inner_size: winit::dpi::Size = if self.config.window.size_is_physical {
-            PhysicalSize::new(w, h).into()
-        } else {
-            LogicalSize::new(w, h).into()
-        };
+        let physical = own.is_none() && last.size_is_physical;
+        let inner_size: winit::dpi::Size =
+            if physical { PhysicalSize::new(w, h).into() } else { LogicalSize::new(w, h).into() };
         let attributes = Window::default_attributes()
             .with_title("animated2d")
             // Frameless and transparent: the character *is* the window.
@@ -635,12 +638,21 @@ impl App {
         let window = Arc::new(
             event_loop.create_window(attributes).map_err(|e| unsupported(format!("could not create a window: {e}")))?,
         );
-        if let Some((x, y)) = self.config.window.position {
+        // A place on a screen that is no longer there would open out of reach.
+        let shows = |at: &(i32, i32)| {
+            let mut screens = event_loop.available_monitors().peekable();
+            screens.peek().is_none()
+                || screens.any(|screen| {
+                    let size = inner_size.to_physical::<u32>(screen.scale_factor());
+                    edge::overlap((*at, size.into()), (screen.position().into(), screen.size().into()))
+                })
+        };
+        if let Some((x, y)) = position.filter(shows) {
             window.set_outer_position(PhysicalPosition::new(x, y));
             // The window was created on the primary monitor; moving it to one
             // with another scale factor makes Windows rescale it. A physical
             // size from a version-1 config is asked for again, now it is there.
-            if self.config.window.size_is_physical {
+            if physical {
                 let _ = window.request_inner_size(PhysicalSize::new(w, h));
             }
         }
@@ -1055,6 +1067,21 @@ impl App {
         }
     }
 
+    /// Where the window stands now. `None` while it is minimized: it then
+    /// reports a parked position and a 0x0 size, which would reopen it
+    /// off-screen at the minimum size.
+    fn window_place(&self) -> Option<Place> {
+        let window = &self.active.as_ref()?.window;
+        let size = window.inner_size();
+        let usable = window.is_minimized() != Some(true) && size.width > 0 && size.height > 0;
+        usable.then(|| Place {
+            position: window.outer_position().ok().map(Into::into),
+            // Logical, as `open_window` reads it back: the physical size would
+            // grow by the scale factor on every restart.
+            size: edge::logical_size((size.width, size.height), window.scale_factor()),
+        })
+    }
+
     fn change_model(&mut self, change: impl FnOnce(&mut ViewerState) -> bool) {
         if !change(&mut self.state) {
             return;
@@ -1090,21 +1117,12 @@ impl App {
         // What another viewer saved since this one started stays.
         let (mut config, reloaded) = self.config.reload();
         report.absorb(reloaded);
-        if let Some(active) = &self.active {
-            // A minimized window reports a parked position and a 0x0 size;
-            // saving them would reopen it off-screen at the minimum size.
-            let size = active.window.inner_size();
-            let usable = active.window.is_minimized() != Some(true) && size.width > 0 && size.height > 0;
-            if usable {
-                if let Ok(position) = active.window.outer_position() {
-                    config.window.position = Some((position.x, position.y));
-                }
-                // Logical, as `open_window` reads it back: the physical size
-                // would grow by the scale factor on every restart.
-                config.window.size = edge::logical_size((size.width, size.height), active.window.scale_factor());
-                config.window.size_is_physical = false;
-                config.version = CONFIG_VERSION;
-            }
+        if let Some(place) = self.window_place() {
+            self.state.set_place(place);
+            config.window.position = place.position.or(config.window.position);
+            config.window.size = place.size;
+            config.window.size_is_physical = false;
+            config.version = CONFIG_VERSION;
         }
         self.state.write_into(&mut config);
         if let Err(e) = config.save() {

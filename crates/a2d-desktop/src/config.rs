@@ -65,6 +65,17 @@ impl Default for WindowConfig {
     }
 }
 
+/// Where a window stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// Outer position in physical pixels. `None` where the platform does not
+    /// tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<(i32, i32)>,
+    /// In logical pixels.
+    pub size: (u32, u32),
+}
+
 /// Per-character settings, remembered across sessions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,11 +91,22 @@ pub struct ModelConfig {
     /// Mirrors the character horizontally.
     #[serde(default)]
     pub flip_x: bool,
+    /// Where a viewer that closed on it last stood. `None` until one has, which
+    /// opens it where the last window was ([`WindowConfig`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
 }
 
 impl ModelConfig {
     pub fn new(package: impl Into<PathBuf>) -> ModelConfig {
-        ModelConfig { package: package.into(), animation: None, scale: 1.0, offset: (0.0, 0.0), flip_x: false }
+        ModelConfig {
+            package: package.into(),
+            animation: None,
+            scale: 1.0,
+            offset: (0.0, 0.0),
+            flip_x: false,
+            place: None,
+        }
     }
 
     /// Display name, derived from the package directory's file stem.
@@ -157,11 +179,13 @@ impl Config {
     /// Called on load, so a hand-edited or stale file cannot produce a window
     /// nobody can see or a scale that renders nothing.
     pub fn sanitize(&mut self, report: &mut LoadReport) {
-        let (w, h) = self.window.size;
-        let clamped = (w.clamp(MIN_WINDOW, MAX_WINDOW), h.clamp(MIN_WINDOW, MAX_WINDOW));
-        if clamped != self.window.size {
-            report.note(format!("window size {w}x{h} clamped to {}x{}", clamped.0, clamped.1));
-            self.window.size = clamped;
+        let places = self.models.iter_mut().filter_map(|m| m.place.as_mut());
+        for size in places.map(|p| &mut p.size).chain([&mut self.window.size]) {
+            let (w, h) = *size;
+            *size = (w.clamp(MIN_WINDOW, MAX_WINDOW), h.clamp(MIN_WINDOW, MAX_WINDOW));
+            if *size != (w, h) {
+                report.note(format!("window size {w}x{h} clamped to {}x{}", size.0, size.1));
+            }
         }
 
         for model in &mut self.models {
@@ -537,6 +561,7 @@ mod tests {
                     scale: 1.5,
                     offset: (10.0, -20.0),
                     flip_x: true,
+                    place: Some(Place { position: Some((-300, 40)), size: (320, 480) }),
                 },
                 ModelConfig::new("villain.a2dpack"),
             ],
@@ -883,8 +908,13 @@ mod tests {
         let mut config =
             Config { window: WindowConfig { size: (1, 999_999), ..Default::default() }, ..Default::default() };
         let mut report = LoadReport::new();
+        config
+            .models
+            .push(ModelConfig { place: Some(Place { position: None, size: (999_999, 1) }), ..ModelConfig::new("a") });
         config.sanitize(&mut report);
         assert_eq!(config.window.size, (MIN_WINDOW, MAX_WINDOW));
+        assert_eq!(config.models[0].place.unwrap().size, (MAX_WINDOW, MIN_WINDOW));
+        assert_eq!(report.len(), 2, "{report}");
         assert!(report.to_string().contains("clamped"), "{report}");
     }
 

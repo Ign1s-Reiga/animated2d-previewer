@@ -100,6 +100,14 @@ pub fn logical_size(physical: (u32, u32), scale_factor: f64) -> (u32, u32) {
     (to(physical.0), to(physical.1))
 }
 
+/// Whether two rectangles, each a position and a size, share any pixel.
+pub fn overlap(a: ((i32, i32), (u32, u32)), b: ((i32, i32), (u32, u32))) -> bool {
+    let meet = |a: i32, a_len: u32, b: i32, b_len: u32| {
+        i64::from(a) < i64::from(b) + i64::from(b_len) && i64::from(b) < i64::from(a) + i64::from(a_len)
+    };
+    meet(a.0 .0, a.1 .0, b.0 .0, b.1 .0) && meet(a.0 .1, a.1 .1, b.0 .1, b.1 .1)
+}
+
 /// The largest inner size, in physical pixels, a window may be dragged to: the
 /// configured logical maximum at this scale, but never more than the device
 /// can make a texture, since the surface is as big as the window. Never below
@@ -136,6 +144,16 @@ pub fn clear_color(hovered: bool, click_through: bool, hidden: bool, alpha: wgpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangles_overlap_when_they_share_a_pixel() {
+        let screen = ((-1280, 200), (1280, 720));
+        let on = |at| overlap((at, (300, 400)), screen);
+        assert!(on((-1000, 300)) && on((-1500, 900)), "inside, and hanging over a corner");
+        assert!(on((-1, 919)) && !on((0, 919)) && !on((-1, 920)), "to the last pixel on the far sides");
+        assert!(on((-1579, -199)) && !on((-1580, -199)) && !on((-1579, -200)), "and on the near ones");
+        assert!(!on((i32::MIN, i32::MAX)));
+    }
 
     const SIZE: (u32, u32) = (400, 300);
 
