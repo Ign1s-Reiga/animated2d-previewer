@@ -31,7 +31,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use a2d_desktop::{Config, CONFIG_DIR_ENV};
+use a2d_desktop::{Config, Place, CONFIG_DIR_ENV};
 
 #[path = "support/mod.rs"]
 mod support;
@@ -296,6 +296,32 @@ fn quitting_keeps_what_another_viewer_saved_meanwhile() {
     let saved: Vec<_> = config.models.iter().map(|m| (&m.package, m.scale)).collect();
     assert_eq!(saved, [(&package, 2.5), (&other, 1.0)]);
     assert_eq!(config.active, 0, "the viewer that closed last is the one to reopen");
+}
+
+#[test]
+fn a_character_opens_where_its_window_last_stood() {
+    let (_dir, package, config_dir) = prepare("place");
+    let config_file = config_dir.join("config.json");
+    let mut config = Config::default();
+    config.window.position = Some((40, 50));
+    config.add_or_select(&package);
+    // The second place is on no screen, so the platform picks one instead.
+    let own = Place { position: Some((210, 120)), size: (300, 400) };
+    let away = Place { position: Some((-30_000, -30_000)), ..own };
+    for (place, kept) in [(own, true), (away, false)] {
+        config.models[0].place = Some(place);
+        config.save_to(&config_file).expect("the config should be writable");
+        let Some(stdout) = run_or_skip(&package, &config_dir) else { return };
+        assert!(presented_frames(&stdout) > 0, "{stdout}");
+        let (saved, _) = Config::load_from(&config_file);
+        // Wayland does not tell where a window is.
+        if matches!(saved.models[0].place, Some(Place { position: None, .. })) {
+            return;
+        }
+        assert_eq!(saved.models[0].place == Some(place), kept, "{saved:?}");
+        assert_eq!(saved.window.position, saved.models[0].place.and_then(|p| p.position), "the last window's place");
+        assert_eq!(saved.window.size, own.size);
+    }
 }
 
 #[test]

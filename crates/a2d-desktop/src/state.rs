@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use a2d_core::Vec2;
 
-use crate::config::{Config, ModelConfig, MAX_SCALE, MIN_SCALE};
+use crate::config::{Config, ModelConfig, Place, MAX_SCALE, MIN_SCALE};
 
 /// A character the viewer knows how to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +82,7 @@ pub struct ViewerState {
     follow_cursor: bool,
     half_rate: bool,
     drag: Option<Drag>,
+    place: Option<Place>,
     /// The config this was built from, to tell what has changed since.
     start: Config,
     /// Set whenever something changed that the config should remember.
@@ -106,9 +107,17 @@ impl Default for ViewerState {
             follow_cursor: false,
             half_rate: false,
             drag: None,
+            place: None,
             start: Config::default(),
             dirty: false,
         }
+    }
+}
+
+/// Overwrites `saved` with `now` if that is not what it was `before`.
+fn keep<T: PartialEq>(saved: &mut T, before: T, now: T) {
+    if now != before {
+        *saved = now;
     }
 }
 
@@ -186,6 +195,7 @@ impl ViewerState {
         self.scale = saved.map_or(1.0, |c| c.scale.clamp(MIN_SCALE, MAX_SCALE));
         self.offset = saved.map_or(Vec2::ZERO, |c| Vec2::new(c.offset.0, c.offset.1));
         self.flip_x = saved.is_some_and(|c| c.flip_x);
+        self.place = saved.and_then(|c| c.place);
         self.animation = remembered.unwrap_or_else(|| self.default_animation_index());
         self.shown = None;
     }
@@ -203,6 +213,7 @@ impl ViewerState {
             scale: self.scale,
             offset: (self.offset.x, self.offset.y),
             flip_x: self.flip_x,
+            place: self.place,
         })
     }
 
@@ -214,17 +225,11 @@ impl ViewerState {
     /// when the active model can be remembered and is not standing in for one
     /// that did not load, which may be back next time.
     pub fn write_into(&self, config: &mut Config) {
-        let start = &self.start.window;
-        for (now, before, saved) in [
-            (self.always_on_top, start.always_on_top, &mut config.window.always_on_top),
-            (self.click_through, start.click_through, &mut config.window.click_through),
-            (self.follow_cursor, start.follow_cursor, &mut config.window.follow_cursor),
-            (self.half_rate, start.half_rate, &mut config.window.half_rate),
-        ] {
-            if now != before {
-                *saved = now;
-            }
-        }
+        let (start, window) = (&self.start.window, &mut config.window);
+        keep(&mut window.always_on_top, start.always_on_top, self.always_on_top);
+        keep(&mut window.click_through, start.click_through, self.click_through);
+        keep(&mut window.follow_cursor, start.follow_cursor, self.follow_cursor);
+        keep(&mut window.half_rate, start.half_rate, self.half_rate);
         let mut active = config.active;
         // The active model goes last: a package listed under two spellings is
         // loaded twice, and what the user just set must win.
@@ -232,12 +237,21 @@ impl ViewerState {
             let Some(model) = self.models.get(i).filter(|m| m.reopenable) else { continue };
             let entry = if i == self.active { self.snapshot() } else { self.settings.get(&i).cloned() };
             let entry = entry.unwrap_or_else(|| ModelConfig::new(&model.package));
-            let before = self.start.models.iter().find(|m| m.package == model.package).cloned();
-            let changed = entry != before.unwrap_or_else(|| ModelConfig::new(&model.package));
             let known = config.models.len();
             let at = config.add_or_select(&model.package);
-            if changed || at == known {
-                config.models[at] = entry;
+            let saved = &mut config.models[at];
+            if at == known {
+                *saved = entry;
+            } else {
+                let before = self.start.models.iter().find(|m| m.package == model.package).cloned();
+                let before = before.unwrap_or_else(|| ModelConfig::new(&model.package));
+                // By name, so that a field added later cannot be left out.
+                let ModelConfig { package: _, animation, scale, offset, flip_x, place } = entry;
+                keep(&mut saved.animation, before.animation, animation);
+                keep(&mut saved.scale, before.scale, scale);
+                keep(&mut saved.offset, before.offset, offset);
+                keep(&mut saved.flip_x, before.flip_x, flip_x);
+                keep(&mut saved.place, before.place, place);
             }
             if i == self.active && !self.stand_in {
                 active = at;
@@ -333,6 +347,18 @@ impl ViewerState {
     /// Whether to draw on every second display refresh only.
     pub fn half_rate(&self) -> bool {
         self.half_rate
+    }
+
+    /// Where a viewer that closed on the active model last stood. `None` when
+    /// none has.
+    pub fn place(&self) -> Option<Place> {
+        self.place
+    }
+
+    /// Records where the window stands, for the active model. Asked for only
+    /// before saving, so passing through a model leaves its place alone.
+    pub fn set_place(&mut self, place: Place) {
+        self.place = Some(place);
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -1152,6 +1178,35 @@ mod tests {
     }
 
     #[test]
+    fn each_character_remembers_where_its_window_stood() {
+        let at = |x| Place { position: Some((x, 0)), size: (300, 400) };
+        let hero = ModelConfig { place: Some(at(1)), ..ModelConfig::new("hero.a2dpack") };
+        let mut config = Config { models: vec![hero], ..Default::default() };
+
+        let mut s = ViewerState::from_config(&config, state().models);
+        assert_eq!(s.place(), Some(at(1)));
+        s.next_model();
+        assert_eq!(s.place(), None, "the hero's place is not the villain's");
+        s.set_place(at(2));
+        s.write_into(&mut config);
+        let places = |config: &Config| config.models.iter().map(|m| m.place).collect::<Vec<_>>();
+        assert_eq!(places(&config), [Some(at(1)), Some(at(2))]);
+
+        // Passing through a character, or closing while minimized, which records
+        // no place, changes nothing.
+        let mut s = ViewerState::from_config(&config, state().models);
+        s.next_model();
+        s.write_into(&mut config);
+        assert_eq!(places(&config), [Some(at(1)), Some(at(2))]);
+
+        let named = |name: &str| {
+            ViewerState::from_config_preferring(&config, state().models, Some(std::path::Path::new(name))).place()
+        };
+        assert_eq!((named("hero.a2dpack"), named("villain.a2dpack")), (Some(at(1)), Some(at(2))));
+        assert_eq!(ViewerState::from_config(&Config::default(), state().models).place(), None);
+    }
+
+    #[test]
     fn two_viewers_keep_what_the_other_changed() {
         let start = Config {
             window: WindowConfig { follow_cursor: true, ..Default::default() },
@@ -1169,8 +1224,10 @@ mod tests {
         one.set_scale(2.0);
         one.toggle_always_on_top();
         one.toggle_follow_cursor();
-        // The other mirrors the villain back and changes the other two.
+        // The other moves the hero, mirrors the villain back and changes the
+        // other two.
         let mut two = open();
+        two.set_offset(Vec2::new(7.0, 8.0));
         two.next_model();
         two.toggle_flip();
         two.toggle_click_through();
@@ -1189,7 +1246,7 @@ mod tests {
                     ..Default::default()
                 },
                 models: vec![
-                    ModelConfig { scale: 3.0, ..settled("hero", "walk", 1.0) },
+                    ModelConfig { scale: 3.0, offset: (7.0, 8.0), ..settled("hero", "walk", 1.0) },
                     ModelConfig { flip_x: false, ..settled("villain", "laugh", 1.0) },
                     ModelConfig { scale: 2.0, ..ModelConfig::new("new.a2dpack") },
                 ],
