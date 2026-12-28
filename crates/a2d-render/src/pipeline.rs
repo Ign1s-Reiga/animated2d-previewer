@@ -20,7 +20,7 @@ use crate::gpu::GpuContext;
 pub const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
 /// Format of the textured-mask coverage target.
-pub(crate) const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+pub(crate) const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Reference value the stencil test compares against. Masked geometry draws
 /// where the stencil is *not* this, i.e. wherever the mask polygon covered.

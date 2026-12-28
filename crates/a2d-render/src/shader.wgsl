@@ -25,7 +25,7 @@ struct Camera {
 @group(1) @binding(0) var page: texture_2d<f32>;
 @group(1) @binding(1) var page_sampler: sampler;
 
-// Coverage of the textured mask in force, one linear channel, target-sized.
+// Coverage of up to four textured masks, one per linear channel, target-sized.
 @group(2) @binding(0) var mask_coverage: texture_2d<f32>;
 
 struct VertexIn {
@@ -33,6 +33,7 @@ struct VertexIn {
     @location(1) uv: vec2<f32>,
     @location(2) light: vec4<f32>,
     @location(3) dark: vec4<f32>,
+    @builtin(instance_index) channel: u32,
 };
 
 struct VertexOut {
@@ -40,6 +41,7 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
     @location(1) light: vec4<f32>,
     @location(2) dark: vec4<f32>,
+    @location(3) @interpolate(flat, either) channel: vec4<f32>,
 };
 
 @vertex
@@ -50,6 +52,8 @@ fn vs_main(in: VertexIn) -> VertexOut {
     // A colour curve can overshoot 1, which would brighten instead of tint.
     out.light = saturate(in.light);
     out.dark = saturate(in.dark);
+    // The draw's first instance names the mask's channel of the coverage target.
+    out.channel = vec4<f32>(vec4<u32>(in.channel) == vec4<u32>(0u, 1u, 2u, 3u));
     return out;
 }
 
@@ -76,7 +80,7 @@ fn fs_mesh(in: VertexOut) -> @location(0) vec4<f32> {
 // Clipping by a textured mask, or by the rest of it. The whole premultiplied
 // output is scaled, so every blend mode fades correctly.
 fn covered(in: VertexOut) -> f32 {
-    return textureLoad(mask_coverage, vec2<i32>(in.clip.xy), 0).r;
+    return dot(textureLoad(mask_coverage, vec2<i32>(in.clip.xy), 0), in.channel);
 }
 
 @fragment
@@ -89,11 +93,11 @@ fn fs_mesh_uncovered(in: VertexOut) -> @location(0) vec4<f32> {
     return shade(in) * (1.0 - covered(in));
 }
 
-// Textured mask layers. Writes the page's alpha (linear) into a single-channel linear target, where
-// `One, OneMinusSrc` blending builds the union. Tints do not count.
+// Textured mask layers. Writes the page's alpha (linear) into its mask's channel of a linear target,
+// where `One, OneMinusSrc` blending builds the union and leaves the other channels. Tints do not count.
 @fragment
 fn fs_coverage(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(page_texel(in).a);
+    return page_texel(in).a * in.channel;
 }
 
 // Outline masks. Shares the vertex format so masks and meshes can live in one
