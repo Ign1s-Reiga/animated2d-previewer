@@ -6,6 +6,7 @@
 //! passes on a headless box — set `A2D_REQUIRE_GPU=1` to turn that skip into a
 //! failure, which is what CI on a machine that *should* have a GPU wants.
 
+use a2d_core::ir::atlas::TextureFilter;
 use a2d_core::{BlendMode, MaskId, RenderList, RenderMesh, Rgb, Rgba, TextureId, Vec2};
 use a2d_render::{Camera, FrameSettings, GpuContext, OffscreenTarget, Renderer, Rgba8Image, SamplerConfig, Viewport};
 
@@ -266,15 +267,40 @@ fn a_page_drawn_much_smaller_is_averaged() {
     let side = 64;
     let pixels = (0..side * side).flat_map(|i| if i % side % 8 == 3 { [255; 4] } else { [0, 0, 0, 255] }).collect();
     let page = Rgba8Image { width: side, height: side, pixels };
-    renderer.textures_mut().upload(&gpu, "lines", &page, false, SamplerConfig::default()).expect("the page uploads");
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    for min_filter in [TextureFilter::MipMapLinearLinear, TextureFilter::Linear] {
+        let config = SamplerConfig { min_filter, ..Default::default() };
+        let id = renderer.textures_mut().upload(&gpu, "lines", &page, false, config).expect("the page uploads");
+        let mut mesh = quad(Vec2::ZERO, Vec2::new(8.0, 8.0), Rgba::WHITE, BlendMode::Normal);
+        mesh.texture = id;
+        let mut list = RenderList::new();
+        list.push_mesh(mesh);
+        let image = render(&gpu, &mut renderer, &target, &list);
+        for x in 1..7 {
+            let p = pixel(&image, x, SIZE - 4);
+            assert!((28..=36).contains(&p[0]), "{min_filter:?}: one white line in eight is 32, got {p:?} at {x}");
+        }
+    }
+}
+
+/// Drawn at a quarter of its size and half a pixel off, a black and white page
+/// has 64 next to its edge from the level of that size, and 0 from the one
+/// before. Halfway between them is 32.
+#[test]
+fn a_shrunken_page_is_drawn_half_a_level_sharper() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    let pixels = (0..64 * 64).flat_map(|i| if i % 64 < 34 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let page = Rgba8Image { width: 64, height: 64, pixels };
+    // Not `Linear` both ways, which would add anisotropic filtering.
+    let config = SamplerConfig { mag_filter: TextureFilter::Nearest, ..Default::default() };
+    renderer.textures_mut().upload(&gpu, "halves", &page, true, config).expect("the page uploads");
     let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
     let mut list = RenderList::new();
-    list.push_mesh(quad(Vec2::ZERO, Vec2::new(8.0, 8.0), Rgba::WHITE, BlendMode::Normal));
+    list.push_mesh(quad(Vec2::new(0.5, 0.0), Vec2::new(16.5, 16.0), Rgba::WHITE, BlendMode::Normal));
     let image = render(&gpu, &mut renderer, &target, &list);
-    for x in 1..7 {
-        let p = pixel(&image, x, SIZE - 4);
-        assert!((28..=36).contains(&p[0]), "one white line in eight is 32, got {p:?} at {x}");
-    }
+    let p = pixel(&image, 8, SIZE - 8);
+    assert!((20..=44).contains(&p[0]), "got {p:?}");
 }
 
 /// Squashed to a quarter of its height, a page is still as sharp across.
@@ -302,7 +328,7 @@ fn a_page_squashed_one_way_stays_sharp_the_other_way() {
 /// panics on one it refuses.
 #[test]
 fn every_pair_of_filters_makes_a_sampler() {
-    use a2d_core::ir::atlas::TextureFilter::*;
+    use TextureFilter::*;
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(gpu.clone());
     let all =

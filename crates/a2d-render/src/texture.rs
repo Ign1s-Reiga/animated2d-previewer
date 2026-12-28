@@ -218,14 +218,13 @@ fn filter_mode(filter: TextureFilter) -> wgpu::FilterMode {
 }
 
 /// The GPU filter between mip levels, or `None` for a filter that uses only the
-/// page itself.
+/// page itself. `Linear` gets levels although it names none: a page drawn small
+/// would break into dots.
 fn mip_filter(filter: TextureFilter) -> Option<wgpu::FilterMode> {
     match filter {
-        TextureFilter::Nearest | TextureFilter::Linear => None,
+        TextureFilter::Nearest => None,
         TextureFilter::MipMapNearestNearest | TextureFilter::MipMapLinearNearest => Some(wgpu::FilterMode::Nearest),
-        TextureFilter::MipMap | TextureFilter::MipMapNearestLinear | TextureFilter::MipMapLinearLinear => {
-            Some(wgpu::FilterMode::Linear)
-        }
+        _ => Some(wgpu::FilterMode::Linear),
     }
 }
 
@@ -689,7 +688,7 @@ mod tests {
         use wgpu::FilterMode::{Linear, Nearest};
         for (filter, within, between) in [
             (TextureFilter::Nearest, Nearest, None),
-            (TextureFilter::Linear, Linear, None),
+            (TextureFilter::Linear, Linear, Some(Linear)),
             (TextureFilter::MipMap, Linear, Some(Linear)),
             (TextureFilter::MipMapNearestNearest, Nearest, Some(Nearest)),
             (TextureFilter::MipMapLinearNearest, Linear, Some(Nearest)),

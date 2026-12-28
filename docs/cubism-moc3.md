@@ -1022,10 +1022,9 @@ combines windows in linear light, where neither way is exact.
 
 ### Pages drawn smaller are averaged
 
-A page is often 4096 pixels wide and the window a few hundred. Each page of a
-Cubism model gets smaller copies (mipmaps), and drawing blends between the two
-nearest in size. Without them most texels are skipped, which breaks thin lines
-into dots.
+A page is often 4096 pixels wide and the window a few hundred. Each page gets
+smaller copies (mipmaps), and drawing blends between the two nearest in size.
+Without them most texels are skipped, which breaks thin lines into dots.
 
 Colours are scaled by their alpha before that, once. Mixing neighbours first
 would let what the page stores under its transparent parts darken every edge.
@@ -1038,7 +1037,28 @@ filtering), which Live2D's OpenGL and Web samples do not use. Without it one
 real model's soft frame, a strip shrunk far more one way than the other, spread
 its glow visibly wider than before there were smaller copies.
 
-A Spine page follows the filter its atlas names.
+*Ours*: the copies are read half a level sharper than the graphics card would
+pick. Real models were drawn 512 and 256 pixels wide and compared with the same
+picture drawn 2048 wide and averaged down (mean difference per channel, of 255):
+
+| | no copies | copies | half a level sharper |
+|---|---|---|---|
+| 13 Cubism models at 512 | 1.24 | 0.90 | 0.52 |
+| 13 Cubism models at 256 | 2.33 | 1.42 | 0.82 |
+| 20 Spine rigs at 512 | 0.93 | 0.71 | 0.46 |
+| 20 Spine rigs at 256 | 2.01 | 1.18 | 0.71 |
+
+A quarter and three quarters of a level were tried too: half was best for Spine
+and three quarters slightly better for Cubism. Half also flickered least: over
+ten frames in a row of six Cubism models, the change from frame to frame missed
+that of the averaged picture by 0.135 at 512, against 0.156 without the shift
+and 0.32 without copies.
+
+*Ours*: a Spine page gets copies too when its atlas says `Linear`, which asks for
+none. Of 60 real rigs, 59 came closer to the averaged picture at 512 (the last
+one stayed the same), and all did at 256 and at 128. The ten spots that got
+worst at 512 and 256 were looked at enlarged: softer, with no colour from a
+neighbouring region. A page whose atlas says `Nearest` is drawn without copies.
 
 ## 6a. Blend shapes and keyform colours (versions 4 and 5)
 

@@ -53,8 +53,14 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
+// Half a mip level sharper than the GPU would pick: closer to a large picture
+// scaled down, and no more flicker. Measured in docs/cubism-moc3.md.
+fn page_texel(in: VertexOut) -> vec4<f32> {
+    return textureSampleBias(page, page_sampler, in.uv, -0.5);
+}
+
 fn shade(in: VertexOut) -> vec4<f32> {
-    let tex = textureSample(page, page_sampler, in.uv);
+    let tex = page_texel(in);
     // With dark = 0 this is `tex.rgb * light.rgb`; with a dark colour it lifts
     // the shadowed end of the ramp towards `dark.rgb`.
     let rgb = ((tex.a - 1.0) * in.dark.a + 1.0 - tex.rgb) * in.dark.rgb + tex.rgb * in.light.rgb;
@@ -87,7 +93,7 @@ fn fs_mesh_uncovered(in: VertexOut) -> @location(0) vec4<f32> {
 // `One, OneMinusSrc` blending builds the union. Tints do not count.
 @fragment
 fn fs_coverage(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSample(page, page_sampler, in.uv).a);
+    return vec4<f32>(page_texel(in).a);
 }
 
 // Outline masks. Shares the vertex format so masks and meshes can live in one
