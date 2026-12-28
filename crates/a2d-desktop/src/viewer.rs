@@ -37,10 +37,6 @@ pub enum ViewerError {
     NotOpened(PathBuf),
 }
 
-/// Starts every note that repeats what the importer recorded in a package, which
-/// is how [`Viewer::load_all`] tells those from a problem found while loading.
-pub const RECORDED_AT_IMPORT: &str = "recorded at import: ";
-
 /// One package, decoded and ready to play.
 pub struct LoadedModel {
     pub package_path: PathBuf,
@@ -62,9 +58,8 @@ pub struct LoadedModel {
     /// is not what anyone wants, so the frame is taken from the opening
     /// animation and then held, and movement happens *within* it.
     framing: Aabb,
-    /// Texture pages as stored, kept so a model can be re-uploaded when it
-    /// becomes active again without re-reading the package from disk. A model
-    /// that is the viewer's only one gives up the pixels once they are uploaded.
+    /// Texture pages as stored. Unless `kept`, a model gives up the pixels once
+    /// they are uploaded.
     pages: Vec<(String, Option<Rgba8Image>, bool, SamplerConfig)>,
     idle: IdleDirector,
     follow: Follow,
@@ -75,6 +70,9 @@ pub struct LoadedModel {
     /// Whether the user's pick hands back in a cycle and so never settles; a
     /// reaction would break it, so a click then does nothing.
     cyclic_pick: bool,
+    /// It cannot be read from disk again while others are listed, so it is kept
+    /// with its pixels.
+    pub(crate) kept: bool,
 }
 
 /// The seed for the reaction choice: the name's hash mixed with the clock, so
@@ -195,6 +193,7 @@ impl LoadedModel {
             last_reaction: None,
             cyclic_pick: false,
             reopenable: true,
+            kept: false,
         })
     }
 
@@ -228,6 +227,7 @@ impl LoadedModel {
             last_reaction: None,
             cyclic_pick: false,
             reopenable: false,
+            kept: false,
         }
     }
 
@@ -414,77 +414,75 @@ impl LoadedModel {
     }
 }
 
+/// Marks which of the caller's `models` stay in memory when another is shown,
+/// given how many characters are `listed`.
+pub(crate) fn mark_kept(models: &mut [LoadedModel], listed: usize) {
+    for model in models {
+        model.kept = !model.reopenable && listed > 1;
+    }
+}
+
+/// The model of `package`: the one held in `kept`, else opened by the host's
+/// opener, which makes it one that can be opened again.
+pub(crate) fn take_or_open(
+    kept: &mut Vec<LoadedModel>,
+    package: &Path,
+    open: &dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
+    report: &mut LoadReport,
+) -> Result<LoadedModel, ViewerError> {
+    match kept.iter().position(|m| m.package_path == package) {
+        Some(at) => Ok(kept.remove(at)),
+        None => open(package, report).map(LoadedModel::reopenable),
+    }
+}
+
+/// Puts the model's pages in place of those uploaded before. On an error those
+/// stay, and the model keeps its pixels.
+fn upload(renderer: &mut Renderer, gpu: &GpuContext, model: &mut LoadedModel) -> Result<(), ViewerError> {
+    let placeholder = Rgba8Image::solid(2, 2, [255, 0, 255, 255]);
+    let pages = model.pages.iter().map(|(name, image, premultiplied, sampler)| match image {
+        Some(image) => (name.as_str(), image, *premultiplied, *sampler),
+        // A visible magenta placeholder, in this page's own slot.
+        None => (name.as_str(), &placeholder, false, SamplerConfig::default()),
+    });
+    renderer.textures_mut().replace_all(gpu, &pages.collect::<Vec<_>>())?;
+    if !model.kept {
+        for (_, image, ..) in &mut model.pages {
+            image.iter_mut().for_each(|image| image.pixels = Vec::new());
+        }
+    }
+    Ok(())
+}
+
 /// Draws one character at a time.
 ///
-/// Only the active model's pages are uploaded. The runtime emits
-/// `TextureId(page index)`, so two models resident at once would need separate
-/// id spaces; showing several characters simultaneously is a spec §13
-/// nice-to-have and would want that work rather than this shortcut.
+/// It holds only the model on show. The runtime emits `TextureId(page index)`,
+/// so two models resident at once would need separate id spaces; showing
+/// several characters simultaneously is a spec §13 nice-to-have and would want
+/// that work rather than this shortcut.
 #[derive(Debug)]
 pub struct Viewer {
     gpu: GpuContext,
     renderer: Renderer,
-    models: Vec<LoadedModel>,
-    active: usize,
-    /// Which model's pages are currently uploaded, so a redundant switch does
-    /// not re-upload them.
-    uploaded: Option<usize>,
+    model: LoadedModel,
     /// What the last frame drew, kept so that the next one reuses its memory.
     list: RenderList,
 }
 
 impl Viewer {
-    pub fn new(gpu: GpuContext, models: Vec<LoadedModel>) -> Result<Viewer, ViewerError> {
-        if models.is_empty() {
-            return Err(ViewerError::NoModels);
-        }
-        let renderer = Renderer::new(gpu.clone());
-        let mut viewer = Viewer { gpu, renderer, models, active: 0, uploaded: None, list: RenderList::new() };
-        viewer.upload_active()?;
-        Ok(viewer)
+    pub fn new(gpu: GpuContext, mut model: LoadedModel) -> Result<Viewer, ViewerError> {
+        let mut renderer = Renderer::new(gpu.clone());
+        upload(&mut renderer, &gpu, &mut model)?;
+        Ok(Viewer { gpu, renderer, model, list: RenderList::new() })
     }
 
-    /// Loads every package that can be loaded, reporting the ones that cannot.
-    ///
-    /// A package that fails is skipped rather than aborting the whole viewer:
-    /// one broken character should not stop the others from opening. What
-    /// `open` returns was just opened from its path, so it is reopenable.
-    ///
-    /// Notes are reported in full for the packages in `named`, the ones the
-    /// user asked for. For any other, what was recorded at import is counted in
-    /// one line, and a problem found while loading is shown with its path.
-    pub fn load_all(
-        paths: &[PathBuf],
-        named: &[PathBuf],
-        open: &dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
-        report: &mut LoadReport,
-    ) -> Vec<LoadedModel> {
-        let mut loaded = Vec::new();
-        for path in paths {
-            let mut own = LoadReport::new();
-            let opened = open(path, &mut own);
-            if named.contains(path) {
-                report.absorb(own);
-            } else {
-                let (recorded, found): (Vec<_>, Vec<_>) =
-                    own.warnings().iter().map(ToString::to_string).partition(|n| n.starts_with(RECORDED_AT_IMPORT));
-                for note in found {
-                    report.note(format!("{}: {note}", path.display()));
-                }
-                if !recorded.is_empty() {
-                    report.note(format!(
-                        "{}: {} note(s) recorded at import not shown; open that package to see them",
-                        path.display(),
-                        recorded.len()
-                    ));
-                }
-            }
-            match opened {
-                Ok(model) => loaded.push(model.reopenable()),
-                Err(e) => report.note(format!("{} could not be loaded: {e}", path.display())),
-            }
-        }
-        loaded
+    /// Shows `model` in place of the one on show, which `model` holds
+    /// afterwards. Unless it is `kept` it has no pixels left, and is read again
+    /// to be shown again. On an error nothing changes.
+    pub fn show(&mut self, model: &mut LoadedModel) -> Result<(), ViewerError> {
+        upload(&mut self.renderer, &self.gpu, model)?;
+        std::mem::swap(&mut self.model, model);
+        Ok(())
     }
 
     pub fn gpu(&self) -> &GpuContext {
@@ -495,62 +493,12 @@ impl Viewer {
         &self.renderer
     }
 
-    pub fn models(&self) -> &[LoadedModel] {
-        &self.models
-    }
-
-    pub fn entries(&self) -> Vec<ModelEntry> {
-        self.models.iter().map(LoadedModel::entry).collect()
-    }
-
     pub fn active(&self) -> &LoadedModel {
-        // The constructor rejects an empty list and `set_active` bounds-checks,
-        // so this index is always valid.
-        &self.models[self.active]
+        &self.model
     }
 
     pub fn active_mut(&mut self) -> &mut LoadedModel {
-        &mut self.models[self.active]
-    }
-
-    pub fn active_index(&self) -> usize {
-        self.active
-    }
-
-    /// Switches the shown model, re-uploading its pages.
-    pub fn set_active(&mut self, index: usize) -> Result<bool, ViewerError> {
-        if index >= self.models.len() || index == self.active {
-            return Ok(false);
-        }
-        self.active = index;
-        self.upload_active()?;
-        Ok(true)
-    }
-
-    fn upload_active(&mut self) -> Result<(), ViewerError> {
-        if self.uploaded == Some(self.active) {
-            return Ok(());
-        }
-        self.renderer.textures_mut().clear();
-        self.uploaded = None; // no model's pages are there until all of these are
-        let placeholder = Rgba8Image::solid(2, 2, [255, 0, 255, 255]);
-        let pages = self.models[self.active].pages.iter().map(|(name, image, premultiplied, sampler)| match image {
-            Some(image) => (name.as_str(), image, *premultiplied, *sampler),
-            // A visible magenta placeholder, in this page's own slot.
-            None => (name.as_str(), &placeholder, false, SamplerConfig::default()),
-        });
-        self.renderer.textures_mut().upload_all(&self.gpu, &pages.collect::<Vec<_>>())?;
-        // With no other model to switch to, these are never uploaded again.
-        if let [only] = &mut self.models[..] {
-            for (_, image, ..) in &mut only.pages {
-                image.iter_mut().for_each(|image| image.pixels = Vec::new());
-            }
-        }
-        // After the pages, so their slots stay put: a mesh naming a page past
-        // the list is drawn like a missing one instead of vanishing.
-        self.renderer.textures_mut().install_fallback(&self.gpu)?;
-        self.uploaded = Some(self.active);
-        Ok(())
+        &mut self.model
     }
 
     /// Starts an animation on the active model.
@@ -560,13 +508,13 @@ impl Viewer {
     /// any other loops. What the character is actually showing afterwards is
     /// [`Viewer::shown_animation`]; the pick stays the user's.
     pub fn play(&mut self, name: &str, mix: Duration) -> Result<(), ViewerError> {
-        self.models[self.active].play(name, mix)
+        self.model.play(name, mix)
     }
 
     /// The animation the active model is showing as of the last update, which
     /// differs from the user's pick while a handover is under way or after one.
     pub fn shown_animation(&self) -> Option<&str> {
-        self.models[self.active].shown_animation()
+        self.model.shown_animation()
     }
 
     /// Plays an idle variation once on the active model, then returns to
@@ -585,7 +533,7 @@ impl Viewer {
         selected: Option<&str>,
         mix: Duration,
     ) -> Result<(), ViewerError> {
-        self.models[self.active].start_idle_variation(variation, selected, mix)
+        self.model.start_idle_variation(variation, selected, mix)
     }
 
     /// Reacts to a click at `cursor` (physical pixels from the client origin)
@@ -600,13 +548,13 @@ impl Viewer {
         paused: bool,
     ) -> Result<Option<String>, ViewerError> {
         let Some(point) = cursor_to_model(camera, viewport, Some(cursor)) else { return Ok(None) };
-        self.models[self.active].react(point, mix, paused)
+        self.model.react(point, mix, paused)
     }
 
     /// Restarts the active model's idle timer, so a variation does not fire
     /// right after the user chose an animation.
     pub fn reset_idle(&mut self) {
-        self.models[self.active].idle.reset();
+        self.model.idle.reset();
     }
 
     /// Advances the active model, and returns an idle variation when one is due.
@@ -615,12 +563,12 @@ impl Viewer {
     /// itself, because whether an interaction should interrupt an idle is a
     /// policy question for the host.
     pub fn update(&mut self, dt: Duration, paused: bool) -> Result<Option<String>, ViewerError> {
-        self.models[self.active].update(dt, paused)
+        self.model.update(dt, paused)
     }
 
     /// Poses the active model at an exact time, without advancing tracks.
     pub fn pose_at(&mut self, animation: &str, time: f32) -> Result<(), ViewerError> {
-        self.models[self.active].model.pose_at(animation, time)?;
+        self.model.model.pose_at(animation, time)?;
         Ok(())
     }
 
@@ -644,7 +592,7 @@ impl Viewer {
     /// [`update`](Viewer::update) applies them through [`step_model`], before
     /// evaluating, so the pose agrees with what is drawn.
     pub(crate) fn set_frame_inputs(&mut self, inputs: FrameInputs) {
-        self.models[self.active].inputs = Some(inputs);
+        self.model.inputs = Some(inputs);
     }
 
     /// Draws the active model into `view`.
@@ -670,7 +618,7 @@ impl Viewer {
         flip_x: bool,
         clear: Rgba,
     ) -> Result<FrameStats, RenderError> {
-        let model = &mut self.models[self.active].model;
+        let model = &mut self.model.model;
         // Idempotent with `set_frame_inputs`; kept so callers that never call it
         // (the CLI) still get the mirroring.
         model.set_scale(Vec2::new(if flip_x { -1.0 } else { 1.0 }, 1.0));
@@ -1648,44 +1596,30 @@ mod tests {
     }
 
     #[test]
-    fn an_unnamed_packages_import_notes_are_counted_and_its_problems_shown() {
-        let open = |path: &Path, report: &mut LoadReport| {
-            let name = path.to_string_lossy().into_owned();
-            if name != "clean" {
-                report.note(format!("{RECORDED_AT_IMPORT}{name} first"));
-                report.note(format!("{RECORDED_AT_IMPORT}{name} second"));
-                report.note("bad texture");
-            }
-            if name == "broken" {
-                return Err(ViewerError::NoModels);
-            }
-            Ok(loaded(scripted(vec![info("idle", None)]).0))
-        };
-        let paths = ["named", "other", "clean", "broken"].map(PathBuf::from);
-        let mut report = LoadReport::new();
-        Viewer::load_all(&paths, &paths[..1], &open, &mut report);
-        let lines: Vec<_> = report.warnings().iter().map(ToString::to_string).collect();
-        assert_eq!(
-            lines,
-            [
-                "recorded at import: named first",
-                "recorded at import: named second",
-                "bad texture",
-                "other: bad texture",
-                "other: 2 note(s) recorded at import not shown; open that package to see them",
-                "broken: bad texture",
-                "broken: 2 note(s) recorded at import not shown; open that package to see them",
-                "broken could not be loaded: no models were loaded",
-            ]
-        );
+    fn only_a_model_that_cannot_be_reopened_is_kept_and_only_beside_another() {
+        let built = || loaded(scripted(vec![info("idle", None)]).0);
+        for (listed, expected) in [(1, [false, false]), (2, [true, false])] {
+            let mut models = [built(), built().reopenable()];
+            mark_kept(&mut models, listed);
+            assert_eq!(models.map(|m| m.kept), expected, "{listed} listed");
+        }
     }
 
     #[test]
-    fn loading_a_set_skips_what_cannot_load_and_says_so() {
+    fn a_held_model_is_taken_and_any_other_is_opened() {
+        let built = || loaded(scripted(vec![info("idle", None)]).0);
+        let path = built().package_path;
+        let opens = std::cell::Cell::new(0);
+        let open = |_: &Path, _: &mut LoadReport| {
+            opens.set(opens.get() + 1);
+            Ok(built())
+        };
+        let mut kept = vec![built()];
         let mut report = LoadReport::new();
-        let loaded = Viewer::load_all(&[PathBuf::from("no/such.a2dpack")], &[], &open_spine, &mut report);
-        assert!(loaded.is_empty());
-        assert!(report.to_string().contains("could not be loaded"), "{report}");
+        let taken = take_or_open(&mut kept, &path, &open, &mut report).unwrap();
+        assert_eq!((opens.get(), kept.len(), taken.entry().reopenable), (0, 0, false));
+        let opened = take_or_open(&mut kept, &path, &open, &mut report).unwrap();
+        assert_eq!((opens.get(), opened.entry().reopenable), (1, true));
     }
 
     #[test]
@@ -1698,56 +1632,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_viewer_with_no_models_is_refused() {
-        // Requires no GPU: the emptiness check happens before any device use.
-        let err = std::panic::catch_unwind(|| {
-            // `Viewer::new` needs a GpuContext, so this asserts the shape of the
-            // error path rather than constructing one.
-            ViewerError::NoModels.to_string()
-        });
-        assert_eq!(err.unwrap(), "no models were loaded");
+    /// A model with a page of each width, one pixel high, and one without an image.
+    fn paged(widths: &[u32]) -> LoadedModel {
+        let pages = widths
+            .iter()
+            .map(|w| Some(Rgba8Image::solid(*w, 1, [255; 4])))
+            .chain([None])
+            .map(|image| ("page".to_string(), image, false, SamplerConfig::default()));
+        LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages.collect(), &mut LoadReport::new())
+    }
+
+    fn headless() -> Option<GpuContext> {
+        match GpuContext::headless() {
+            Ok(gpu) => Some(gpu),
+            Err(e) if std::env::var("A2D_REQUIRE_GPU").is_ok() => panic!("no GPU adapter: {e}"),
+            Err(_) => None,
+        }
     }
 
     #[test]
-    fn switching_back_after_a_page_failed_to_upload_restores_the_model() {
-        let gpu = match GpuContext::headless() {
-            Ok(gpu) => gpu,
-            Err(e) if std::env::var("A2D_REQUIRE_GPU").is_ok() => panic!("no GPU adapter: {e}"),
-            Err(_) => return,
-        };
+    fn a_model_that_fails_to_upload_leaves_the_one_on_show() {
+        let Some(gpu) = headless() else { return };
         let too_wide = gpu.device.limits().max_texture_dimension_2d + 1;
-        let model = |width| {
-            let page = Rgba8Image::solid(width, 1, [255; 4]);
-            let pages = vec![("page".to_string(), Some(page), false, SamplerConfig::default())];
-            LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages, &mut LoadReport::new())
-        };
-        let mut viewer = Viewer::new(gpu, vec![model(1), model(too_wide)]).unwrap();
-        let pages = viewer.renderer.textures_mut().len();
-        assert!(viewer.set_active(1).is_err());
-        assert!(viewer.set_active(0).unwrap());
-        assert_eq!(viewer.renderer.textures_mut().len(), pages);
+        let mut viewer = Viewer::new(gpu, paged(&[1])).unwrap();
+        let textures = viewer.renderer.textures_mut().len();
+        let mut next = paged(&[1, 1, too_wide]);
+        assert!(viewer.show(&mut next).is_err());
+        assert_eq!(viewer.renderer.textures_mut().len(), textures);
+        assert_eq!(viewer.active().page_count(), 2);
+        assert_eq!(next.page_count(), 4);
+        assert_eq!(next.pages[0].1.as_ref().unwrap().pixels.len(), 4, "not uploaded, so not released");
     }
 
     #[test]
-    fn only_a_model_that_can_be_switched_back_to_keeps_its_pixels() {
-        let gpu = match GpuContext::headless() {
-            Ok(gpu) => gpu,
-            Err(e) if std::env::var("A2D_REQUIRE_GPU").is_ok() => panic!("no GPU adapter: {e}"),
-            Err(_) => return,
-        };
-        let model = || {
-            let pages = [Some(Rgba8Image::solid(2, 2, [255; 4])), None]
-                .map(|image| ("page".to_string(), image, false, SamplerConfig::default()));
-            LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages.into(), &mut LoadReport::new())
-        };
-        let kept = |models| {
-            let viewer = Viewer::new(gpu.clone(), models).unwrap();
-            assert_eq!(viewer.active().missing_pages().len(), 1);
-            viewer.active().pages[0].1.as_ref().unwrap().pixels.len()
-        };
-        assert_eq!(kept(vec![model()]), 0);
-        assert_eq!(kept(vec![model(), model()]), 16);
+    fn only_a_kept_model_holds_its_pixels_after_upload() {
+        let Some(gpu) = headless() else { return };
+        let pixels = |m: &LoadedModel| m.pages[0].1.as_ref().unwrap().pixels.len();
+        let mut kept = paged(&[2]);
+        kept.kept = true;
+        let mut viewer = Viewer::new(gpu, paged(&[2])).unwrap();
+        assert_eq!(pixels(viewer.active()), 0);
+        viewer.show(&mut kept).unwrap();
+        assert_eq!(pixels(viewer.active()), 8);
+        assert_eq!(viewer.active().missing_pages().len(), 1);
+        // A kept one still has them after another takes its place.
+        let mut next = paged(&[2]);
+        viewer.show(&mut next).unwrap();
+        assert_eq!(pixels(&next), 8);
     }
 
     #[test]

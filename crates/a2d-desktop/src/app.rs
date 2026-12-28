@@ -13,6 +13,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use a2d_core::{LoadReport, Vec2};
+use a2d_pack::Manifest;
 use a2d_render::{GpuContext, RenderError, Viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -26,9 +27,9 @@ use crate::config::{
 };
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
-use crate::state::{Action, ViewerState};
+use crate::state::{Action, ModelEntry, ViewerState};
 use crate::tray::{self, Tray, TrayCommand};
-use crate::viewer::{LoadedModel, Viewer, ViewerError};
+use crate::viewer::{mark_kept, take_or_open, LoadedModel, Viewer, ViewerError};
 
 /// Crossfade applied when the user switches animation by hand.
 const MANUAL_MIX: Duration = Duration::from_millis(150);
@@ -105,8 +106,9 @@ fn idle_wake(minimized: bool, hidden: bool, now: Instant) -> Option<Instant> {
 /// How to run the viewer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
-    /// Packages to open. The first is the one shown and has to load; whatever
-    /// else loads joins the model list.
+    /// Packages to list. The first is the one shown and has to load; whatever
+    /// else has a readable manifest joins the model list, and is opened when
+    /// picked.
     /// Empty, with nothing preloaded, reopens the model that was last active.
     pub packages: Vec<PathBuf>,
     /// Quit automatically after this long.
@@ -190,11 +192,13 @@ impl RunSummary {
 
 /// Runs the viewer until the user quits.
 ///
+/// Only the model on show is loaded. The others are listed from their manifests.
+///
 /// The config supplies the remembered window placement and selection. The
 /// decoders and importers sit above this crate in the dependency order (spec
-/// §3), so the caller supplies `open`, which loads every package named or
-/// remembered, and may hand over `preloaded` models it built itself. The viewer
-/// never learns where a model came from.
+/// §3), so the caller supplies `open`, which loads the package to be shown, at
+/// start and on every switch, and may hand over `preloaded` models it built
+/// itself. The viewer never learns where a model came from.
 pub fn run_with(
     options: RunOptions,
     preloaded: Vec<LoadedModel>,
@@ -219,16 +223,10 @@ pub fn run_with(
 
     // Packages named on the command line come first, but remembered ones are
     // kept so the selector still lists everything the user has opened before.
-    let mut named: Vec<_> = options.packages.iter().map(|p| absolute_path(p)).collect();
-    let mut paths = named.clone();
+    let mut paths: Vec<_> = options.packages.iter().map(|p| absolute_path(p)).collect();
     // What the caller named is what they want to see, not whichever model
     // the config last had active.
     let preferred = preloaded.first().map(|m| m.package_path.clone()).or_else(|| paths.first().cloned());
-    // With nothing named the viewer opens on the last active model, so that is
-    // the one whose notes are wanted in full.
-    if preferred.is_none() {
-        named.extend(config.active_model().map(|m| m.package.clone()));
-    }
     for model in &config.models {
         if !paths.contains(&model.package) {
             paths.push(model.package.clone());
@@ -236,19 +234,53 @@ pub fn run_with(
     }
 
     // A preloaded model already covers its own path. Without this a remembered
-    // package would be read again and listed twice.
+    // package would be listed twice.
     paths.retain(|path| !preloaded.iter().any(|m| m.package_path == *path));
 
-    let mut models = preloaded;
-    models.extend(Viewer::load_all(&paths, &named, open, report));
-    if models.is_empty() {
-        return Err(ViewerError::NoModels);
+    let mut entries: Vec<_> = preloaded.iter().map(LoadedModel::entry).collect();
+    for path in paths {
+        match Manifest::read_from(&path) {
+            Ok(manifest) => entries.push(ModelEntry {
+                package: path,
+                display_name: manifest.display_name,
+                animations: Vec::new(),
+                default_animation: None,
+                reopenable: true,
+            }),
+            Err(e) => report.note(format!("{} could not be loaded: {e}", path.display())),
+        }
     }
-    // Another character in its place would pass for the one asked for.
-    if let Some(missing) = preferred.as_ref().filter(|p| !models.iter().any(|m| m.package_path == **p)) {
-        return Err(ViewerError::NotOpened(missing.clone()));
-    }
-    let entries: Vec<_> = models.iter().map(LoadedModel::entry).collect();
+    let mut kept = preloaded;
+    mark_kept(&mut kept, entries.len());
+
+    let shown = loop {
+        // Another character in its place would pass for the one asked for.
+        if let Some(missing) = preferred.as_ref().filter(|p| !entries.iter().any(|m| m.package == **p)) {
+            return Err(if entries.is_empty() {
+                ViewerError::NoModels
+            } else {
+                ViewerError::NotOpened(missing.clone())
+            });
+        }
+        let listed = |p: &PathBuf| entries.iter().any(|m| m.package == *p);
+        let wanted = preferred
+            .clone()
+            .or_else(|| config.active_model().map(|m| m.package.clone()).filter(listed))
+            .or_else(|| entries.first().map(|m| m.package.clone()))
+            .ok_or(ViewerError::NoModels)?;
+        match take_or_open(&mut kept, &wanted, open, report) {
+            Ok(model) => {
+                if let Some(entry) = entries.iter_mut().find(|m| m.package == wanted) {
+                    *entry = model.entry();
+                }
+                break model;
+            }
+            Err(e) => {
+                report.note(format!("{} could not be loaded: {e}", wanted.display()));
+                entries.retain(|m| m.package != wanted);
+            }
+        }
+    };
     let state = ViewerState::from_config_preferring(&config, entries, preferred.as_deref());
     if let Some(shown) = state.active_model().filter(|_| state.is_stand_in()) {
         report.note(format!("the last character could not be opened; showing {} instead", shown.display_name));
@@ -263,21 +295,23 @@ pub fn run_with(
 
     let menu_open = Arc::new(AtomicBool::new(false));
     let (click, clicks) = mpsc::channel();
-    let (proxy, open) = (event_loop.create_proxy(), menu_open.clone());
+    let (proxy, held_open) = (event_loop.create_proxy(), menu_open.clone());
     // One thread for the whole run: two would fill each other's gaps, and the
     // main loop would never get a turn. Without it the character stands still
     // behind the menu.
     let _ = std::thread::Builder::new()
-        .spawn(move || request_menu_frames(&clicks, &open, |frame| proxy.send_event(frame).is_ok()));
-    let open = menu_open.clone();
+        .spawn(move || request_menu_frames(&clicks, &held_open, |frame| proxy.send_event(frame).is_ok()));
+    let held_open = menu_open.clone();
     tray::on_click(move || {
-        open.store(true, Ordering::Relaxed);
+        held_open.store(true, Ordering::Relaxed);
         let _ = click.send(());
     });
 
     let started = Instant::now();
     let mut app = App {
-        models,
+        first: Some(shown),
+        kept,
+        open,
         state,
         config,
         active: None,
@@ -526,9 +560,13 @@ fn cursor_icon(zone: EdgeZone) -> CursorIcon {
     }
 }
 
-struct App {
-    /// Decoded models, moved into the viewer once a device exists.
-    models: Vec<LoadedModel>,
+struct App<'a> {
+    /// The model to show, moved into the viewer once a device exists.
+    first: Option<LoadedModel>,
+    /// Models held in memory and not on show; see [`LoadedModel`]'s `kept`.
+    kept: Vec<LoadedModel>,
+    /// Loads a package, for a switch.
+    open: &'a dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
     state: ViewerState,
     config: Config,
     active: Option<Active>,
@@ -594,7 +632,7 @@ struct App {
     failure: Option<ViewerError>,
 }
 
-impl App {
+impl App<'_> {
     /// Re-reads the refresh period of the monitor the window is on.
     ///
     /// Smoothing is off for hidden runs: they draw from `about_to_wait` with no
@@ -794,8 +832,7 @@ impl App {
         // reverse order. Only the device moves out (a partial move), into the
         // viewer; the other fields stay in `target` and an early return drops
         // them in declaration order: surface, composition, window.
-        let mut viewer = Viewer::new(target.gpu, std::mem::take(&mut self.models))?;
-        viewer.set_active(self.state.active_index())?;
+        let mut viewer = Viewer::new(target.gpu, self.first.take().ok_or(ViewerError::NoModels)?)?;
         if let Some(name) = self.state.animation_name() {
             viewer.play(name, Duration::ZERO)?;
         }
@@ -1086,8 +1123,14 @@ impl App {
             TrayCommand::SelectSpeed(index) => self.state.select_speed(index),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
-            TrayCommand::NextModel => self.change_model(|s| s.next_model()),
-            TrayCommand::SelectModel(index) => self.change_model(move |s| s.select_model(index)),
+            TrayCommand::NextModel => {
+                // One that cannot be opened is stepped over, or the key would
+                // stay in front of it.
+                let _ = self.state.others().into_iter().any(|index| self.change_model(index));
+            }
+            TrayCommand::SelectModel(index) => {
+                self.change_model(index);
+            }
             TrayCommand::OpenModel(index) => self.open_model(index),
             TrayCommand::ResetPlacement => {
                 self.state.set_scale(1.0);
@@ -1133,20 +1176,44 @@ impl App {
         })
     }
 
-    fn change_model(&mut self, change: impl FnOnce(&mut ViewerState) -> bool) {
-        if !change(&mut self.state) {
-            return;
+    /// Opens and shows a model. When that fails, everything stays as it was.
+    /// Returns whether it is on show now and was not before.
+    fn change_model(&mut self, index: usize) -> bool {
+        let mut next = self.state.clone();
+        if !next.select_model(index) {
+            return false;
         }
-        let index = self.state.active_index();
-        let name = self.state.animation_name().map(str::to_string);
-        let Some(active) = &mut self.active else { return };
+        let Some(entry) = next.active_model() else { return false };
+        let (path, name) = (entry.package.clone(), entry.display_name.clone());
+        let Some(active) = &mut self.active else { return false };
+
+        // shortcut: the package is read on the UI thread, so the window stands
+        // still meanwhile; load on a thread when that is too long.
+        let mut own = LoadReport::new();
+        let opened = take_or_open(&mut self.kept, &path, self.open, &mut own);
+        for note in own.warnings() {
+            self.report.note(format!("{}: {note}", path.display()));
+        }
+        let shown = opened.and_then(|mut model| {
+            next.set_active_entry(model.entry());
+            let shown = active.viewer.show(&mut model);
+            // The one shown before, or on an error the one just taken.
+            if model.kept {
+                self.kept.push(model);
+            }
+            shown
+        });
+        // The time spent loading is not time the new character has moved.
+        self.last_frame = Instant::now();
+        if let Err(e) = shown {
+            self.report.note(format!("could not switch to {name}: {e}"));
+            return false;
+        }
+
+        self.state = next;
         active.window.set_title(&self.state.title());
-        if let Err(e) = active.viewer.set_active(index) {
-            self.report.note(format!("could not switch model: {e}"));
-            return;
-        }
-        if let Some(name) = name {
-            let _ = active.viewer.play(&name, Duration::ZERO);
+        if let Some(name) = self.state.animation_name() {
+            let _ = active.viewer.play(name, Duration::ZERO);
         }
         active.viewer.reset_idle();
         // The tray's animation items belong to the model it was built for, so
@@ -1157,6 +1224,7 @@ impl App {
                 Err(e) => self.report.note(format!("tray could not be rebuilt: {e}")),
             }
         }
+        true
     }
 
     fn save_config(&mut self, report: &mut LoadReport) {
@@ -1182,7 +1250,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler<MenuFrame> for App {
+impl ApplicationHandler<MenuFrame> for App<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.active.is_some() {
             return;
