@@ -806,6 +806,10 @@ impl AnimatedModel for GenericCubismModel {
         out
     }
 
+    fn bounds_follow_pose(&self) -> bool {
+        false
+    }
+
     fn has_hit_areas(&self) -> bool {
         !self.moc.hit_areas.is_empty()
     }
@@ -957,6 +961,7 @@ mod tests {
         m.update(Duration::from_millis(500)).expect("update should not fail");
         assert_eq!(m.bounds(), before);
         assert!(!before.is_empty());
+        assert!(!m.bounds_follow_pose());
     }
 
     #[test]

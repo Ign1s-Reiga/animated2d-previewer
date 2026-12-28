@@ -219,6 +219,12 @@ pub trait AnimatedModel {
     /// Bounds of the current pose, in model space.
     fn bounds(&self) -> Aabb;
 
+    /// False when [`AnimatedModel::bounds`] is the same in every pose, so that a
+    /// host need not go through an animation to learn how much room it takes.
+    fn bounds_follow_pose(&self) -> bool {
+        true
+    }
+
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAreaId>;
 
     /// True when the model declares named hit areas that [`AnimatedModel::hit_test`]

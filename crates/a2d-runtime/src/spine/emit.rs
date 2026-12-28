@@ -213,7 +213,9 @@ fn tint(slot: Rgba, attachment: Rgba, alpha: f32) -> Rgba {
     c
 }
 
-/// Bounds of everything the pose would draw, including bounding-box attachments.
+/// Bounds of everything the pose draws with some opacity, and of its
+/// bounding-box attachments. Fully transparent parts do not count: effects wait
+/// far outside the character until they are faded in.
 pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
     let ir = pose.ir();
     let mut bounds = Aabb::EMPTY;
@@ -225,14 +227,14 @@ pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
         let Some(bone) = pose.bones.get(slot_data.bone.index()) else { continue };
 
         match &attachment.kind {
-            AttachmentKind::Region(r) => {
+            AttachmentKind::Region(r) if tint(slot_pose.color, r.color, 1.0).a > 0.0 => {
                 if let Some(region) = r.region.and_then(|id| ir.atlas.region(id)) {
                     for v in region_corners(r, region, bone.world) {
                         bounds.extend(v);
                     }
                 }
             }
-            AttachmentKind::Mesh(m) => {
+            AttachmentKind::Mesh(m) if tint(slot_pose.color, m.color, 1.0).a > 0.0 => {
                 for v in deform_positions(pose, &m.vertices, &slot_pose.deform, bone.world) {
                     bounds.extend(v);
                 }
@@ -246,7 +248,7 @@ pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
         }
     }
     if bounds.is_empty() {
-        // Nothing drawable: fall back to where the bones are, so the viewer can
+        // Nothing visible: fall back to where the bones are, so the viewer can
         // still frame the model.
         return pose.bone_bounds();
     }
@@ -631,6 +633,45 @@ mod tests {
     }
 
     #[test]
+    fn bounds_leave_out_what_is_fully_transparent() {
+        let atlas = atlas(vec![region("r", (0, 0), (10, 20), 0)]);
+        let mesh = AttachmentKind::Mesh(MeshAttachment {
+            region: Some(AtlasRegionId(0)),
+            path: "r".into(),
+            uvs: vec![Vec2::ZERO; 3],
+            triangles: vec![0, 1, 2],
+            vertices: VertexData::Rigid(vec![Vec2::ZERO, Vec2::new(500.0, 0.0), Vec2::new(0.0, 500.0)]),
+            hull_length: 3,
+            edges: vec![],
+            size: Vec2::ONE,
+            color: Rgba::WHITE,
+            linked_to: None,
+            sequence: None,
+        });
+        for far in [region_attachment(Vec2::new(1000.0, 1000.0)), mesh] {
+            let mut ir = build(region_attachment(Vec2::new(10.0, 20.0)), atlas.clone()).ir().as_ref().clone();
+            ir.slots.push(Slot { setup_attachment: Some("far".into()), ..Slot::new("effect", BoneId(0)) });
+            ir.attachments.push(Attachment { name: "far".into(), kind: far });
+            ir.skins[0].entries.push(SkinEntry { slot: SlotId(1), name: "far".into(), attachment: AttachmentId(1) });
+            ir.rebuild_derived();
+            let mut pose = SkeletonPose::new(Arc::new(ir));
+            assert_close2(pose_bounds(&pose).max, Vec2::new(500.0, 500.0));
+            pose.slots[1].color.a = 0.0;
+            assert_close2(pose_bounds(&pose).max, Vec2::new(5.0, 10.0));
+
+            // The attachment's own colour hides it just as well.
+            let mut ir = pose.ir().as_ref().clone();
+            match &mut ir.attachments[1].kind {
+                AttachmentKind::Region(r) => r.color.a = 0.0,
+                AttachmentKind::Mesh(m) => m.color.a = 0.0,
+                other => panic!("unexpected attachment {other:?}"),
+            }
+            let pose = SkeletonPose::new(Arc::new(ir));
+            assert_close2(pose_bounds(&pose).max, Vec2::new(5.0, 10.0));
+        }
+    }
+
+    #[test]
     fn bounds_fall_back_to_the_bones_when_nothing_is_drawable() {
         let mut ir = SpineIr { bones: vec![Bone::new("root", None)], ..Default::default() };
         ir.bones[0].setup.position = Vec2::new(3.0, 4.0);
@@ -668,15 +709,18 @@ mod tests {
     }
 
     #[test]
-    fn a_bounding_box_emits_no_drawable_geometry() {
+    fn a_bounding_box_emits_no_geometry_but_counts_towards_the_bounds() {
         let kind = AttachmentKind::BoundingBox(BoundingBoxAttachment {
             vertices: VertexData::Rigid(vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)]),
             color: Rgba::WHITE,
         });
-        let pose = build(kind, atlas(vec![]));
+        let mut pose = build(kind, atlas(vec![]));
         let mut list = RenderList::new();
         emit(&pose, 1.0, &mut list);
         assert!(list.is_empty());
+        // It is never seen, so its slot's opacity says nothing.
+        pose.slots[0].color.a = 0.0;
+        assert_close2(pose_bounds(&pose).max, Vec2::new(10.0, 10.0));
     }
 
     #[test]
