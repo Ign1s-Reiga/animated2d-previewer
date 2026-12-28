@@ -63,7 +63,8 @@ pub struct LoadedModel {
     /// animation and then held, and movement happens *within* it.
     framing: Aabb,
     /// Texture pages as stored, kept so a model can be re-uploaded when it
-    /// becomes active again without re-reading the package from disk.
+    /// becomes active again without re-reading the package from disk. A model
+    /// that is the viewer's only one gives up the pixels once they are uploaded.
     pages: Vec<(String, Option<Rgba8Image>, bool, SamplerConfig)>,
     idle: IdleDirector,
     follow: Follow,
@@ -537,6 +538,12 @@ impl Viewer {
             None => (name.as_str(), &placeholder, false, SamplerConfig::default()),
         });
         self.renderer.textures_mut().upload_all(&self.gpu, &pages.collect::<Vec<_>>())?;
+        // With no other model to switch to, these are never uploaded again.
+        if let [only] = &mut self.models[..] {
+            for (_, image, ..) in &mut only.pages {
+                image.iter_mut().for_each(|image| image.pixels = Vec::new());
+            }
+        }
         // After the pages, so their slots stay put: a mesh naming a page past
         // the list is drawn like a missing one instead of vanishing.
         self.renderer.textures_mut().install_fallback(&self.gpu)?;
@@ -1718,6 +1725,27 @@ mod tests {
         assert!(viewer.set_active(1).is_err());
         assert!(viewer.set_active(0).unwrap());
         assert_eq!(viewer.renderer.textures_mut().len(), pages);
+    }
+
+    #[test]
+    fn only_a_model_that_can_be_switched_back_to_keeps_its_pixels() {
+        let gpu = match GpuContext::headless() {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var("A2D_REQUIRE_GPU").is_ok() => panic!("no GPU adapter: {e}"),
+            Err(_) => return,
+        };
+        let model = || {
+            let pages = [Some(Rgba8Image::solid(2, 2, [255; 4])), None]
+                .map(|image| ("page".to_string(), image, false, SamplerConfig::default()));
+            LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages.into(), &mut LoadReport::new())
+        };
+        let kept = |models| {
+            let viewer = Viewer::new(gpu.clone(), models).unwrap();
+            assert_eq!(viewer.active().missing_pages().len(), 1);
+            viewer.active().pages[0].1.as_ref().unwrap().pixels.len()
+        };
+        assert_eq!(kept(vec![model()]), 0);
+        assert_eq!(kept(vec![model(), model()]), 16);
     }
 
     #[test]

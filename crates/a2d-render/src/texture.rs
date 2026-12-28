@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use a2d_core::ir::atlas::{TextureFilter, TextureWrap};
 use a2d_core::TextureId;
@@ -266,6 +267,9 @@ fn half_size(image: &Rgba8Image) -> Rgba8Image {
 /// how it is sampled.
 pub type Page<'a> = (&'a str, &'a Rgba8Image, bool, SamplerConfig);
 
+/// After this long, an upload of several pages no longer waits for the GPU.
+const UPLOAD_WAIT: Duration = Duration::from_secs(1);
+
 fn max_side(gpu: &GpuContext) -> u32 {
     gpu.device.limits().max_texture_dimension_2d
 }
@@ -399,8 +403,18 @@ impl TextureCache {
     pub fn upload_all(&mut self, gpu: &GpuContext, pages: &[Page<'_>]) -> Result<(), RenderError> {
         let max_side = max_side(gpu);
         let levels = a2d_core::parallel_map(pages, |page| mip_levels(page, max_side));
+        // The queue holds a copy of each page until the GPU has read it. Waiting for
+        // that kept 220 MB less in use for three pages of 4096 pixels (Direct3D 12).
+        // Only memory depends on it, so a GPU that takes long is not waited for, and
+        // `PollType::Wait` could block for a minute.
+        let deadline = Instant::now() + UPLOAD_WAIT;
         for ((label, _, _, sampler), levels) in pages.iter().zip(levels) {
             self.upload_levels(gpu, label, &levels?, *sampler);
+            gpu.queue.submit([]);
+            let read = || gpu.device.poll(wgpu::PollType::Poll).is_ok_and(|status| status.is_queue_empty());
+            while !read() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         Ok(())
     }

@@ -438,13 +438,14 @@ const EXPORT_SIZE: u32 = 512;
 fn open_spine_bundle(
     out: &mut dyn std::io::Write,
     path: &Path,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     mut report: LoadReport,
     frames_dir: Option<&Path>,
     flags: ViewerFlags,
 ) -> Result<(), CliError> {
     // The same discovery `import` uses, so what is previewed is what imports.
-    let rig = a2d_import::discover_single_rig(bytes, &mut report)?;
+    let rig = a2d_import::discover_single_rig(&bytes, &mut report)?;
+    drop(bytes);
     let ir = a2d_import::decode_rig(&rig, &mut report)?;
     writeln!(out, "Rig:       {} bones, {} slots, {}", ir.bones.len(), ir.slots.len(), rig.skeleton_version)?;
 
@@ -473,6 +474,7 @@ fn open_spine_bundle(
     }
 
     let name = rig.name.clone();
+    drop(rig);
     let mut model = a2d_runtime::GenericSpineModel::load(std::sync::Arc::new(ir), &name);
     // Pose before framing: a skeleton's setup pose can be degenerate, and the
     // bounds are what say whether there is anything to look at.
@@ -651,7 +653,7 @@ fn cubism_loaded(
 fn preview_cubism(
     out: &mut dyn std::io::Write,
     path: &Path,
-    package: &Package,
+    package: Package,
     mut report: LoadReport,
     frames_dir: Option<&Path>,
     flags: ViewerFlags,
@@ -659,9 +661,10 @@ fn preview_cubism(
     let from_disk = is_read_back(path);
     seed_report(&package.manifest.recorded_at_import(), &mut report, from_disk);
     if let Some(dir) = frames_dir {
-        return render_cubism_frames(out, path, package, dir, report);
+        return render_cubism_frames(out, path, &package, dir, report);
     }
-    let (mut loaded, summary) = cubism_loaded(path, package, &mut report)?;
+    let (mut loaded, summary) = cubism_loaded(path, &package, &mut report)?;
+    drop(package); // Its files would stay in memory for as long as the window is open.
     write!(out, "{summary}")?;
     if from_disk {
         loaded = loaded.reopenable();
@@ -842,7 +845,7 @@ pub fn preview(
         };
         match importer {
             Importer::UnitySpine => {
-                return open_spine_bundle(out, package_dir, &bytes, LoadReport::new(), frames_dir, flags);
+                return open_spine_bundle(out, package_dir, bytes, LoadReport::new(), frames_dir, flags);
             }
             Importer::UnityCubism => {}
             other => return Err(loose_importer_on_bundle(other).into()),
@@ -852,7 +855,8 @@ pub fn preview(
         // along; the model itself is built from the package, as for any other.
         let mut report = LoadReport::new();
         let package = a2d_import::import_bundle(&bytes, &mut report)?;
-        return preview_cubism(out, package_dir, &package, report, frames_dir, flags);
+        drop(bytes);
+        return preview_cubism(out, package_dir, package, report, frames_dir, flags);
     }
     // A package already records its importer, so the flag would change nothing.
     // A missing path falls through to the loader, which says it is missing.
@@ -867,7 +871,7 @@ pub fn preview(
     if let Ok(package) = Package::read_from(package_dir) {
         if package.manifest.model_type == a2d_pack::ModelType::Cubism {
             writeln!(out, "Package:   {}", package_dir.display())?;
-            return preview_cubism(out, package_dir, &package, LoadReport::new(), frames_dir, flags);
+            return preview_cubism(out, package_dir, package, LoadReport::new(), frames_dir, flags);
         }
     }
 
