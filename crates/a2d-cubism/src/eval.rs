@@ -1202,20 +1202,19 @@ fn locate(keys: &[f32], value: f32) -> AxisPosition {
 /// Bilinear lookup of a warp grid.
 ///
 /// A child of a warp lives in the grid's unit square, so its coordinates are
-/// the lookup. Outside the square the edge cells are extended rather than
-/// clamped, so geometry that overhangs a deformer keeps its shape instead of
-/// collapsing onto the border.
+/// the lookup. Outside the square, see [`around_warp`].
 fn warp_point(grid: &[(f32, f32)], divisions_x: usize, divisions_y: usize, point: (f32, f32)) -> (f32, f32) {
     let (cols, rows) = (divisions_x + 1, divisions_y + 1);
     if cols < 2 || rows < 2 || grid.len() < cols * rows {
         return point;
     }
+    if !((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)) {
+        return around_warp(grid, divisions_x, divisions_y, point);
+    }
     let fx = point.0 * divisions_x as f32;
     let fy = point.1 * divisions_y as f32;
-    // Truncating: a negative value lands on cell 0 either way, and `floor` is a
-    // library call per coordinate on the baseline CPU target.
-    let ix = (fx as isize).clamp(0, divisions_x as isize - 1) as usize;
-    let iy = (fy as isize).clamp(0, divisions_y as isize - 1) as usize;
+    let ix = (fx as usize).min(divisions_x - 1);
+    let iy = (fy as usize).min(divisions_y - 1);
     let tx = fx - ix as f32;
     let ty = fy - iy as f32;
 
@@ -1224,6 +1223,61 @@ fn warp_point(grid: &[(f32, f32)], divisions_x: usize, divisions_y: usize, point
     let top = (a.0 + (b.0 - a.0) * tx, a.1 + (b.1 - a.1) * tx);
     let bottom = (c.0 + (d.0 - c.0) * tx, c.1 + (d.1 - c.1) * tx);
     (top.0 + (bottom.0 - top.0) * ty, top.1 + (bottom.1 - top.1) * ty)
+}
+
+/// How far the ring around a warp's unit square reaches, in the square's own
+/// widths.
+const RING: f32 = 2.0;
+
+/// Where a warp carries a point outside its unit square
+/// (docs/cubism-moc3.md, section 4, for how this was measured).
+///
+/// From [`RING`] on, only the grid's four corners count: they give an even
+/// frame, and the point goes where that frame puts it. In between lies a ring of
+/// cells, one for each border cell and one at each corner, from the grid's border
+/// to that frame. Each is split in two flat triangles, from its top right to its
+/// bottom left, whatever the warp does inside.
+fn around_warp(grid: &[(f32, f32)], nx: usize, ny: usize, (u, v): (f32, f32)) -> (f32, f32) {
+    let cols = nx + 1;
+    let corners = [grid[0], grid[nx], grid[ny * cols], grid[ny * cols + nx]];
+    let frame = |u: f32, v: f32| {
+        let along = |[a, b, c, d]: [f32; 4]| {
+            let (right, down) = ((b - a + d - c) * 0.5, (c - a + d - b) * 0.5);
+            (a + b + c + d) * 0.25 + right * (u - 0.5) + down * (v - 0.5)
+        };
+        (along(corners.map(|p| p.0)), along(corners.map(|p| p.1)))
+    };
+    let ring = -RING..=1.0 + RING;
+    if !(ring.contains(&u) && ring.contains(&v)) {
+        return frame(u, v);
+    }
+    // Both ends of the cell a coordinate is in, each with its grid line if it is
+    // on one.
+    let cell = |x: f32, n: usize| {
+        if x < 0.0 {
+            [(-RING, None), (0.0, Some(0))]
+        } else if x > 1.0 {
+            [(1.0, Some(n)), (1.0 + RING, None)]
+        } else {
+            let i = ((x * n as f32) as usize).min(n - 1);
+            [i, i + 1].map(|i| (i as f32 / n as f32, Some(i)))
+        }
+    };
+    let (across, down) = (cell(u, nx), cell(v, ny));
+    let at = |x: usize, y: usize| match (across[x], down[y]) {
+        ((_, Some(column)), (_, Some(row))) => grid[row * cols + column],
+        ((u, _), (v, _)) => frame(u, v),
+    };
+    let s = (u - across[0].0) / (across[1].0 - across[0].0);
+    let t = (v - down[0].0) / (down[1].0 - down[0].0);
+    let from = |o: (f32, f32), p: (f32, f32), q: (f32, f32), s: f32, t: f32| {
+        (o.0 + (p.0 - o.0) * s + (q.0 - o.0) * t, o.1 + (p.1 - o.1) * s + (q.1 - o.1) * t)
+    };
+    if s + t <= 1.0 {
+        from(at(0, 0), at(1, 0), at(0, 1), s, t)
+    } else {
+        from(at(1, 1), at(0, 1), at(1, 0), 1.0 - s, 1.0 - t)
+    }
 }
 
 /// Places a point in a rotation deformer's frame: `origin + R(angle) * (p * scale)`.
@@ -1711,16 +1765,35 @@ mod tests {
     }
 
     #[test]
-    fn a_warp_extends_its_edge_cells_rather_than_clamping() {
-        // Geometry that overhangs a deformer should keep its shape.
-        let grid = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 20.0), (10.0, 20.0)];
-        let out = warp_point(&grid, 1, 1, (2.0, 0.0));
-        assert_eq!(out, (20.0, 0.0), "the cell should be extended, not clamped to the border");
-        // Left of and above the grid it is the first cell, which here is narrower
-        // and lower than the last.
-        let grid: Vec<_> = [0.0, 20.0, 60.0].iter().flat_map(|y| [0.0, 10.0, 30.0].map(|x| (x, *y))).collect();
-        let out = warp_point(&grid, 2, 2, (-0.5, -0.5));
-        assert_eq!(out, (-10.0, -20.0), "the first cell should be extended");
+    fn around_a_warp_a_ring_of_triangles_leads_to_the_frame_of_its_corners() {
+        // A trapezoid, 10 wide at the top and 30 at the bottom. The frame of its
+        // corners is (20u + 10v - 5, 10v).
+        let grid = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (30.0, 10.0)];
+        let at = |u, v| warp_point(&grid, 1, 1, (u, v));
+        // Two widths out and beyond, the frame alone.
+        assert_eq!(at(-3.0, 0.5), (-60.0, 5.0));
+        assert_eq!(at(-2.0, 0.5), (-40.0, 5.0));
+        assert_eq!(at(0.5, 4.0), (45.0, 40.0));
+        // Half way through the ring, on the diagonal of its cells: between
+        // the grid's top left (0, 0) and the frame at (-2, 1), then between the
+        // frame at (0, -2) and at (-2, 0).
+        assert_eq!(at(-1.0, 0.5), (-17.5, 5.0));
+        assert_eq!(at(-1.0, -1.0), (-35.0, -10.0));
+        // On either side of that diagonal, a flat triangle each.
+        assert_eq!(at(-1.5, 0.25), (-31.25, 2.5));
+        assert_eq!(at(-0.5, 0.75), (-8.75, 7.5));
+        // Nothing jumps where the ring begins.
+        let (inside, outside) = (at(1.0, 0.5), at(1.0 + 1e-5, 0.5));
+        assert!((inside.0 - outside.0).abs() < 1e-3 && (inside.1 - outside.1).abs() < 1e-3, "{inside:?} {outside:?}");
+    }
+
+    #[test]
+    fn an_even_grid_goes_on_evenly_outside_the_square() {
+        let grid: Vec<(f32, f32)> = (0..12).map(|i| ((i % 4) as f32 * 10.0, (i / 4) as f32 * 20.0)).collect();
+        for (u, v) in [(-0.5, 0.25), (1.75, 0.6), (0.5, -1.5), (0.1, 1.2), (-1.0, 1.5), (5.0, -4.0)] {
+            let (x, y) = warp_point(&grid, 3, 2, (u, v));
+            assert!((x - u * 30.0).abs() < 1e-3 && (y - v * 40.0).abs() < 1e-3, "({u}, {v}) went to ({x}, {y})");
+        }
     }
 
     #[test]
