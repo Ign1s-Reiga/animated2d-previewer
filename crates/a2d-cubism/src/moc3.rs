@@ -156,7 +156,8 @@ mod section {
     /// adjacent pair in a real model -- which is what identified the pair.
     pub const DRAWABLE_MASK_BEGIN: usize = 47;
     pub const DRAWABLE_MASK_COUNT: usize = 48;
-    /// Every drawable's mask list, end to end, as drawable indices.
+    /// Every drawable's mask list, end to end, as drawable indices;
+    /// `u32::MAX` for a mask that is not in the file.
     ///
     /// Located by elimination: it is the only section in all three models
     /// checked whose length matches the count table's mask total and whose
@@ -962,7 +963,7 @@ fn read_drawables(
                 Ok(at) => {
                     let list: Result<Vec<u32>, _> = (0..total).map(|i| u32_at(bytes, at + i * 4)).collect();
                     match list {
-                        Ok(v) if v.iter().all(|m| (*m as usize) < n) => v,
+                        Ok(v) if v.iter().all(|m| (*m as usize) < n || *m == u32::MAX) => v,
                         _ => Vec::new(),
                     }
                 }
@@ -973,6 +974,13 @@ fn read_drawables(
 
     if declared_masks > 0 && mask_list.is_empty() {
         notes.push("the clipping masks cannot be read, so nothing is clipped".to_string());
+    }
+    let missing_masks = mask_list.iter().filter(|m| **m == u32::MAX).count();
+    if missing_masks > 0 {
+        notes.push(format!(
+            "clipping mask entries that point at no mesh are ignored ({missing_masks}); \
+             a drawable with no other mask is drawn unclipped"
+        ));
     }
 
     // Coordinates are `x, y` pairs, so a vertex costs two floats.
@@ -1067,7 +1075,8 @@ fn read_drawables(
                 Vec::new()
             } else {
                 let begin = mask_begin[i] as usize;
-                mask_list.get(begin..begin + mask_count[i] as usize).map(<[u32]>::to_vec).unwrap_or_default()
+                let list = mask_list.get(begin..begin + mask_count[i] as usize).unwrap_or_default();
+                list.iter().copied().filter(|m| *m != u32::MAX).collect()
             },
             flags: flags.get(i).copied().unwrap_or(0),
             part: part.get(i).copied().flatten(),
@@ -3488,6 +3497,33 @@ pub(crate) mod tests {
         assert!(moc.drawables[0].masks.is_empty(), "the mask itself is not masked");
         assert_eq!(moc.drawables[1].masks, [0], "the second drawable clips to the first");
         assert_eq!(moc.drawables[1].blend_mode(), a2d_core::BlendMode::Multiply);
+    }
+
+    #[test]
+    fn a_mask_that_is_not_in_the_file_is_left_out_and_the_others_still_clip() {
+        // Drawables 1 to 3 each have one mask, drawable 0. Drawable 1 gets both
+        // first entries, one missing; drawable 2 keeps none but a missing one.
+        let mut bytes = Builder::new().masked().drawables(4).build();
+        for (i, begin, count) in [(1, 0, 2), (2, 2, 1), (3, 3, 0)] {
+            patch_u32(&mut bytes, section::DRAWABLE_MASK_BEGIN, i, begin);
+            patch_u32(&mut bytes, section::DRAWABLE_MASK_COUNT, i, count);
+        }
+        patch_u32(&mut bytes, section::DRAWABLE_MASKS, 0, u32::MAX);
+        patch_u32(&mut bytes, section::DRAWABLE_MASKS, 2, u32::MAX);
+        let moc = Moc3::parse(&bytes).expect("should parse");
+        let masks: Vec<_> = moc.drawables.iter().map(|d| d.masks.as_slice()).collect();
+        assert_eq!(masks, [&[][..], &[0], &[], &[]]);
+        assert!(moc.notes.iter().any(|n| n.contains("point at no mesh are ignored (2)")), "{:?}", moc.notes);
+        assert!(!moc.notes.iter().any(|n| n.contains("cannot be read")), "{:?}", moc.notes);
+    }
+
+    #[test]
+    fn a_mask_index_past_the_drawables_is_still_not_believed() {
+        let mut bytes = Builder::new().masked().drawables(3).build();
+        patch_u32(&mut bytes, section::DRAWABLE_MASKS, 0, 3);
+        let moc = Moc3::parse(&bytes).expect("should parse");
+        assert!(moc.drawables.iter().all(|d| d.masks.is_empty()));
+        assert!(moc.notes.iter().any(|n| n.contains("cannot be read")), "{:?}", moc.notes);
     }
 
     #[test]

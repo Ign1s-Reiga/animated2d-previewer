@@ -127,7 +127,7 @@ section is required to hold exactly the declared number of well-formed entries.
 | 42 | **byte** | drawable constant flags | one byte per drawable; only two values occur, 4 on 529 meshes and 6 on 39. Bit 2 is double-sided and bit 1 multiply-blend — the meshes carrying 6 include one the model itself names as a shadow |
 | 47 | u32 | first clipping mask per drawable | a running offset |
 | 48 | u32 | clipping mask count per drawable | begin plus count equals the next drawable's begin for **all 567 adjacent pairs**, and the last lands exactly on count slot 17 — the same closure argument that fixed the drawable tables |
-| 80 | u32 | the flat mask list, as drawable indices | the only section in three models whose length matches count slot 17 and whose every entry is a valid drawable index. Then confirmed by meaning rather than by shape: it clips `eye_r01` and `eye_r02` to `eye_r03`, which is an iris and a highlight clipped to their own eye white |
+| 80 | u32 | the flat mask list, as drawable indices; `u32::MAX` for a mask that is not in the file (see Clipping masks) | the only section in three models whose length matches count slot 17 and whose every entry is a valid drawable index. Then confirmed by meaning rather than by shape: it clips `eye_r01` and `eye_r02` to `eye_r03`, which is an iris and a highlight clipped to their own eye white |
 | 70 | u32 | drawable keyform position offsets | the offsets the padding rule of §3 already predicts, stored explicitly; useful as a cross-check |
 
 Section 42 is a **byte** array, not a word array. A scan that assumes four-byte
@@ -908,12 +908,21 @@ transparent texture (alpha under 2%), and more than 5% in most masks. Filling
 the outline, as this project did before, drew the clipped drawable there too.
 One model's five-mesh mask also overlaps itself on 11% of its area.
 
+**A mask can be missing from the file.** Its entry in section 80 is then
+`u32::MAX`. The entry is left out, the drawable's other masks still clip it, and
+a drawable with no other mask is drawn unclipped. *What established it*: 5 of
+271 real models hold such entries, 12 in all, in lists that close like any
+other; 10 of them are a drawable's only entry, the other 2 stand among valid
+ones. The editor manual says that hidden meshes are not exported by default,
+that a mask used like that gives incorrect values in the SDK, and that a mesh
+whose masks are all hidden shows unclipped; Core's change history (4 SDK R6_2)
+lists negative mask indices as a fixed problem, without saying what is returned
+instead. *Assumed*: that the remaining masks of a list go on clipping.
+
 *Not verified*: anything against the official runtime. No model examined has bit
-3 set. The editor manual warns that a hidden mask can misbehave in the SDK,
-which rule 3 does not explain. A mask list without a single triangle leaves the
-drawable unclipped here, where the frameworks would hide it. The frameworks also
-cull a mask that is not double-sided; nothing is culled here, and every mask
-measured is double-sided.
+3 set. A mask list without a single triangle leaves the drawable unclipped here,
+where the frameworks would hide it. The frameworks also cull a mask that is not
+double-sided; nothing is culled here, and every mask measured is double-sided.
 
 ### Colours are blended as stored
 
