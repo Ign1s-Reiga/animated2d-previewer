@@ -273,6 +273,9 @@ pub struct WarpDeformer {
     /// increasing along every row, y along every column — and most of the rest
     /// are coherently mirrored rather than scrambled.
     pub divisions: (u32, u32),
+    /// Whether each grid cell is two flat triangles, split from its top right
+    /// to its bottom left, rather than a bilinear patch.
+    pub split_cells: bool,
     /// Control point count, always `(a + 1) * (b + 1)`.
     pub point_count: u32,
     /// This deformer's own keyforms, as a range in the warp keyform list.

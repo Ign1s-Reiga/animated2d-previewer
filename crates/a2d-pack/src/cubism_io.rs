@@ -96,6 +96,10 @@
 //!   `CubismIr::blend_shape_problem`. [`crate::Package::validate`] tells an
 //!   older package whose import warned of a newer layout to import again.
 //!
+//! * Version 17: appends one `split_cells: bool` per warp, in warp order, so a
+//!   version 16 body is a prefix of a version 17 one. A version 16 or older
+//!   model reads every warp as bilinear, and `validate` says to import again.
+//!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
@@ -215,6 +219,10 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     w.seq(&ir.blend_limits, write_blend_limit);
     for colors in [&ir.warp_keyform_colors, &ir.rotation_keyform_colors, &ir.drawable_keyform_colors] {
         w.seq(colors, write_color);
+    }
+    // Added in format version 17: one flag per warp, in warp order.
+    for d in &ir.warp_deformers {
+        w.bool(d.split_cells);
     }
     Ok(())
 }
@@ -338,6 +346,11 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
                     screen: Rgb::new(r.f32()?, r.f32()?, r.f32()?),
                 })
             })?;
+        }
+    }
+    if version >= 17 {
+        for d in &mut ir.warp_deformers {
+            d.split_cells = read_flag(r, "warp split")?;
         }
     }
     validate_references(&ir)?;
@@ -610,7 +623,7 @@ fn read_flag(r: &mut Reader<'_>, what: &str) -> Result<bool, DecodeError> {
     match r.u8()? {
         0 => Ok(false),
         1 => Ok(true),
-        other => Err(DecodeError::corrupt(format!("physics {what} flag is {other}, not 0 or 1"))),
+        other => Err(DecodeError::corrupt(format!("{what} flag is {other}, not 0 or 1"))),
     }
 }
 
@@ -655,7 +668,7 @@ fn read_physics_group(r: &mut Reader<'_>) -> Result<PhysicsGroup, DecodeError> {
             source: r.str()?,
             component: read_component(r)?,
             weight: r.f32()?,
-            reflect: read_flag(r, "reflect")?,
+            reflect: read_flag(r, "physics reflect")?,
         })
     })?;
     let outputs = r.seq("physics output", 18, |r| {
@@ -665,7 +678,7 @@ fn read_physics_group(r: &mut Reader<'_>) -> Result<PhysicsGroup, DecodeError> {
             component: read_component(r)?,
             scale: r.f32()?,
             weight: r.f32()?,
-            reflect: read_flag(r, "reflect")?,
+            reflect: read_flag(r, "physics reflect")?,
         })
     })?;
     let particles = r.seq("physics particle", 16, |r| {
@@ -1204,6 +1217,7 @@ fn read_warp(r: &mut Reader<'_>) -> Result<WarpDeformer, DecodeError> {
         keyform_begin: r.u32()?,
         keyform_count: r.u32()?,
         keyform_binding: r.u32()?,
+        split_cells: false,
     };
     // The grid is a lattice, so its point count is fixed by its divisions. A
     // package disagreeing with itself here would index past the pool.
@@ -1988,11 +2002,17 @@ mod tests {
     /// five empty sequences.
     const V16_TAIL: [u8; 20] = [0; 20];
 
-    /// Removes the version 16 tail, then the version 15 tail of a model with no
-    /// loop gaps.
+    /// What versions 16 and 17 add after a model with no blend shapes, no
+    /// colours and no split warps.
+    fn after_v15(ir: &CubismIr) -> Vec<u8> {
+        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len()]].concat()
+    }
+
+    /// Removes the version 17 and 16 tails, then the version 15 tail of a model
+    /// with no loop gaps.
     fn strip_v15(bytes: &mut Vec<u8>, ir: &CubismIr) {
-        assert!(bytes.ends_with(&V16_TAIL), "the version 16 tail of a model with none");
-        bytes.truncate(bytes.len() - V16_TAIL.len());
+        assert!(bytes.ends_with(&after_v15(ir)), "the later tails of a model with none");
+        bytes.truncate(bytes.len() - after_v15(ir).len());
         let at = bytes.len() - 4 * ir.motions.len();
         assert!(bytes[at..].iter().all(|b| *b == 0), "the version 15 tail of a model with none");
         bytes.truncate(at);
@@ -2988,7 +3008,7 @@ mod tests {
                 w.f32(0.0); // no loop gap
             }
             bytes.extend(w.into_bytes());
-            bytes.extend(V16_TAIL);
+            bytes.extend(after_v15(&ir));
             Package::decode_model(&bytes)
         };
         assert!(tail(&[None], 0.0).is_ok());
@@ -3055,7 +3075,7 @@ mod tests {
                 w.f32(0.0);
             }
             bytes.extend(w.into_bytes());
-            bytes.extend(V16_TAIL);
+            bytes.extend(after_v15(ir));
             Package::decode_model(&bytes)
         };
         for fps in [0.0, 0.5, -30.0, 1000.5, f32::NAN, f32::INFINITY] {
@@ -3156,12 +3176,12 @@ mod tests {
             panic!("a Cubism package must decode as one")
         };
         assert_eq!(ir, with_loop_gap(1.0 / 30.0));
-        // The current writer adds only the five empty tables.
+        // The current writer adds only the empty tables and the warp flags.
         let now = encode(&ir);
-        assert_eq!(&now[8..], [&bytes[8..], &V16_TAIL[..]].concat());
+        assert_eq!(&now[8..], [&bytes[8..], &after_v15(&ir)[..]].concat());
         let mut short = now.clone();
-        short.truncate(now.len() - V16_TAIL.len());
-        assert!(Package::decode_model(&short).is_err(), "a version 16 header needs the tail");
+        short.truncate(now.len() - after_v15(&ir).len());
+        assert!(Package::decode_model(&short).is_err(), "a current header needs the tail");
         let mut relabelled = bytes.to_vec();
         relabelled[4..8].copy_from_slice(&16u32.to_le_bytes());
         assert!(Package::decode_model(&relabelled).is_err());
@@ -3181,7 +3201,7 @@ mod tests {
                 w.f32(0.0);
             }
             bytes.extend(w.into_bytes());
-            bytes.extend(V16_TAIL);
+            bytes.extend(after_v15(&good));
             let err = Package::decode_model(&bytes).expect_err("bad gap");
             assert!(err.to_string().contains("loop gap"), "{gap}: {err}");
         }
@@ -3255,6 +3275,9 @@ mod tests {
                 for c in [&ir.warp_keyform_colors, &ir.rotation_keyform_colors, &ir.drawable_keyform_colors] {
                     w.seq(c, write_color);
                 }
+                for d in &ir.warp_deformers {
+                    w.bool(d.split_cells);
+                }
                 w.into_bytes()
             };
             let mut bytes = encode(&good);
@@ -3282,5 +3305,53 @@ mod tests {
         // The warning's version does not matter: an old version 3 one gets it too.
         assert!(notes(&old.replace("v5", "v3"), 15).contains("predates stored blend shapes"));
         assert!(!notes("something else", 15).contains("predates stored blend shapes"));
+    }
+
+    // ---- Version 17: split warp cells ----
+
+    #[test]
+    fn a_version_16_model_reads_with_every_warp_bilinear() {
+        // Written by the version 16 writer from `with_blend_shapes()`.
+        let bytes = include_bytes!("../tests/fixtures/cubism_v16.model.bin");
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 16);
+        let PackageModel::Cubism(ir) = Package::decode_model(bytes).expect("v16 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(ir, with_blend_shapes());
+        // The current writer adds only one flag per warp.
+        let flags = vec![0; ir.warp_deformers.len()];
+        assert!(!flags.is_empty());
+        assert_eq!(&encode(&ir)[8..], [&bytes[8..], &flags[..]].concat());
+        let mut relabelled = bytes.to_vec();
+        relabelled[4..8].copy_from_slice(&17u32.to_le_bytes());
+        assert!(Package::decode_model(&relabelled).is_err());
+    }
+
+    #[test]
+    fn split_cells_round_trip_and_an_older_package_is_told_to_re_import() {
+        let mut ir = model();
+        ir.warp_deformers[0].split_cells = true;
+        let first = encode(&ir);
+        let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, ir);
+        assert_eq!(encode(&back), first);
+        // The model has one warp, so its flag is the last byte.
+        let mut odd = first;
+        *odd.last_mut().expect("a flag") = 7;
+        let err = Package::decode_model(&odd).expect_err("a flag of 7");
+        assert!(err.to_string().contains("warp split flag is 7"), "{err}");
+
+        let notes = |ir: CubismIr, format_version: u32| {
+            let mut package = Package::from_cubism(ir, "test", "x");
+            package.manifest.format_version = format_version;
+            package.validate().to_string()
+        };
+        assert!(notes(model(), 16).contains("split their grid cells"));
+        assert!(!notes(model(), crate::FORMAT_VERSION).contains("split their grid cells"));
+        let mut no_warps = model();
+        no_warps.warp_deformers.clear();
+        assert!(!notes(no_warps, 16).contains("split their grid cells"));
     }
 }

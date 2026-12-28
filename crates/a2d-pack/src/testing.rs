@@ -60,6 +60,7 @@ pub fn model() -> CubismIr {
         warp_deformers: vec![WarpDeformer {
             id: "Warp1".into(),
             divisions: (1, 2),
+            split_cells: false,
             point_count: 6,
             keyform_begin: 0,
             keyform_count: 3,
