@@ -61,7 +61,7 @@ use a2d_core::{
 };
 
 use crate::emit::CubismEmit;
-use crate::eval::{partial_stretches, separate_states, CubismEval, Pose};
+use crate::eval::{partial_stretches, pose_shown, separate_states, CubismEval, Pose};
 use crate::look::LookState;
 use crate::moc3::CubismIr;
 use crate::motion::{wrap_time, MotionPlayer};
@@ -255,7 +255,6 @@ impl GenericCubismModel {
                 then: moc.handovers.iter().find(|h| h.from == m.name).map(|h| h.handover.clone()),
             })
             .collect();
-        let pose = moc.pose(&values);
         let stretches = partial_stretches(&moc);
         let mut repeating = vec![false; moc.parameters.len()];
         for index in moc.repeating_parameters() {
@@ -270,7 +269,7 @@ impl GenericCubismModel {
             moc,
             name: display_name.into(),
             values,
-            pose,
+            pose: Pose::default(),
             elapsed: 0.0,
             idle,
             animations,
@@ -295,8 +294,9 @@ impl GenericCubismModel {
             // would, so the blend (an override of zero, say) is the same from
             // frame 0 rather than bare defaults until then.
             model.step_physics(0.0);
-            model.repose();
         }
+        // Complete, so that `unstable` covers every drawable right after loading.
+        model.pose = model.full_pose();
         model
     }
 
@@ -409,8 +409,21 @@ impl GenericCubismModel {
     }
 
     /// The current pose, for callers that want the geometry rather than a draw.
+    ///
+    /// Once the model has been posed again after loading, a drawable that
+    /// nothing draws, clips with, glues to or hit-tests holds no points (see
+    /// [`Pose::drawables`]); [`GenericCubismModel::full_pose`] has them all.
     pub fn pose(&self) -> &Pose {
         &self.pose
+    }
+
+    /// Every drawable posed from the current parameter values, worked out anew:
+    /// ahead of [`GenericCubismModel::pose`] between [`set_parameter`] and the
+    /// next update, and the rest pose after `dispose`.
+    ///
+    /// [`set_parameter`]: GenericCubismModel::set_parameter
+    pub fn full_pose(&self) -> Pose {
+        self.moc.pose(&self.values)
     }
 
     /// Sets a parameter by name, clamped to its own range.
@@ -433,6 +446,8 @@ impl GenericCubismModel {
     }
 
     /// Drawables whose deformer chain produced nothing usable.
+    ///
+    /// Right after loading this covers every drawable, later only the posed ones.
     pub fn unstable(&self) -> &[usize] {
         &self.pose.unstable
     }
@@ -470,7 +485,7 @@ impl GenericCubismModel {
     }
 
     fn repose(&mut self) {
-        self.pose = self.moc.pose(&self.values);
+        self.pose = pose_shown(&self.moc, &self.values);
     }
 }
 
@@ -2980,10 +2995,10 @@ mod tests {
         assert_eq!(shown(&m), 1.0);
         m.pose_at("A", 0.5).expect("known");
         assert_eq!(shown(&m), 0.0);
-        let at = m.pose().clone();
+        let at = m.full_pose();
         m.pose_at("A", 0.25).expect("known");
         m.pose_at("A", 0.5).expect("known");
-        assert_eq!(*m.pose(), at);
+        assert_eq!(m.full_pose(), at);
     }
 
     #[test]
@@ -3305,5 +3320,150 @@ mod hit_tests {
             m.scale = scale;
             assert_eq!(m.hit_test(0.5, 0.5), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod pose_shown_tests {
+    use super::*;
+    use a2d_core::ir::cubism::{
+        BlendShape, BlendTarget, Deformer, DeformerKind, Drawable, Glue, GluePair, HitArea, HitPrecision,
+        KeyformBinding, KeyformColor, Keyforms, Parameter, ParameterBinding, WarpDeformer,
+    };
+    use a2d_core::{RenderList, Rgb};
+
+    const VISIBLE: usize = 0;
+    const MASK: usize = 1;
+    const NEAR: usize = 2;
+    const FAR: usize = 3;
+    const AREA: usize = 4;
+    const FADING: usize = 5;
+    const UNUSED: usize = 6;
+    const BY_MASK: usize = 7;
+
+    /// Eight triangles, three keyforms each that rise with `P`, all hidden but
+    /// `VISIBLE` and (later in the sweep) `FADING`. `VISIBLE` is clipped by
+    /// `MASK`, which is glued to `BY_MASK`, and glued to `NEAR`, itself first
+    /// glued to `FAR`. `AREA` is a hit area under a warp faded to nothing. Blend
+    /// shapes on `B` move `VISIBLE`, `MASK` and `UNUSED`.
+    fn scene() -> CubismIr {
+        let mut positions = Vec::new();
+        let mut offsets = Vec::new();
+        let mut put = |points: &[(f32, f32)]| {
+            let at = positions.len() as u32;
+            positions.extend(points.iter().flat_map(|(x, y)| [*x, *y]));
+            at
+        };
+        let grid = put(&[(40.0, 0.0), (50.0, 0.0), (40.0, 10.0), (50.0, 10.0)]);
+        let parameter = |id: &str| Parameter { id: id.into(), minimum: 0.0, maximum: 1.0, default: 0.0 };
+        let mut ir = CubismIr {
+            parameters: vec![parameter("P"), parameter("B")],
+            parameter_bindings: vec![ParameterBinding { parameter: 0, keys: vec![0.0, 0.5, 1.0] }],
+            keyform_bindings: vec![KeyformBinding { axes: vec![] }, KeyformBinding { axes: vec![0] }],
+            warp_deformers: vec![WarpDeformer {
+                id: "warp".into(),
+                divisions: (1, 1),
+                split_cells: false,
+                point_count: 4,
+                keyform_begin: 0,
+                keyform_count: 1,
+                keyform_binding: 0,
+            }],
+            warp_keyform_opacities: vec![0.0],
+            deformers: vec![Deformer { id: "d".into(), parent: None, kind: DeformerKind::Warp(0) }],
+            ..CubismIr::default()
+        };
+        for i in 0..8 {
+            let under_warp = i == AREA;
+            for key in 0..3 {
+                let (x, rise) = if under_warp { (0.0, key as f32 * 0.1) } else { (i as f32 * 4.0, key as f32) };
+                let side = if under_warp { 1.0 } else { 3.0 };
+                offsets.push(put(&[(x, rise), (x + side, rise), (x, rise + side)]));
+                ir.drawable_keyform_opacities.push(match i {
+                    VISIBLE => 1.0,
+                    FADING if key == 2 => 1.0,
+                    AREA => 1.0,
+                    _ => 0.0,
+                });
+                ir.drawable_keyform_colors.push(KeyformColor { multiply: Rgb::new(0.5, 1.0, 1.0), screen: Rgb::BLACK });
+            }
+            ir.drawables.push(Drawable {
+                id: format!("D{i}"),
+                parent_deformer: under_warp.then_some(0),
+                uvs: vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)],
+                indices: vec![0, 1, 2],
+                keyform_begin: i as u32 * 3,
+                keyform_count: 3,
+                keyform_binding: 1,
+                masks: if i == VISIBLE { vec![MASK as u32] } else { Vec::new() },
+                flags: 0,
+                part: None,
+                texture: 0,
+            });
+        }
+        for target in [VISIBLE, MASK, UNUSED] {
+            let begin = offsets.len() as u32;
+            for delta in [[(0.0, 0.0); 3], [(1.5, 0.0), (0.5, 0.0), (0.0, 0.5)]] {
+                offsets.push(put(&delta));
+                ir.drawable_keyform_opacities.push(0.0);
+                ir.drawable_keyform_colors.push(KeyformColor::default());
+            }
+            ir.blend_shapes.push(BlendShape {
+                target: BlendTarget::Drawable(target as u32),
+                parameter: 1,
+                keys: vec![0.0, 1.0],
+                keyform_begin: begin,
+                limits: Vec::new(),
+            });
+        }
+        // In this order `FAR` reaches `VISIBLE` only by way of `NEAR`.
+        for (at, (a, b)) in [(FAR, NEAR), (NEAR, VISIBLE), (BY_MASK, MASK)].into_iter().enumerate() {
+            ir.glues.push(Glue {
+                mesh_a: a as u32,
+                mesh_b: b as u32,
+                keyform_binding: 0,
+                keyform_begin: at as u32,
+                keyform_count: 1,
+                pairs: vec![GluePair { vertex_a: 0, vertex_b: 0, weight_a: 0.5, weight_b: 0.5 }],
+            });
+            ir.glue_intensities.push(1.0);
+        }
+        ir.hit_areas = vec![HitArea { name: "A".into(), drawable: AREA as u32, precision: HitPrecision::Triangles }];
+        ir.keyforms = Keyforms { positions, warp_offsets: vec![grid], drawable_offsets: offsets };
+        ir
+    }
+
+    /// Everything a viewer can see or ask of the pose the model holds.
+    fn seen(m: &GenericCubismModel) -> (String, Vec<Option<HitAreaId>>) {
+        let mut list = RenderList::new();
+        m.emit(&mut list);
+        let numbers = (&m.pose.opacities, &m.pose.draw_orders, &m.pose.group_draw_orders, &m.pose.colors);
+        let drawn = format!("{:?}{:?}{numbers:?}", list.meshes(), list.masks());
+        let hits =
+            (0..120 * 40).map(|i| m.hit_test((i % 120) as f32 * 0.5, -((i / 120) as f32) * 0.5 + 0.25)).collect();
+        (drawn, hits)
+    }
+
+    #[test]
+    fn leaving_unread_geometry_unposed_changes_nothing_anyone_sees() {
+        let mut m = GenericCubismModel::load(scene(), "scene");
+        assert_eq!(m.pose, m.full_pose(), "the pose at load is complete");
+        let mut hit = false;
+        for step in 0..=8 {
+            let p = step as f32 / 8.0;
+            m.values = vec![p, 1.0 - p];
+            m.repose();
+            let (reduced, points) = (seen(&m), m.pose.drawables.clone());
+            m.pose = m.full_pose();
+            let full = seen(&m);
+            assert_eq!(reduced, full, "at {p}");
+            hit |= full.1.iter().any(Option::is_some);
+            assert!(points[UNUSED].is_empty() && !m.pose.drawables[UNUSED].is_empty(), "nothing reads it");
+            assert_eq!(points[FADING].is_empty(), p <= 0.5, "at {p}");
+            for read in [VISIBLE, MASK, NEAR, FAR, AREA, BY_MASK] {
+                assert_eq!(points[read], m.pose.drawables[read], "drawable {read} at {p}");
+            }
+        }
+        assert!(hit, "the grid never found the area, so hit testing was not compared");
     }
 }

@@ -241,7 +241,7 @@ fn rigid_meshes_stay_rigid_and_change_size_only_within_their_rotation_scales() {
         for i in 0..=steps {
             let t = (i as f32 / 15.0).min(motion.duration);
             model.pose_at(&motion.name, t).expect("the motion should pose");
-            let pose = model.pose();
+            let pose = model.full_pose();
             frames += 1;
             for &d in &rigid {
                 let Some((lo, hi)) = scale_bounds(&ir, d) else { continue };
