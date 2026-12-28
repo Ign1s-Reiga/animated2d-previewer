@@ -92,15 +92,17 @@ fn half_rate_draw_at(acquired: Instant, last: Option<Instant>, refresh_period: O
 /// can change without any event reaching the window.
 const REFRESH_CHECK: u64 = 128;
 
-/// How often a minimized viewer wakes to poll the tray, the exit deadline and
-/// the window state.
-const IDLE_WAKE: Duration = Duration::from_millis(250);
+/// How often a sleeping viewer wakes to poll the tray, the exit deadline and
+/// the window state. On Linux the tray menu gets its events from that poll
+/// alone, and opening it takes several.
+const IDLE_WAKE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 50 } else { 250 });
 
 /// When to wake next if the viewer should sleep instead of drawing: while the
-/// window is minimized. A hidden (scripted) run is never idle; it draws
-/// straight from `about_to_wait`.
-fn idle_wake(minimized: bool, hidden: bool, now: Instant) -> Option<Instant> {
-    (minimized && !hidden).then(|| now + IDLE_WAKE)
+/// window is minimized, or the picture on show is `still` the right one. A
+/// hidden (scripted) run counts as visible; it draws straight from
+/// `about_to_wait`.
+fn idle_wake(minimized: bool, hidden: bool, still: bool, now: Instant) -> Option<Instant> {
+    (still || (minimized && !hidden)).then(|| now + IDLE_WAKE)
 }
 
 /// How to run the viewer.
@@ -289,8 +291,8 @@ pub fn run_with(
     let event_loop = EventLoop::with_user_event()
         .build()
         .map_err(|e| unsupported(format!("could not create an event loop: {e}")))?;
-    // Poll rather than Wait: the character animates continuously, so there is
-    // always a next frame to draw.
+    // Poll rather than Wait: while the character plays there is always a next
+    // frame to draw.
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let menu_open = Arc::new(AtomicBool::new(false));
@@ -322,6 +324,7 @@ pub fn run_with(
         stats: PacingStats::default(),
         last_present: None,
         half_rate_drawn: None,
+        drawn: None,
         idle: Duration::ZERO,
         refresh_period: None,
         cursor: None,
@@ -361,7 +364,7 @@ pub fn run_with(
         return Err(unsupported(format!("could not start the viewer: {failure}")));
     }
     // Time spent drawing, falling back to the whole run if a window never came
-    // up. Counting start-up, or time asleep while minimized, would report a
+    // up. Counting start-up, or time asleep, would report a
     // frame rate the viewer never had.
     let elapsed = app.active_since.map_or_else(|| started.elapsed(), |at| at.elapsed()).saturating_sub(app.idle);
     Ok(RunSummary {
@@ -582,7 +585,9 @@ struct App<'a> {
     last_present: Option<Instant>,
     /// When the last frame at half rate was meant to be drawn.
     half_rate_drawn: Option<Instant>,
-    /// Time spent asleep while minimized, left out of the run's frame rate.
+    /// What the last frame was drawn from, if paused; see [`App::picture`].
+    drawn: Option<(ViewerState, Viewport, bool)>,
+    /// Time spent asleep, left out of the run's frame rate.
     idle: Duration,
     /// Refresh period of the monitor the window is on, when known.
     refresh_period: Option<Duration>,
@@ -867,6 +872,7 @@ impl App<'_> {
         active.surface_config.height = height.min(limit);
         active.surface.configure(&active.viewer.gpu().device, &active.surface_config);
         commit(&active.composition, &mut self.report);
+        self.drawn = None; // configuring may drop the picture, also at the same size
     }
 
     /// The pointer in physical pixels from the window's client-area origin.
@@ -888,12 +894,19 @@ impl App<'_> {
         self.cursor
     }
 
+    /// All that decides what is drawn while paused, when nothing moves by
+    /// itself, not even toward the pointer. `None` while the character plays.
+    fn picture(&self) -> Option<(ViewerState, Viewport, bool)> {
+        self.state.is_paused().then(|| (self.state.clone(), self.viewport(), self.hovered))
+    }
+
     fn redraw(&mut self) {
         // Backstop: a redraw requested elsewhere (hover, a move) while the
         // window is minimized must not advance or draw the model either.
         if !self.hidden && self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true)) {
             return;
         }
+        self.drawn = None; // until this frame is presented, so that a failed one is tried again
         if self.frames % REFRESH_CHECK == 0 {
             self.update_refresh();
         }
@@ -967,6 +980,7 @@ impl App<'_> {
             return;
         }
         frame.present();
+        self.drawn = self.picture();
         self.frames += 1;
         let presented = Instant::now();
         if let Some(previous) = self.last_present.replace(presented) {
@@ -1211,6 +1225,7 @@ impl App<'_> {
         }
 
         self.state = next;
+        self.drawn = None;
         active.window.set_title(&self.state.title());
         if let Some(name) = self.state.animation_name() {
             let _ = active.viewer.play(name, Duration::ZERO);
@@ -1434,19 +1449,24 @@ impl ApplicationHandler<MenuFrame> for App<'_> {
         }
         self.update_hover();
         let minimized = self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true));
-        if let Some(wake) = idle_wake(minimized, self.hidden, Instant::now()) {
-            // Nobody can see a minimized window, and Windows still paints it
-            // whenever we ask. Sleep instead, waking often enough for the tray,
-            // the exit deadline and the restore. Resetting the frame and
-            // present times means the first frame after the restore sees a
-            // normal delta and no false stall; the slept time is kept out of
-            // the run's frame rate.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        let still = self.drawn.is_some() && self.drawn == self.picture();
+        // Nobody can see a minimized window, and Windows still paints it
+        // whenever we ask; a paused character needs no second frame. Sleep
+        // instead, waking often enough for the tray, the exit deadline and the
+        // restore; input wakes the loop at once.
+        let wake = idle_wake(minimized, self.hidden, still, Instant::now());
+        if wake.is_some() || event_loop.control_flow() != ControlFlow::Poll {
+            // Resetting the frame and present times, on the way out of the sleep
+            // too, means the first frame afterwards sees a normal delta and no
+            // false stall; the slept time is kept out of the run's frame rate.
             let now = Instant::now();
             self.idle += now.duration_since(self.last_frame);
             self.last_frame = now;
             self.last_present = None;
             self.clock.reset();
+        }
+        if let Some(wake) = wake {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
             return;
         }
         event_loop.set_control_flow(ControlFlow::Poll);
@@ -1547,12 +1567,15 @@ mod tests {
     }
 
     #[test]
-    fn a_minimized_window_sleeps_and_anything_else_draws() {
+    fn a_minimized_window_or_a_still_picture_sleeps_and_anything_else_draws() {
         let now = Instant::now();
-        assert_eq!(idle_wake(true, false, now), Some(now + IDLE_WAKE));
-        assert_eq!(idle_wake(false, false, now), None);
-        assert_eq!(idle_wake(true, true, now), None);
-        assert_eq!(idle_wake(false, true, now), None);
+        assert_eq!(idle_wake(true, false, false, now), Some(now + IDLE_WAKE));
+        assert_eq!(idle_wake(false, false, false, now), None);
+        assert_eq!(idle_wake(true, true, false, now), None);
+        assert_eq!(idle_wake(false, true, false, now), None);
+        for hidden in [false, true] {
+            assert_eq!(idle_wake(false, hidden, true, now), Some(now + IDLE_WAKE));
+        }
     }
 
     #[test]
