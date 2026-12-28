@@ -113,7 +113,7 @@ fn glued_pairs_of_a_real_model_close_by_exactly_their_weights() {
     // says the vertex indices and the mesh order were decoded right.
     let (mut single_pairs, mut rest_far, mut rest_worst) = (0usize, 0usize, 0.0f32);
     {
-        let rp = raw.pose();
+        let rp = raw.full_pose();
         for (gi, glue) in ir.glues.iter().enumerate() {
             if keyed[gi] {
                 continue;
@@ -164,7 +164,7 @@ fn glued_pairs_of_a_real_model_close_by_exactly_their_weights() {
             let t = (i as f32 / 10.0).min(motion.duration);
             glued.pose_at(&motion.name, t).expect("the motion should pose");
             raw.pose_at(&motion.name, t).expect("the motion should pose");
-            let (gp, rp) = (glued.pose(), raw.pose());
+            let (gp, rp) = (glued.full_pose(), raw.full_pose());
             for (gi, glue) in ir.glues.iter().enumerate() {
                 if keyed[gi] {
                     continue;

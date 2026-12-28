@@ -113,6 +113,11 @@ pub fn paint_order(ir: &CubismIr, pose: &Pose) -> Vec<usize> {
     sequence
 }
 
+/// Whether a drawable at this opacity is left undrawn. A NaN is not hidden.
+pub(crate) fn hidden(opacity: f32) -> bool {
+    opacity <= 1.0 / 512.0
+}
+
 /// Turning a pose into renderer-neutral meshes.
 ///
 /// A trait for the same reason as [`CubismEval`](crate::CubismEval): the model
@@ -167,7 +172,7 @@ impl CubismEmit for CubismIr {
             // at zero opacity -- so painting them opaque covers what should show
             // through, which is worse than drawing nothing.
             let opacity = pose.opacities.get(index).copied().unwrap_or(1.0);
-            if opacity <= 1.0 / 512.0 {
+            if hidden(opacity) {
                 continue;
             }
 

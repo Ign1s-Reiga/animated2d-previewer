@@ -265,6 +265,7 @@ use std::collections::BTreeSet;
 use a2d_core::ir::cubism::MAX_BLEND_AXES;
 use a2d_core::Rgb;
 
+use crate::emit::hidden;
 use crate::moc3::{
     BlendShape, BlendTarget, CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, KeyformColor,
     RotationKeyform, WarpDeformer,
@@ -275,6 +276,10 @@ use crate::moc3::{
 pub struct Pose {
     /// One entry per drawable, in the model's own order, holding `x, y` pairs
     /// in canvas units.
+    ///
+    /// [`CubismEval::pose`] fills all of them. A playing model's pose leaves
+    /// empty those that nothing draws, clips with, glues to or hit-tests, and
+    /// one that is only glued to may lack the glues after that.
     pub drawables: Vec<Vec<(f32, f32)>>,
     /// One opacity per drawable, blended from its keyforms.
     ///
@@ -296,7 +301,8 @@ pub struct Pose {
     /// drawable as its texture has it.
     pub colors: Vec<KeyformColor>,
     /// Drawables whose deformer chain produced something unusable, and which
-    /// therefore hold their own coordinates rather than a posed result.
+    /// therefore hold their own coordinates rather than a posed result. A
+    /// drawable without points is not examined.
     ///
     /// Empty on every model measured so far, but not a formality: a chain
     /// composed in the wrong units overflows within a few levels, and this is
@@ -404,6 +410,11 @@ pub trait CubismEval {
 /// how it is walked; a trait only because the helpers call each other through
 /// `self` and the type is foreign.
 trait EvalInternals {
+    /// As [`CubismEval::pose`]; without `all`, a drawable that
+    /// [`EvalInternals::read_drawables`] leaves out holds no points.
+    fn pose_some(&self, values: &[f32], all: bool) -> Pose;
+    /// Which drawables have their points read.
+    fn read_drawables(&self, opacities: &[f32]) -> Vec<bool>;
     fn resolve_values(&self, values: &[f32]) -> Vec<f32>;
     fn part_opacities(&self, values: &[f32]) -> Vec<f32>;
     fn weights_for(&self, binding: u32, values: &[f32], out: &mut Vec<(usize, f32)>);
@@ -443,6 +454,33 @@ impl CubismEval for CubismIr {
     /// short is filled from the parameters' defaults, and every value is
     /// clamped into its parameter's range before use.
     fn pose(&self, values: &[f32]) -> Pose {
+        self.pose_some(values, true)
+    }
+
+    /// The deformer chain above an element, root last.
+    fn deformer_chain(&self, from: u32) -> Vec<&Deformer> {
+        let mut out = Vec::new();
+        let mut at = Some(from);
+        while let Some(index) = at {
+            let Some(deformer) = self.deformers.get(index as usize) else { break };
+            out.push(deformer);
+            at = deformer.parent;
+            if out.len() > self.deformers.len() {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// The pose playback needs: what is drawn or hit-tested is as [`CubismEval::pose`]
+/// has it, and a drawable nothing reads holds no points.
+pub(crate) fn pose_shown(ir: &CubismIr, values: &[f32]) -> Pose {
+    ir.pose_some(values, false)
+}
+
+impl EvalInternals for CubismIr {
+    fn pose_some(&self, values: &[f32], all: bool) -> Pose {
         let resolved = self.resolve_values(values);
 
         // Each element's keyforms are blended first, then its blend shapes are
@@ -564,13 +602,11 @@ impl CubismEval for CubismIr {
             self.resolve_deformers(warps, &warp_opacities, &warp_colors, &rotations, &rotation_colors);
         let part_opacities = self.part_opacities(values);
 
-        let mut drawables = Vec::with_capacity(self.drawables.len());
         let mut own_opacities = Vec::with_capacity(self.drawables.len());
         let mut draw_orders = Vec::with_capacity(self.drawables.len());
         let mut own_colors = Vec::with_capacity(self.drawables.len());
         for d in &self.drawables {
             self.weights_for(d.keyform_binding, &resolved, &mut weights);
-            let mut points = vec![(0.0f32, 0.0f32); d.vertex_count()];
             let mut opacity = if self.drawable_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
             // The artist's animated value, which rests at 500 where a model
             // carries no track for it.
@@ -585,11 +621,7 @@ impl CubismEval for CubismIr {
                     order += o * weight;
                 }
                 add_color(&mut color, &self.drawable_keyform_colors, at, *weight);
-                if let Some(source) = self.keyforms.drawable(at, points.len()) {
-                    add_points(&mut points, source, *weight);
-                }
             }
-            drawables.push(points);
             own_opacities.push(opacity);
             draw_orders.push(order);
             own_colors.push(color);
@@ -597,8 +629,8 @@ impl CubismEval for CubismIr {
         for blend in &blends {
             let BlendTarget::Drawable(i) = blend.shape.target else { continue };
             let i = i as usize;
-            let (Some(points), Some(opacity), Some(order), Some(color)) =
-                (drawables.get_mut(i), own_opacities.get_mut(i), draw_orders.get_mut(i), own_colors.get_mut(i))
+            let (Some(opacity), Some(order), Some(color)) =
+                (own_opacities.get_mut(i), draw_orders.get_mut(i), own_colors.get_mut(i))
             else {
                 continue;
             };
@@ -610,9 +642,6 @@ impl CubismEval for CubismIr {
                     *order += o * weight;
                 }
                 add_color(color, &self.drawable_keyform_colors, at, weight);
-                if let Some(source) = self.keyforms.drawable(at, points.len()) {
-                    add_points(points, source, weight);
-                }
             }
         }
         for blend in &blends {
@@ -631,12 +660,8 @@ impl CubismEval for CubismIr {
             && self.rotation_keyform_colors.is_empty()
             && self.drawable_keyform_colors.is_empty());
         let mut colors = Vec::new();
-        let mut unstable = Vec::new();
-        let mut local = Vec::new();
         let mut opacities = Vec::with_capacity(self.drawables.len());
-        for (index, ((d, points), (opacity, color))) in
-            self.drawables.iter().zip(&mut drawables).zip(own_opacities.into_iter().zip(own_colors)).enumerate()
-        {
+        for (d, (opacity, color)) in self.drawables.iter().zip(own_opacities.into_iter().zip(own_colors)) {
             let parent = d.parent_deformer.and_then(|p| resolved_deformers.get(p as usize));
             // What the artist hid by fading a deformer is hidden here too: the
             // drawable shows its own opacity times its parent's, which already
@@ -653,7 +678,40 @@ impl CubismEval for CubismIr {
             if colored {
                 colors.push(under(parent.map_or(KeyformColor::NEUTRAL, |p| p.color), color));
             }
+        }
 
+        // Every number above is worked out for every drawable; the points only
+        // for those something reads. An empty one passes through what follows.
+        let read = if all { vec![true; self.drawables.len()] } else { self.read_drawables(&opacities) };
+        let mut drawables = Vec::with_capacity(self.drawables.len());
+        for (d, read) in self.drawables.iter().zip(read) {
+            let mut points = Vec::new();
+            if read {
+                points.resize(d.vertex_count(), (0.0f32, 0.0f32));
+                self.weights_for(d.keyform_binding, &resolved, &mut weights);
+                for (keyform, weight) in &weights {
+                    let at = d.keyform_begin as usize + keyform;
+                    if let Some(source) = self.keyforms.drawable(at, points.len()) {
+                        add_points(&mut points, source, *weight);
+                    }
+                }
+            }
+            drawables.push(points);
+        }
+        for blend in &blends {
+            let BlendTarget::Drawable(i) = blend.shape.target else { continue };
+            let Some(points) = drawables.get_mut(i as usize) else { continue };
+            for (at, weight) in blend.keyforms() {
+                if let Some(source) = self.keyforms.drawable(at, points.len()) {
+                    add_points(points, source, weight);
+                }
+            }
+        }
+
+        let mut unstable = Vec::new();
+        let mut local = Vec::new();
+        for (index, (d, points)) in self.drawables.iter().zip(&mut drawables).enumerate() {
+            let parent = d.parent_deformer.and_then(|p| resolved_deformers.get(p as usize));
             // Keep the un-deformed coordinates: if the chain produces something
             // unusable they are what is reported, so a caller never receives a
             // non-finite vertex to hand to a renderer.
@@ -711,23 +769,31 @@ impl CubismEval for CubismIr {
 
         Pose { drawables, opacities, draw_orders, group_draw_orders, colors, unstable }
     }
-    /// The deformer chain above an element, root last.
-    fn deformer_chain(&self, from: u32) -> Vec<&Deformer> {
-        let mut out = Vec::new();
-        let mut at = Some(from);
-        while let Some(index) = at {
-            let Some(deformer) = self.deformers.get(index as usize) else { break };
-            out.push(deformer);
-            at = deformer.parent;
-            if out.len() > self.deformers.len() {
-                break;
+
+    fn read_drawables(&self, opacities: &[f32]) -> Vec<bool> {
+        let mut read: Vec<bool> = opacities.iter().map(|o| !hidden(*o)).collect();
+        let mark = |read: &mut Vec<bool>, i: u32| {
+            if let Some(slot) = read.get_mut(i as usize) {
+                *slot = true;
+            }
+        };
+        for (d, opacity) in self.drawables.iter().zip(opacities) {
+            if !hidden(*opacity) {
+                d.masks.iter().for_each(|m| mark(&mut read, *m));
             }
         }
-        out
+        // Hit testing ignores opacity.
+        self.hit_areas.iter().for_each(|a| mark(&mut read, a.drawable));
+        // A glue reads both meshes as the glues before it left them, so last to first.
+        for glue in self.glues.iter().rev() {
+            if [glue.mesh_a, glue.mesh_b].iter().any(|m| read.get(*m as usize) == Some(&true)) {
+                mark(&mut read, glue.mesh_a);
+                mark(&mut read, glue.mesh_b);
+            }
+        }
+        read
     }
-}
 
-impl EvalInternals for CubismIr {
     /// Parameter values, defaulted and clamped.
     fn resolve_values(&self, values: &[f32]) -> Vec<f32> {
         self.parameters
