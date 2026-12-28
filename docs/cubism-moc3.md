@@ -1010,6 +1010,11 @@ a pixel with no red at half alpha, over a magenta window, read back with red at
 linear light, as this project did before, stored 188, which glows at every soft
 edge.
 
+A multiply mesh leaves the window's transparency alone, so a shadow reaching past
+the character draws nothing there. *Read in a source*: the Cubism Native
+framework and Spine's 3.8 WebGL player do so; Spine's 4.1 one adds to it, which
+over nothing gives a dark patch, as this project did before.
+
 *Not verified*: anything against an official viewer. A Unity project can be set
 to linear light, a bundle does not say whether its own was, and such a game
 would show softer blends than its assets' editor does. With HDR on, Windows

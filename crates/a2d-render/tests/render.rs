@@ -256,6 +256,28 @@ fn additive_black_does_not_become_an_occluder() {
     assert_eq!(pixel(&image, 8, 32), [0, 0, 0, 0], "black light must leave the frame clear");
 }
 
+/// A shadow darkens what is drawn behind it and nothing else: where it reaches
+/// past the character it must not darken the desktop.
+#[test]
+fn multiply_over_nothing_draws_nothing() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup(&gpu);
+
+    let mut list = RenderList::new();
+    let half = Rgba::new(1.0, 1.0, 1.0, 0.5);
+    list.push_mesh(quad(Vec2::ZERO, Vec2::new(32.0, 64.0), half, BlendMode::Normal));
+    let grey = Rgba::new(0.5, 0.5, 0.5, 1.0);
+    let mut shadow = quad(Vec2::ZERO, Vec2::new(64.0, 64.0), grey, BlendMode::Multiply);
+    shadow.z_order = 1;
+    list.push_mesh(shadow);
+    let image = render(&gpu, &mut renderer, &target, &list);
+
+    assert_eq!(pixel(&image, 48, 32), [0, 0, 0, 0], "past the character");
+    let on = pixel(&image, 8, 32);
+    assert!((127..=128).contains(&on[3]), "the character keeps its own alpha, got {on:?}");
+    assert!((126..=129).contains(&on[0]), "and is darkened by half, got {on:?}");
+}
+
 #[test]
 fn draw_order_decides_what_ends_up_on_top() {
     let Some(gpu) = gpu() else { return };
