@@ -3,21 +3,22 @@
 //! Pure geometry over what a model emits, so it works for any model family and
 //! can be tested without a model.
 
-use a2d_core::{RenderList, Vec2};
+use a2d_core::{BlendMode, RenderList, Vec2};
 
 /// Whether `point` lies inside a triangle of any visible mesh in `list`.
 ///
 /// `point` is in the same model space the meshes are emitted in (the space
 /// `AnimatedModel::hit_test` takes). A mesh whose tint is fully transparent is
-/// not visible and does not count; clipping masks are not considered, so a
-/// point inside a clipped-away part of a mesh still counts. A triangle on the
+/// not visible and does not count, nor does a multiply mesh, which shows only on
+/// top of another; clipping masks are not considered, so a point inside a
+/// clipped-away part of a mesh still counts. A triangle on the
 /// edge counts (a click exactly on the outline is on the character). Degenerate
 /// triangles, indices out of range, and a non-finite point are never a hit.
 pub fn point_on_character(list: &RenderList, point: Vec2) -> bool {
     if !point.is_finite() {
         return false;
     }
-    list.meshes().iter().filter(|m| m.color.a > 0.0).any(|mesh| {
+    list.meshes().iter().filter(|m| m.color.a > 0.0 && m.blend_mode != BlendMode::Multiply).any(|mesh| {
         mesh.indices.chunks_exact(3).any(|tri| {
             let corner = |i: u16| mesh.vertices.get(usize::from(i)).copied();
             match (corner(tri[0]), corner(tri[1]), corner(tri[2])) {
@@ -118,6 +119,13 @@ mod tests {
     fn a_transparent_mesh_does_not_count() {
         let list = list_of(vec![mesh(square().vertices, vec![0, 1, 2, 2, 3, 0], 0.0)]);
         assert!(!point_on_character(&list, Vec2::new(5.0, 5.0)));
+    }
+
+    #[test]
+    fn a_shadow_counts_only_where_it_falls_on_something() {
+        let shadow = RenderMesh { blend_mode: BlendMode::Multiply, ..square() };
+        assert!(!point_on_character(&list_of(vec![shadow.clone()]), Vec2::new(5.0, 5.0)));
+        assert!(point_on_character(&list_of(vec![square(), shadow]), Vec2::new(5.0, 5.0)));
     }
 
     #[test]

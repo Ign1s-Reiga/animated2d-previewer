@@ -286,10 +286,11 @@ fn depth_stencil_state(use_: StencilUse) -> wgpu::DepthStencilState {
 /// The shader's output is always premultiplied, so no factor multiplies by the
 /// source alpha again.
 ///
-/// Every mode but Additive composites alpha with `One, OneMinusSrcAlpha`, so
-/// the destination alpha accumulates correctly. That matters for the
-/// transparent desktop window, where the alpha channel is what the compositor
-/// uses to decide what shows through.
+/// Normal and Screen composite alpha with `One, OneMinusSrcAlpha`, so the
+/// destination alpha accumulates. Additive adds light and Multiply darkens what
+/// is there; neither covers anything, so both leave it alone. That matters for
+/// the transparent desktop window, where the alpha channel is what the
+/// compositor uses to decide what shows through.
 pub fn blend_state(mode: BlendMode) -> wgpu::BlendState {
     use wgpu::BlendFactor as F;
 
@@ -316,8 +317,10 @@ pub fn blend_state(mode: BlendMode) -> wgpu::BlendState {
 
     let alpha = match mode {
         // Additive must not drive destination alpha to 1 over a transparent
-        // background, or a glow would punch an opaque hole in the window.
-        BlendMode::Additive => {
+        // background, or a glow would punch an opaque hole in the window. Nor
+        // must Multiply: over nothing its colour is black, so a shadow reaching
+        // past the character would show as a dark patch.
+        BlendMode::Additive | BlendMode::Multiply => {
             wgpu::BlendComponent { src_factor: F::Zero, dst_factor: F::One, operation: wgpu::BlendOperation::Add }
         }
         _ => wgpu::BlendComponent {
@@ -349,11 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn additive_leaves_destination_alpha_alone() {
-        // Otherwise a glow would turn a transparent window opaque.
-        let b = blend_state(BlendMode::Additive);
-        assert_eq!(b.alpha.src_factor, wgpu::BlendFactor::Zero);
-        assert_eq!(b.alpha.dst_factor, wgpu::BlendFactor::One);
+    fn additive_and_multiply_leave_destination_alpha_alone() {
+        // Otherwise a glow or a shadow would turn a transparent window opaque.
+        for mode in [BlendMode::Additive, BlendMode::Multiply] {
+            let b = blend_state(mode);
+            assert_eq!(b.alpha.src_factor, wgpu::BlendFactor::Zero, "{mode:?}");
+            assert_eq!(b.alpha.dst_factor, wgpu::BlendFactor::One, "{mode:?}");
+        }
     }
 
     #[test]
@@ -370,8 +375,8 @@ mod tests {
     }
 
     #[test]
-    fn every_mode_composites_alpha_as_over_except_additive() {
-        for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
+    fn normal_and_screen_composite_alpha_as_over() {
+        for mode in [BlendMode::Normal, BlendMode::Screen] {
             let b = blend_state(mode);
             assert_eq!(b.alpha.src_factor, wgpu::BlendFactor::One, "{mode:?}");
             assert_eq!(b.alpha.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha, "{mode:?}");
