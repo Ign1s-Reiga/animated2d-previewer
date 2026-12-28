@@ -214,15 +214,12 @@ fn packages_of_both_families_are_remembered_and_reopened() {
         assert!(!stdout.contains("could not be loaded"), "run {run}:\n{stdout}");
         assert!(!stdout.contains("forgot"), "run {run}:\n{stdout}");
         // What a package recorded at import is shown when it is the one
-        // opened, and only counted when it is merely remembered.
+        // opened, and nothing is said about one that is merely remembered.
         for (other, warning) in [(&cubism, "a curve was dropped"), (&spine, "a bone was dropped")] {
             let in_full = stdout.contains(&format!("recorded at import: {warning}"));
             assert_eq!(in_full, opened == other, "run {run}:\n{stdout}");
             let name = format!("{}: ", other.file_name().unwrap().to_string_lossy());
-            let counted =
-                stdout.lines().any(|l| l.contains(&name) && l.contains("1 note(s) recorded at import not shown"));
-            // The first run has nothing remembered, so nothing to count.
-            assert_eq!(counted, run > 0 && opened != other, "run {run}:\n{stdout}");
+            assert!(!stdout.contains(&name), "run {run}:\n{stdout}");
         }
 
         let (config, _) = Config::load_from(&config_file);
@@ -239,6 +236,12 @@ fn packages_of_both_families_are_remembered_and_reopened() {
     assert!(stdout.contains("the last character could not be opened; showing"), "{stdout}");
     let (config, _) = Config::load_from(&config_file);
     assert_eq!(config.active_model().map(|m| &m.package), Some(&cubism));
+
+    // One that is not on show is not opened, so its missing model goes unnoticed.
+    let Some(stdout) = run_or_skip_with(Some(&spine), &config_dir, true) else { return };
+    assert!(!stdout.contains("could not be loaded"), "{stdout}");
+    let (config, _) = Config::load_from(&config_file);
+    assert_eq!(config.models.iter().map(|m| &m.package).collect::<Vec<_>>(), [&cubism, &spine]);
 }
 
 #[test]
@@ -345,6 +348,7 @@ fn an_out_of_range_config_is_repaired_rather_than_refused() {
 
     let Some(stdout) = run_or_skip(&package, &config_dir) else { return };
     assert!(stdout.contains("clamped"), "the repair should be reported:\n{stdout}");
+    assert!(stdout.contains("hero.a2dpack could not be loaded"), "{stdout}");
     assert!(presented_frames(&stdout) > 0, "the repaired config should still draw:\n{stdout}");
 
     let (config, _) = Config::load_from(&config_file);

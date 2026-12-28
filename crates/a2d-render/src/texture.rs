@@ -380,9 +380,20 @@ impl TextureCache {
         self.get(id).or_else(|| self.fallback.and_then(|f| self.get(f)))
     }
 
-    pub fn clear(&mut self) {
-        self.textures.clear();
-        self.fallback = None;
+    /// Puts `pages` and the placeholder in place of what is held. On an error
+    /// the old textures stay.
+    pub fn replace_all(&mut self, gpu: &GpuContext, pages: &[Page<'_>]) -> Result<(), RenderError> {
+        let textures = std::mem::take(&mut self.textures);
+        let fallback = self.fallback.take();
+        // The placeholder goes after the pages, so their slots stay put: a mesh
+        // naming a page past the list is drawn like a missing one instead of
+        // vanishing.
+        let done = self.upload_all(gpu, pages).and_then(|()| self.install_fallback(gpu).map(drop));
+        if done.is_err() {
+            self.textures = textures;
+            self.fallback = fallback;
+        }
+        done
     }
 
     /// Uploads an image and returns the id assigned to it.

@@ -590,7 +590,7 @@ fn seed_report(recorded: &[String], report: &mut LoadReport, from_disk: bool) {
         return;
     }
     for warning in recorded {
-        report.note(format!("{}{warning}", a2d_desktop::RECORDED_AT_IMPORT));
+        report.note(format!("recorded at import: {warning}"));
     }
 }
 
@@ -962,7 +962,7 @@ fn render_frames(
     writeln!(out, "GPU:       {} ({})", gpu.adapter_name, gpu.backend)?;
     let target = OffscreenTarget::new(&gpu, EXPORT_SIZE, EXPORT_SIZE)?;
     let viewport = Viewport::new(EXPORT_SIZE, EXPORT_SIZE);
-    let mut viewer = Viewer::new(gpu.clone(), vec![model])?;
+    let mut viewer = Viewer::new(gpu.clone(), model)?;
 
     writeln!(out, "Animation: {animation}")?;
 
@@ -1618,8 +1618,8 @@ mod tests {
         let path = dir.join("model.a2dpack");
         Package::from_cubism(a2d_pack::testing::model(), "Model", "test").write_to(&path).expect("writes");
 
-        let loaded = Viewer::load_all(std::slice::from_ref(&path), &[], &open_package, &mut LoadReport::new());
-        let entries = loaded.iter().map(LoadedModel::entry).collect();
+        let loaded = open_package(&path, &mut LoadReport::new()).expect("opens").reopenable();
+        let entries = vec![loaded.entry()];
         let mut config = a2d_desktop::Config::default();
         a2d_desktop::ViewerState::from_config(&config, entries).write_into(&mut config);
         assert_eq!(config.active_model().map(|m| m.package.as_path()), Some(path.as_path()), "{:?}", config.models);

@@ -4,6 +4,8 @@
 //! the same model produce byte-identical JSON. That is what lets golden tests
 //! diff the manifest directly.
 
+use std::path::Path;
+
 use a2d_core::DecodeError;
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +171,13 @@ impl Manifest {
             .map_err(|e| DecodeError::corrupt(format!("manifest cannot be serialised: {e}")))?;
         json.push('\n');
         Ok(json)
+    }
+
+    /// Reads the manifest of the package at `dir`, and nothing else of it.
+    pub fn read_from(dir: &Path) -> Result<Manifest, DecodeError> {
+        let path = dir.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| DecodeError::io(path.display().to_string(), e))?;
+        Manifest::from_json(&text)
     }
 
     pub fn from_json(text: &str) -> Result<Manifest, DecodeError> {

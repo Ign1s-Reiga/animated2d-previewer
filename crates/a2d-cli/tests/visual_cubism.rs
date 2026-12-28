@@ -532,12 +532,13 @@ fn switching_models_replaces_the_pages_and_the_placeholder() {
     one_page.textures.truncate(1);
     one_page.textures[0].bytes =
         a2d_render::encode_png(&Rgba8Image::solid(4, 4, BLUE)).expect("the page should encode");
-    let models = vec![loaded(two_page_package(1, true)), loaded(one_page)];
-    let mut viewer = a2d_desktop::Viewer::new(gpu.clone(), models).expect("viewer");
+    let packages = [two_page_package(1, true), one_page];
+    let mut viewer = a2d_desktop::Viewer::new(gpu.clone(), loaded(packages[0].clone())).expect("viewer");
     viewer.pose_at("idle", 0.0).expect("idle should exist");
     let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO);
     for (model, a, b) in [(0, GREEN, YELLOW), (1, BLUE, MAGENTA), (0, GREEN, YELLOW)] {
-        viewer.set_active(model).expect("switch");
+        // Read anew, as the viewer does: a model gives up its pixels once shown.
+        viewer.show(&mut loaded(packages[model].clone())).expect("switch");
         viewer.pose_at("idle", 0.0).expect("idle should exist");
         let stats = viewer.render(target.view(), target.format(), viewport, camera, false).expect("render");
         assert_eq!(stats.triangles, 4, "nothing of the frame before is drawn again");

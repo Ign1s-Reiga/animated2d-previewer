@@ -342,6 +342,24 @@ fn every_pair_of_filters_makes_a_sampler() {
     }
 }
 
+#[test]
+fn replacing_the_pages_keeps_the_old_ones_when_one_will_not_upload() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, _) = setup(&gpu);
+    let too_wide = gpu.device.limits().max_texture_dimension_2d + 1;
+    let images = [2, 4, too_wide].map(|width| Rgba8Image::solid(width, 1, [255; 4]));
+    let pages = images.each_ref().map(|image| ("page", image, false, SamplerConfig::default()));
+    let textures = renderer.textures_mut();
+
+    textures.replace_all(&gpu, &pages).expect_err("the last page is too wide");
+    assert_eq!((textures.len(), textures.get(TextureId(0)).map(|t| t.width)), (1, Some(1)));
+    assert_eq!(textures.fallback(), None);
+
+    textures.replace_all(&gpu, &pages[..2]).expect("uploads");
+    assert_eq!((textures.len(), textures.get(TextureId(0)).map(|t| t.width)), (3, Some(2)));
+    assert_eq!(textures.fallback(), Some(TextureId(2)));
+}
+
 /// More pages than are prepared at once, the largest first, so that they are not
 /// ready in their order.
 #[test]

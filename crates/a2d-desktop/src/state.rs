@@ -14,6 +14,9 @@ use a2d_core::Vec2;
 use crate::config::{Config, ModelConfig, Place, MAX_SCALE, MIN_SCALE, SPEEDS};
 
 /// A character the viewer knows how to show.
+///
+/// One that is listed but has not been opened has no `animations` and no
+/// `default_animation`: only its package's manifest has been read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelEntry {
     pub package: PathBuf,
@@ -127,8 +130,8 @@ fn keep<T: PartialEq>(saved: &mut T, before: T, now: T) {
 impl ViewerState {
     /// Builds from a config plus the models that were actually loadable.
     ///
-    /// `models` is what loaded, not what the config listed: a package that has
-    /// been deleted since last run should not leave a selector entry that
+    /// `models` is what could be listed, not what the config listed: a package
+    /// that has been deleted since last run should not leave a selector entry that
     /// cannot be selected.
     pub fn from_config(config: &Config, models: Vec<ModelEntry>) -> ViewerState {
         ViewerState::from_config_preferring(config, models, None)
@@ -175,6 +178,15 @@ impl ViewerState {
         state.apply_settings();
         state.dirty = false;
         state
+    }
+
+    /// Replaces the active model's entry once it has been opened, which is when
+    /// its animation names are known, and applies its settings again.
+    pub(crate) fn set_active_entry(&mut self, entry: ModelEntry) {
+        if let Some(slot) = self.models.get_mut(self.active) {
+            *slot = entry;
+            self.apply_settings();
+        }
     }
 
     /// Index of the active model's default animation, or 0 when it names none
@@ -415,6 +427,12 @@ impl ViewerState {
         true
     }
 
+    /// The models that are not active, in the order the next-model key goes.
+    pub(crate) fn others(&self) -> Vec<usize> {
+        let count = self.models.len();
+        (1..count).map(|step| (self.active + step) % count).collect()
+    }
+
     /// Moves to the next model, wrapping. No-op with fewer than two models.
     pub fn next_model(&mut self) -> bool {
         if self.models.len() < 2 {
@@ -635,6 +653,31 @@ mod tests {
     fn with_default(mut e: ModelEntry, name: &str) -> ModelEntry {
         e.default_animation = Some(name.to_string());
         e
+    }
+
+    #[test]
+    fn a_model_opened_on_selection_gets_its_remembered_animation_or_its_default() {
+        let unopened = |name: &str| entry(name, &[]);
+        let opened = |name: &str| with_default(entry(name, &["wave", "idle", "walk"]), "idle");
+        let remembered = ModelConfig { animation: Some("walk".into()), ..ModelConfig::new("villain.a2dpack") };
+        for (models, expected) in [(vec![remembered], "walk"), (Vec::new(), "idle")] {
+            let config = Config { models, ..Config::default() };
+            let entries = vec![opened("hero"), unopened("villain")];
+            let mut s = ViewerState::from_config_preferring(&config, entries, Some("hero.a2dpack".as_ref()));
+            assert!(s.select_model(1));
+            assert_eq!(s.animation_name(), None);
+            s.set_active_entry(opened("villain"));
+            assert_eq!(s.animation_name(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_other_models_come_in_order_and_wrap() {
+        let mut s = ViewerState::default();
+        assert!(s.others().is_empty());
+        s.models = ["a", "b", "c", "d"].map(|name| entry(name, &[])).into();
+        s.select_model(1);
+        assert_eq!(s.others(), [2, 3, 0]);
     }
 
     #[test]

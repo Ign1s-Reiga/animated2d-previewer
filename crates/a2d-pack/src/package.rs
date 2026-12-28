@@ -239,9 +239,7 @@ impl Package {
     pub fn read_from(dir: &Path) -> Result<Package, DecodeError> {
         let io = |path: &PathBuf, e: std::io::Error| DecodeError::io(path.display().to_string(), e);
 
-        let manifest_path = dir.join("manifest.json");
-        let manifest_text = fs::read_to_string(&manifest_path).map_err(|e| io(&manifest_path, e))?;
-        let manifest = Manifest::from_json(&manifest_text)?;
+        let manifest = Manifest::read_from(dir)?;
 
         let model_path = dir.join("model.bin");
         let model_bytes = fs::read(&model_path).map_err(|e| io(&model_path, e))?;
