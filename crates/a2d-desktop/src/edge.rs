@@ -11,6 +11,8 @@
 //! 2. click-through off, pointer in a zone: a press resizes and does NOT drag.
 //! 3. click-through off, pointer elsewhere: a press drags the character.
 //!
+//! That is the left button; the middle one drags in a zone too.
+//!
 //! If the platform refuses a native resize, zones are switched off for the
 //! rest of the run and a press drags, so the border is never a dead spot.
 
