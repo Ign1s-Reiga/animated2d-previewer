@@ -539,7 +539,8 @@ fn switching_models_replaces_the_pages_and_the_placeholder() {
     for (model, a, b) in [(0, GREEN, YELLOW), (1, BLUE, MAGENTA), (0, GREEN, YELLOW)] {
         viewer.set_active(model).expect("switch");
         viewer.pose_at("idle", 0.0).expect("idle should exist");
-        viewer.render(target.view(), target.format(), viewport, camera, false).expect("render");
+        let stats = viewer.render(target.view(), target.format(), viewport, camera, false).expect("render");
+        assert_eq!(stats.triangles, 4, "nothing of the frame before is drawn again");
         let image = target.read_pixels(&gpu).expect("read-back");
         let at = |x: u32| {
             let at = ((SIZE / 2 * SIZE + x) * 4) as usize;

@@ -406,11 +406,11 @@ pub trait CubismEval {
 trait EvalInternals {
     fn resolve_values(&self, values: &[f32]) -> Vec<f32>;
     fn part_opacities(&self, values: &[f32]) -> Vec<f32>;
-    fn weights_for(&self, binding: u32, values: &[f32]) -> Vec<(usize, f32)>;
+    fn weights_for(&self, binding: u32, values: &[f32], out: &mut Vec<(usize, f32)>);
     fn within_keys(&self, binding: u32, values: &[f32]) -> bool;
     fn resolve_deformers(
         &self,
-        warps: &[Vec<(f32, f32)>],
+        warps: Vec<Vec<(f32, f32)>>,
         warp_opacities: &[f32],
         warp_colors: &[KeyformColor],
         rotations: &[RotationKeyform],
@@ -449,13 +449,14 @@ impl CubismEval for CubismIr {
         // added, then the tree is walked, because a deformer's own shape has to
         // exist before it can move a child.
         let blends = self.blends(&resolved);
+        let mut weights = Vec::new();
         let mut warp_opacities = Vec::with_capacity(self.warp_deformers.len());
         let mut warp_colors = Vec::with_capacity(self.warp_deformers.len());
         let mut warps: Vec<Vec<(f32, f32)>> = self
             .warp_deformers
             .iter()
             .map(|w| {
-                let weights = self.weights_for(w.keyform_binding, &resolved);
+                self.weights_for(w.keyform_binding, &resolved, &mut weights);
                 let mut grid = vec![(0.0f32, 0.0f32); w.point_count as usize];
                 // No track at all means the source never faded a warp, which
                 // is fully opaque rather than fully transparent.
@@ -505,7 +506,7 @@ impl CubismEval for CubismIr {
             .rotation_deformers
             .iter()
             .map(|r| {
-                let weights = self.weights_for(r.keyform_binding, &resolved);
+                self.weights_for(r.keyform_binding, &resolved, &mut weights);
                 let mut out = RotationKeyform::default();
                 let mut color = base_color(&self.rotation_keyform_colors);
                 for (keyform, weight) in &weights {
@@ -560,7 +561,7 @@ impl CubismEval for CubismIr {
         }
 
         let resolved_deformers =
-            self.resolve_deformers(&warps, &warp_opacities, &warp_colors, &rotations, &rotation_colors);
+            self.resolve_deformers(warps, &warp_opacities, &warp_colors, &rotations, &rotation_colors);
         let part_opacities = self.part_opacities(values);
 
         let mut drawables = Vec::with_capacity(self.drawables.len());
@@ -568,7 +569,7 @@ impl CubismEval for CubismIr {
         let mut draw_orders = Vec::with_capacity(self.drawables.len());
         let mut own_colors = Vec::with_capacity(self.drawables.len());
         for d in &self.drawables {
-            let weights = self.weights_for(d.keyform_binding, &resolved);
+            self.weights_for(d.keyform_binding, &resolved, &mut weights);
             let mut points = vec![(0.0f32, 0.0f32); d.vertex_count()];
             let mut opacity = if self.drawable_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
             // The artist's animated value, which rests at 500 where a model
@@ -631,6 +632,7 @@ impl CubismEval for CubismIr {
             && self.drawable_keyform_colors.is_empty());
         let mut colors = Vec::new();
         let mut unstable = Vec::new();
+        let mut local = Vec::new();
         let mut opacities = Vec::with_capacity(self.drawables.len());
         for (index, ((d, points), (opacity, color))) in
             self.drawables.iter().zip(&mut drawables).zip(own_opacities.into_iter().zip(own_colors)).enumerate()
@@ -655,14 +657,13 @@ impl CubismEval for CubismIr {
             // Keep the un-deformed coordinates: if the chain produces something
             // unusable they are what is reported, so a caller never receives a
             // non-finite vertex to hand to a renderer.
-            let local = points.clone();
+            local.clear();
+            local.extend_from_slice(points);
             if let Some(parent) = parent {
-                for point in points.iter_mut() {
-                    *point = parent.map(*point);
-                }
+                points.iter_mut().for_each(|point| *point = parent.map(*point));
             }
             if points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
-                *points = local;
+                points.clone_from(&local);
                 unstable.push(index);
             }
         }
@@ -691,11 +692,8 @@ impl CubismEval for CubismIr {
             if keyed.is_empty() {
                 continue;
             }
-            *slot = self
-                .weights_for(*binding, &resolved)
-                .iter()
-                .filter_map(|(keyform, weight)| keyed.get(*keyform).map(|o| o * weight))
-                .sum();
+            self.weights_for(*binding, &resolved, &mut weights);
+            *slot = weights.iter().filter_map(|(keyform, weight)| keyed.get(*keyform).map(|o| o * weight)).sum();
         }
         for blend in &blends {
             let BlendTarget::Group { group, draw_orders: keyed } = &blend.shape.target else { continue };
@@ -775,12 +773,13 @@ impl EvalInternals for CubismIr {
     /// on every axis lands between `2^axes` keyforms, weighted multilinearly —
     /// the same rule as bilinear interpolation, in as many dimensions as there
     /// are parameters.
-    fn weights_for(&self, binding: u32, values: &[f32]) -> Vec<(usize, f32)> {
+    fn weights_for(&self, binding: u32, values: &[f32], out: &mut Vec<(usize, f32)>) {
+        out.clear();
         let Some(KeyformBinding { axes }) = self.keyform_bindings.get(binding as usize) else {
-            return vec![(0, 1.0)];
+            return out.push((0, 1.0));
         };
         if axes.is_empty() {
-            return vec![(0, 1.0)];
+            return out.push((0, 1.0));
         }
 
         // Only an axis between two keys doubles the corners; one on a key just
@@ -788,7 +787,7 @@ impl EvalInternals for CubismIr {
         let mut between = [(0.0f32, 0usize); MAX_BLEND_AXES];
         let (mut active, mut base, mut stride) = (0, 0usize, 1usize);
         for axis in axes {
-            let Some(pb) = self.parameter_bindings.get(*axis as usize) else { return vec![(0, 1.0)] };
+            let Some(pb) = self.parameter_bindings.get(*axis as usize) else { return out.push((0, 1.0)) };
             let value = pb.parameter.try_into().ok().and_then(|i: usize| values.get(i).copied()).unwrap_or(0.0);
             let AxisPosition { lower, fraction } = locate(&pb.keys, value);
             let mut key = lower;
@@ -806,7 +805,6 @@ impl EvalInternals for CubismIr {
         }
 
         let corners = 1usize << active;
-        let mut out = Vec::with_capacity(corners);
         for corner in 0..corners {
             let mut index = base;
             let mut weight = 1.0f32;
@@ -827,7 +825,6 @@ impl EvalInternals for CubismIr {
         if out.is_empty() {
             out.push((0, 1.0));
         }
-        out
     }
 
     /// Whether every parameter an element follows is within the element's own
@@ -892,13 +889,15 @@ impl EvalInternals for CubismIr {
                 *sum += self.glue_intensities.get(at).map_or(0.0, |i| i * weight);
             }
         }
+        let mut weights = Vec::new();
         for (glue, added) in self.glues.iter().zip(added) {
             let (a, b) = (glue.mesh_a as usize, glue.mesh_b as usize);
             if unstable.contains(&a) || unstable.contains(&b) {
                 continue;
             }
             let mut intensity = 0.0f32;
-            for (keyform, weight) in self.weights_for(glue.keyform_binding, values) {
+            self.weights_for(glue.keyform_binding, values, &mut weights);
+            for (keyform, weight) in &weights {
                 if let Some(i) = self.glue_intensities.get(glue.keyform_begin as usize + keyform) {
                     intensity += i * weight;
                 }
@@ -944,7 +943,7 @@ impl EvalInternals for CubismIr {
     /// resolved as a root, the same as one with no parent.
     fn resolve_deformers(
         &self,
-        warps: &[Vec<(f32, f32)>],
+        mut warps: Vec<Vec<(f32, f32)>>,
         warp_opacities: &[f32],
         warp_colors: &[KeyformColor],
         rotations: &[RotationKeyform],
@@ -974,8 +973,9 @@ impl EvalInternals for CubismIr {
                 let (mut resolved, own_color) = match deformer.kind {
                     DeformerKind::Warp(w) => {
                         let shape = self.warp_deformers.get(w as usize);
+                        // No other deformer names this grid (`Deformer::tree_problem`).
                         let resolved = resolve_warp(
-                            warps.get(w as usize),
+                            warps.get_mut(w as usize).map(std::mem::take),
                             warp_opacities.get(w as usize).copied().unwrap_or(1.0),
                             shape,
                             parent,
@@ -1105,7 +1105,7 @@ impl Resolved {
 }
 
 fn resolve_warp(
-    grid: Option<&Vec<(f32, f32)>>,
+    grid: Option<Vec<(f32, f32)>>,
     opacity: f32,
     shape: Option<&WarpDeformer>,
     parent: Option<&Resolved>,
@@ -1113,11 +1113,11 @@ fn resolve_warp(
     // The second division count is the one that runs along a stored row (see
     // `WarpDeformer::divisions`), so it is the number of columns.
     let (rows, columns) = shape.map_or((0, 0), |s| s.divisions);
-    let local: &[(f32, f32)] = grid.map(|g| g.as_slice()).unwrap_or(&[]);
-    let (grid, total_scale) = match parent {
-        Some(p) => (local.iter().map(|g| p.map(*g)).collect(), p.total_scale),
-        None => (local.to_vec(), 1.0),
-    };
+    let mut grid = grid.unwrap_or_default();
+    if let Some(p) = parent {
+        grid.iter_mut().for_each(|point| *point = p.map(*point));
+    }
+    let total_scale = parent.map_or(1.0, |p| p.total_scale);
     let opacity = parent.map_or(1.0, |p| p.opacity) * opacity.clamp(0.0, 1.0);
     let split = shape.is_some_and(|s| s.split_cells);
     let frame = Frame::Warp { grid, columns: columns as usize, rows: rows as usize, split };
@@ -1326,23 +1326,28 @@ mod tests {
             keyform_bindings: vec![KeyformBinding { axes: vec![0; axes] }],
             ..CubismIr::default()
         };
+        let weights_at = |ir: &CubismIr, value: f32| {
+            let mut weights = vec![(9, 9.0)];
+            ir.weights_for(0, &[value], &mut weights);
+            weights
+        };
         // 65 one-key axes used to overflow the corner shift.
         let narrow = ir(vec![0.0], 65);
-        assert_eq!(narrow.weights_for(0, &[0.0]), [(0, 1.0)]);
+        assert_eq!(weights_at(&narrow, 0.0), [(0, 1.0)]);
         assert!(narrow.blend_degradations().is_empty());
         assert!(ir(vec![0.0, 1.0], MAX_BLEND_AXES).blend_degradations().is_empty());
 
         // One past the cap, a quarter of the way: the last axis snaps down.
         let wide = ir(vec![0.0, 1.0], MAX_BLEND_AXES + 1);
-        let weights = wide.weights_for(0, &[0.25]);
+        let weights = weights_at(&wide, 0.25);
         assert_eq!(weights.len(), 1 << MAX_BLEND_AXES);
         assert!((weights.iter().map(|w| w.1).sum::<f32>() - 1.0).abs() < 1e-3);
         assert!(weights.iter().all(|w| w.0 < 1 << MAX_BLEND_AXES));
         assert_eq!(wide.blend_degradations().len(), 1);
         // Three quarters: it snaps up.
-        assert!(wide.weights_for(0, &[0.75]).iter().all(|w| w.0 >= 1 << MAX_BLEND_AXES));
+        assert!(weights_at(&wide, 0.75).iter().all(|w| w.0 >= 1 << MAX_BLEND_AXES));
         // More axes than an index holds.
-        let _ = ir(vec![0.0, 1.0], 70).weights_for(0, &[1.0]);
+        let _ = weights_at(&ir(vec![0.0, 1.0], 70), 1.0);
     }
 
     #[test]

@@ -429,6 +429,8 @@ pub struct Viewer {
     /// Which model's pages are currently uploaded, so a redundant switch does
     /// not re-upload them.
     uploaded: Option<usize>,
+    /// What the last frame drew, kept so that the next one reuses its memory.
+    list: RenderList,
 }
 
 impl Viewer {
@@ -437,7 +439,7 @@ impl Viewer {
             return Err(ViewerError::NoModels);
         }
         let renderer = Renderer::new(gpu.clone());
-        let mut viewer = Viewer { gpu, renderer, models, active: 0, uploaded: None };
+        let mut viewer = Viewer { gpu, renderer, models, active: 0, uploaded: None, list: RenderList::new() };
         viewer.upload_active()?;
         Ok(viewer)
     }
@@ -673,12 +675,12 @@ impl Viewer {
         // (the CLI) still get the mirroring.
         model.set_scale(Vec2::new(if flip_x { -1.0 } else { 1.0 }, 1.0));
 
-        let mut list = RenderList::new();
-        model.emit(&mut list);
+        self.list.clear();
+        model.emit(&mut self.list);
         // Normally transparent, so the desktop shows through wherever the
         // character does not cover.
         let settings = FrameSettings::new(viewport, camera).with_clear_color(clear);
-        self.renderer.render(view, format, settings, &list)
+        self.renderer.render(view, format, settings, &self.list)
     }
 }
 

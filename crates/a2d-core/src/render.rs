@@ -197,13 +197,14 @@ impl RenderList {
         RenderList::default()
     }
 
-    /// Empties the list, retaining allocations.
+    /// Empties the list, retaining allocations. They are handed out again in the
+    /// same order, so a mesh drawn every frame gets one that already fits.
     pub fn clear(&mut self) {
-        for mut m in self.meshes.drain(..) {
+        for mut m in self.meshes.drain(..).rev() {
             m.reset();
             self.mesh_pool.push(m);
         }
-        for mut m in self.masks.drain(..) {
+        for mut m in self.masks.drain(..).rev() {
             m.reset();
             self.mask_pool.push(m);
         }
@@ -315,12 +316,13 @@ mod tests {
     fn clear_recycles_allocations() {
         let mut list = RenderList::new();
         list.push_mesh(quad(0));
-        let cap_before = list.meshes()[0].vertices.capacity();
+        list.push_mesh(quad(1));
+        let first = list.meshes()[0].vertices.as_ptr();
         list.clear();
         assert!(list.is_empty());
         let recycled = list.take_mesh();
-        assert_eq!(recycled.vertices.capacity(), cap_before);
-        assert!(recycled.vertices.is_empty());
+        assert_eq!(recycled.vertices.as_ptr(), first, "the first mesh gets the first one's memory back");
+        assert!(recycled.vertices.is_empty() && recycled.uvs.is_empty() && recycled.indices.is_empty());
     }
 
     #[test]
