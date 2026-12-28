@@ -728,7 +728,8 @@ impl App {
     #[cfg(windows)]
     fn open_composited(&self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
         let window = self.open_window(event_loop, true).map_err(|e| e.to_string())?;
-        let instance = GpuContext::new_instance();
+        // No other backend can present through DirectComposition.
+        let instance = GpuContext::dx12_instance();
         let (surface, composition) = crate::composition::create_surface(&instance, &window)?;
         let gpu = match GpuContext::for_surface(instance, &surface) {
             Ok(gpu) => gpu,
@@ -743,9 +744,6 @@ impl App {
         // From here the fields of `Target` drop in declaration order on any
         // early return: surface, composition, window.
         let target = Target { surface, composition: Some(composition), window, gpu };
-        if target.gpu.backend != "Dx12" {
-            return Err(format!("the composition surface was given a {} adapter, not Dx12", target.gpu.backend));
-        }
         let (format, surface_config) = configure_first(&target, self.state.half_rate())?;
         Ok(Opened { target, format, surface_config })
     }

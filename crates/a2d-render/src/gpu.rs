@@ -82,8 +82,7 @@ impl GpuContext {
         }
         let any = || GpuContext::request(GpuContext::new_instance(), None);
         let gpu = if cfg!(windows) {
-            let dx12 = wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() };
-            GpuContext::request(wgpu::Instance::new(&dx12), None).or_else(|_| any())?
+            GpuContext::request(GpuContext::dx12_instance(), None).or_else(|_| any())?
         } else {
             any()?
         };
@@ -102,6 +101,12 @@ impl GpuContext {
     /// Creates an instance suitable for making surfaces from.
     pub fn new_instance() -> wgpu::Instance {
         wgpu::Instance::new(&wgpu::InstanceDescriptor::default())
+    }
+
+    /// As [`GpuContext::new_instance`], with Direct3D 12 only. That is quicker to
+    /// make: the drivers of the other backends are never loaded.
+    pub fn dx12_instance() -> wgpu::Instance {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() })
     }
 
     /// Wraps a device the caller already owns.
