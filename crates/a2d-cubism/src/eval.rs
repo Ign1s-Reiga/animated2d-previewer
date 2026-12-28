@@ -260,6 +260,8 @@
 //! open points are listed there: the probe length, warp-in-warp order, and
 //! glue that has a gap at rest.
 
+use std::collections::BTreeSet;
+
 use a2d_core::ir::cubism::MAX_BLEND_AXES;
 use a2d_core::Rgb;
 
@@ -323,7 +325,10 @@ pub(crate) fn partial_stretches(ir: &CubismIr) -> Vec<Vec<(f32, f32)>> {
     let warps = ir.warp_deformers.iter().map(|w| w.keyform_binding);
     let rotations = ir.rotation_deformers.iter().map(|r| r.keyform_binding);
     let bindings = warps.chain(rotations).chain(ir.drawables.iter().map(|d| d.keyform_binding));
-    for axis in bindings.filter_map(|b| ir.keyform_bindings.get(b as usize)).flat_map(|b| &b.axes) {
+    // Each once: many elements can share a binding with a great many axes.
+    let bindings: BTreeSet<u32> = bindings.collect();
+    let axes = bindings.iter().filter_map(|b| ir.keyform_bindings.get(*b as usize)).flat_map(|b| &b.axes);
+    for axis in axes.collect::<BTreeSet<_>>() {
         let Some(pb) = ir.parameter_bindings.get(*axis as usize) else { continue };
         let at = pb.parameter as usize;
         let (Some(p), Some(shown), Some(first), Some(last)) =

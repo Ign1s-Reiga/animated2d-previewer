@@ -859,7 +859,8 @@ fn validate_drawable_parts(ir: &CubismIr) -> Result<(), DecodeError> {
 }
 
 /// Blending visits every keyform an element's parameters imply, at every point
-/// of its mesh. All of that together must fit what is stored, or a crafted
+/// of its mesh, and every parameter, though one with a single key implies no
+/// more keyforms. All of that together must fit what is stored, or a crafted
 /// package could ask for far more work than its size. In a decoded MOC3 it does:
 /// each of those keyforms has its own coordinates.
 fn validate_blend_work(ir: &CubismIr) -> Result<(), DecodeError> {
@@ -868,8 +869,17 @@ fn validate_blend_work(ir: &CubismIr) -> Result<(), DecodeError> {
     let drawables = ir.drawables.iter().map(|d| (d.keyform_binding, d.vertex_count()));
     let rotations = ir.rotation_deformers.iter().map(|r| (r.keyform_binding, 0));
     let glues = ir.glues.iter().map(|g| (g.keyform_binding, 0));
-    let elements =
-        warps.chain(drawables).chain(rotations).chain(glues).map(|(b, p)| (grids.get(b as usize).copied(), p));
+    let groups = ir.draw_groups.iter().flat_map(|g| &g.objects).filter_map(|o| match o {
+        DrawOrderObject::Group { binding, draw_orders, .. } => Some((*binding, draw_orders.len())),
+        DrawOrderObject::Drawable(_) => None,
+    });
+    let axes = |b: u32| ir.keyform_bindings.get(b as usize).map_or(0, |b| b.axes.len());
+    let elements = warps
+        .chain(drawables)
+        .chain(rotations)
+        .chain(glues)
+        .chain(groups.clone().map(|(b, _)| (b, 0)))
+        .map(|(b, p)| (grids.get(b as usize).copied(), p, axes(b)));
     // A blend shape visits one keyform per key of its target's table.
     let blended = ir.blend_shapes.iter().filter_map(|s| {
         let points = match s.target {
@@ -879,17 +889,18 @@ fn validate_blend_work(ir: &CubismIr) -> Result<(), DecodeError> {
             // Its differences are its own.
             BlendTarget::Group { .. } => return None,
         };
-        Some((Some(s.keys.len()), points))
+        Some((Some(s.keys.len()), points, 0))
     });
     let (mut keyforms, mut floats) = (0usize, 0usize);
-    for (grid, points) in elements.chain(blended) {
+    for (grid, points, axes) in elements.chain(blended) {
         let grid = grid.unwrap_or(1);
-        keyforms = keyforms.saturating_add(grid);
+        keyforms = keyforms.saturating_add(grid.max(axes));
         floats = floats.saturating_add(grid.saturating_mul(points).saturating_mul(2));
     }
     let stored = &ir.keyforms;
     let tables = stored.warp_offsets.len() + stored.drawable_offsets.len();
-    let other = ir.rotation_keyforms.len() + ir.glue_intensities.len();
+    let orders: usize = groups.map(|(_, orders)| orders).sum();
+    let other = ir.rotation_keyforms.len() + ir.glue_intensities.len() + orders;
     if floats > stored.positions.len() || keyforms > stored.positions.len() + tables + other {
         return Err(DecodeError::corrupt(format!(
             "the parameters imply {keyforms} keyforms with {floats} coordinates, more than the package stores"
@@ -1435,6 +1446,26 @@ mod tests {
                 change(ir, binding);
             });
             assert!(why.contains("more than the package stores"), "{what}: {why}");
+        }
+        // Parameters with one key each imply a single keyform, but every element
+        // looks at them all.
+        let one_key: [(&str, Change); 2] = [
+            ("a rotation", |ir, long| ir.rotation_deformers[0].keyform_binding = long),
+            ("a draw-order group", |ir, long| {
+                let group = DrawOrderObject::Group { group: 1, binding: long, draw_orders: vec![500.0] };
+                let drawables = (0..ir.drawables.len() as u32).map(DrawOrderObject::Drawable).collect();
+                ir.draw_groups = vec![DrawOrderGroup { objects: vec![group] }, DrawOrderGroup { objects: drawables }];
+            }),
+        ];
+        for (what, change) in one_key {
+            let why = refusal(|ir| {
+                ir.parameter_bindings.push(ParameterBinding { parameter: 0, keys: vec![0.0] });
+                let axes = vec![ir.parameter_bindings.len() as u32 - 1; 65_536];
+                ir.keyform_bindings.push(KeyformBinding { axes });
+                let long = ir.keyform_bindings.len() as u32 - 1;
+                change(ir, long);
+            });
+            assert!(why.contains("more than the package stores"), "one-key parameters of {what}: {why}");
         }
         // A parameter without keys would hide the sixteen from that count.
         let why = refusal(|ir| {
