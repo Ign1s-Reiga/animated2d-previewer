@@ -1,5 +1,6 @@
 //! Texture pages: decoding, upload, and the cache the renderer looks them up in.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use a2d_core::ir::atlas::{TextureFilter, TextureWrap};
@@ -194,10 +195,11 @@ pub struct SamplerConfig {
     pub v_wrap: TextureWrap,
 }
 
+/// For a page whose source names no filter: smooth at any size.
 impl Default for SamplerConfig {
     fn default() -> Self {
         SamplerConfig {
-            min_filter: TextureFilter::Linear,
+            min_filter: TextureFilter::MipMapLinearLinear,
             mag_filter: TextureFilter::Linear,
             u_wrap: TextureWrap::ClampToEdge,
             v_wrap: TextureWrap::ClampToEdge,
@@ -205,11 +207,7 @@ impl Default for SamplerConfig {
     }
 }
 
-/// Maps an atlas filter onto a GPU filter.
-///
-/// The mipmapped variants collapse onto their base filter: the renderer does
-/// not generate mip chains, and claiming to honour a mip setting it does not
-/// implement would be worse than ignoring it.
+/// Maps an atlas filter onto the GPU filter within one level.
 fn filter_mode(filter: TextureFilter) -> wgpu::FilterMode {
     match filter {
         TextureFilter::Nearest | TextureFilter::MipMapNearestNearest | TextureFilter::MipMapNearestLinear => {
@@ -217,6 +215,52 @@ fn filter_mode(filter: TextureFilter) -> wgpu::FilterMode {
         }
         _ => wgpu::FilterMode::Linear,
     }
+}
+
+/// The GPU filter between mip levels, or `None` for a filter that uses only the
+/// page itself.
+fn mip_filter(filter: TextureFilter) -> Option<wgpu::FilterMode> {
+    match filter {
+        TextureFilter::Nearest | TextureFilter::Linear => None,
+        TextureFilter::MipMapNearestNearest | TextureFilter::MipMapLinearNearest => Some(wgpu::FilterMode::Nearest),
+        TextureFilter::MipMap | TextureFilter::MipMapNearestLinear | TextureFilter::MipMapLinearLinear => {
+            Some(wgpu::FilterMode::Linear)
+        }
+    }
+}
+
+/// `image` with its colours scaled by their alpha. Averaging and sampling mix
+/// neighbours, and unscaled, whatever a transparent texel happens to store
+/// would tint every edge.
+fn premultiply(image: &Rgba8Image) -> Rgba8Image {
+    let mut pixels = image.pixels.clone();
+    for texel in pixels.chunks_exact_mut(4) {
+        let alpha = u16::from(texel[3]);
+        for colour in &mut texel[..3] {
+            *colour = ((u16::from(*colour) * alpha + 127) / 255) as u8;
+        }
+    }
+    Rgba8Image { pixels, ..*image }
+}
+
+/// The next mip level: `image` at half its size, each pixel the mean of four.
+/// An odd side drops its last row or column.
+fn half_size(image: &Rgba8Image) -> Rgba8Image {
+    let (w, h) = (image.width as usize, image.height as usize);
+    let (width, height) = ((w / 2).max(1), (h / 2).max(1));
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let (top, bottom) = (y * 2 * w, (y * 2 + 1).min(h - 1) * w);
+        for x in 0..width {
+            let (left, right) = (x * 2, (x * 2 + 1).min(w - 1));
+            let four = [top + left, top + right, bottom + left, bottom + right];
+            for channel in 0..4 {
+                let sum: u16 = four.iter().map(|at| u16::from(image.pixels[at * 4 + channel])).sum();
+                pixels.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    Rgba8Image { width: width as u32, height: height as u32, pixels }
 }
 
 fn address_mode(wrap: TextureWrap) -> wgpu::AddressMode {
@@ -232,10 +276,6 @@ fn address_mode(wrap: TextureWrap) -> wgpu::AddressMode {
 pub struct GpuTexture {
     pub width: u32,
     pub height: u32,
-    /// Whether the stored pixels have alpha already multiplied in. The shader
-    /// premultiplies the pages that do not, so everything it outputs is
-    /// premultiplied.
-    pub premultiplied_alpha: bool,
     bind_group: wgpu::BindGroup,
 }
 
@@ -330,11 +370,17 @@ impl TextureCache {
             });
         }
 
-        let size = wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 };
+        // Every page is stored premultiplied, whichever way it came.
+        let mut level = if premultiplied_alpha { Cow::Borrowed(image) } else { Cow::Owned(premultiply(image)) };
+        let size = |of: &Rgba8Image| wgpu::Extent3d { width: of.width, height: of.height, depth_or_array_layers: 1 };
+        let mip_level_count = match mip_filter(sampler.min_filter) {
+            Some(_) => size(image).max_mips(wgpu::TextureDimension::D2),
+            None => 1,
+        };
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size,
-            mip_level_count: 1,
+            size: size(image),
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             // Not Srgb: the shader must see the stored values. See shader.wgsl.
@@ -343,21 +389,26 @@ impl TextureCache {
             view_formats: &[],
         });
 
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &image.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(image.width * 4),
-                rows_per_image: Some(image.height),
-            },
-            size,
-        );
+        for mip_level in 0..mip_level_count {
+            if mip_level > 0 {
+                level = Cow::Owned(half_size(&level));
+            }
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(level.width * 4),
+                    rows_per_image: Some(level.height),
+                },
+                size(&level),
+            );
+        }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = self.sampler(gpu, sampler);
@@ -371,7 +422,7 @@ impl TextureCache {
         });
 
         let id = TextureId(self.textures.len() as u32);
-        self.textures.push(GpuTexture { width: image.width, height: image.height, premultiplied_alpha, bind_group });
+        self.textures.push(GpuTexture { width: image.width, height: image.height, bind_group });
         Ok(id)
     }
 
@@ -412,14 +463,20 @@ impl TextureCache {
         self.samplers
             .entry(config)
             .or_insert_with(|| {
+                let filters = [filter_mode(config.mag_filter), filter_mode(config.min_filter)];
+                let mipmap_filter = mip_filter(config.min_filter).unwrap_or_default();
+                // Only a sampler that smooths everywhere may ask for more than 1.
+                let smooth = filters == [wgpu::FilterMode::Linear; 2] && mipmap_filter == wgpu::FilterMode::Linear;
                 gpu.device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("a2d page sampler"),
                     address_mode_u: address_mode(config.u_wrap),
                     address_mode_v: address_mode(config.v_wrap),
                     address_mode_w: wgpu::AddressMode::ClampToEdge,
-                    mag_filter: filter_mode(config.mag_filter),
-                    min_filter: filter_mode(config.min_filter),
-                    mipmap_filter: wgpu::FilterMode::Nearest,
+                    mag_filter: filters[0],
+                    min_filter: filters[1],
+                    mipmap_filter,
+                    // Keeps a page squashed in one direction from blurring in the other.
+                    anisotropy_clamp: if smooth { 4 } else { 1 },
                     ..Default::default()
                 })
             })
@@ -628,11 +685,43 @@ mod tests {
     }
 
     #[test]
-    fn mipmapped_filters_collapse_onto_their_base_filter() {
-        assert_eq!(filter_mode(TextureFilter::Nearest), wgpu::FilterMode::Nearest);
-        assert_eq!(filter_mode(TextureFilter::MipMapNearestNearest), wgpu::FilterMode::Nearest);
-        assert_eq!(filter_mode(TextureFilter::Linear), wgpu::FilterMode::Linear);
-        assert_eq!(filter_mode(TextureFilter::MipMapLinearLinear), wgpu::FilterMode::Linear);
+    fn a_filter_names_its_smoothing_within_and_between_levels() {
+        use wgpu::FilterMode::{Linear, Nearest};
+        for (filter, within, between) in [
+            (TextureFilter::Nearest, Nearest, None),
+            (TextureFilter::Linear, Linear, None),
+            (TextureFilter::MipMap, Linear, Some(Linear)),
+            (TextureFilter::MipMapNearestNearest, Nearest, Some(Nearest)),
+            (TextureFilter::MipMapLinearNearest, Linear, Some(Nearest)),
+            (TextureFilter::MipMapNearestLinear, Nearest, Some(Linear)),
+            (TextureFilter::MipMapLinearLinear, Linear, Some(Linear)),
+        ] {
+            assert_eq!((filter_mode(filter), mip_filter(filter)), (within, between), "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn premultiplying_scales_colour_and_keeps_alpha() {
+        let pixels = [[200, 100, 1, 255], [200, 100, 1, 128], [200, 100, 1, 0]].concat();
+        let page = premultiply(&Rgba8Image { width: 3, height: 1, pixels });
+        assert_eq!(page.pixels, [[200, 100, 1, 255], [100, 50, 1, 128], [0; 4]].concat());
+    }
+
+    #[test]
+    fn a_smaller_page_is_the_mean_of_four_texels() {
+        let pixels = [[100, 60, 20, 100], [0; 4], [0; 4], [100, 60, 20, 100]].concat();
+        let page = Rgba8Image { width: 2, height: 2, pixels };
+        assert_eq!(half_size(&page).pixels, [50, 30, 10, 50]);
+    }
+
+    #[test]
+    fn halving_ends_at_one_pixel_for_any_shape() {
+        let mut page = Rgba8Image::solid(5, 2, [9, 8, 7, 255]);
+        for size in [(2, 1), (1, 1)] {
+            page = half_size(&page);
+            assert_eq!((page.width, page.height), size);
+            assert_eq!(page, Rgba8Image::solid(size.0, size.1, [9, 8, 7, 255]));
+        }
     }
 
     #[test]

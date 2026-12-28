@@ -256,6 +256,86 @@ fn additive_black_does_not_become_an_occluder() {
     assert_eq!(pixel(&image, 8, 32), [0, 0, 0, 0], "black light must leave the frame clear");
 }
 
+/// Drawn at an eighth of its size, a page with one white line in eight is dark
+/// grey all over. Reading only the nearest texels gives 128 instead, the mean
+/// of the white one and its neighbour.
+#[test]
+fn a_page_drawn_much_smaller_is_averaged() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    let side = 64;
+    let pixels = (0..side * side).flat_map(|i| if i % side % 8 == 3 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+    let page = Rgba8Image { width: side, height: side, pixels };
+    renderer.textures_mut().upload(&gpu, "lines", &page, false, SamplerConfig::default()).expect("the page uploads");
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let mut list = RenderList::new();
+    list.push_mesh(quad(Vec2::ZERO, Vec2::new(8.0, 8.0), Rgba::WHITE, BlendMode::Normal));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    for x in 1..7 {
+        let p = pixel(&image, x, SIZE - 4);
+        assert!((28..=36).contains(&p[0]), "one white line in eight is 32, got {p:?} at {x}");
+    }
+}
+
+/// Squashed to a quarter of its height, a page is still as sharp across.
+#[test]
+fn a_page_squashed_one_way_stays_sharp_the_other_way() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
+        return;
+    }
+    let mut renderer = Renderer::new(gpu.clone());
+    let pixels = (0..64 * 64).flat_map(|i| if i % 64 < 32 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let page = Rgba8Image { width: 64, height: 64, pixels };
+    renderer.textures_mut().upload(&gpu, "halves", &page, true, SamplerConfig::default()).expect("the page uploads");
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let mut list = RenderList::new();
+    list.push_mesh(quad(Vec2::ZERO, Vec2::new(64.0, 16.0), Rgba::WHITE, BlendMode::Normal));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    let row: Vec<u8> = image.pixels.chunks_exact(4).filter(|p| p[3] == 255).take(64).map(|p| p[0]).collect();
+    // Blurred both ways, these two are 96 and 159. Drivers differ in how sharp
+    // they get.
+    assert!(row[31] < 75 && row[32] > 180, "a sharp edge at 32, got {row:?}");
+}
+
+/// Some pairs may not be combined with every sampler setting, and the device
+/// panics on one it refuses.
+#[test]
+fn every_pair_of_filters_makes_a_sampler() {
+    use a2d_core::ir::atlas::TextureFilter::*;
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    let all =
+        [Nearest, Linear, MipMap, MipMapNearestNearest, MipMapLinearNearest, MipMapNearestLinear, MipMapLinearLinear];
+    for (min_filter, mag_filter) in all.iter().flat_map(|min| all.map(|mag| (*min, mag))) {
+        let config = SamplerConfig { min_filter, mag_filter, ..Default::default() };
+        renderer
+            .textures_mut()
+            .upload(&gpu, "page", &Rgba8Image::solid(4, 4, [255; 4]), true, config)
+            .expect("uploads");
+    }
+}
+
+/// A straight page may store black where it is transparent. A white shape on it
+/// has to stay white to its very edge, at any size.
+#[test]
+fn a_shrunken_straight_page_gets_no_dark_edge() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    let side = 64;
+    let inside = |i: u32| (13..47).contains(&(i % side)) && (13..47).contains(&(i / side));
+    let pixels = (0..side * side).flat_map(|i| if inside(i) { [255; 4] } else { [0; 4] }).collect();
+    let page = Rgba8Image { width: side, height: side, pixels };
+    renderer.textures_mut().upload(&gpu, "shape", &page, false, SamplerConfig::default()).expect("the page uploads");
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let mut list = RenderList::new();
+    list.push_mesh(quad(Vec2::ZERO, Vec2::new(11.0, 11.0), Rgba::WHITE, BlendMode::Normal));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    let shown: Vec<_> = image.pixels.chunks_exact(4).filter(|p| p[3] > 0).collect();
+    assert!(shown.iter().any(|p| p[3] < 255), "the edge should be soft");
+    assert!(shown.iter().all(|p| p[0] >= 250), "white throughout, got {shown:?}");
+}
+
 /// A shadow darkens what is drawn behind it and nothing else: where it reaches
 /// past the character it must not darken the desktop.
 #[test]

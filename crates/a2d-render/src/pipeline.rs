@@ -3,7 +3,7 @@
 //! Everything that varies per draw and *can* live in a buffer does — tint
 //! travels per vertex, the camera lives in a uniform. What is left here is only
 //! what the pipeline object genuinely has to encode: blend factors, how a mesh
-//! is clipped, the target format, and whether the page is premultiplied.
+//! is clipped, and the target format.
 
 use std::collections::HashMap;
 
@@ -30,7 +30,6 @@ pub const STENCIL_REFERENCE: u32 = 0;
 struct MeshKey {
     format: wgpu::TextureFormat,
     blend: BlendMode,
-    premultiplied: bool,
     clip: Clip,
 }
 
@@ -109,17 +108,13 @@ impl Pipelines {
         gpu: &GpuContext,
         format: wgpu::TextureFormat,
         blend: BlendMode,
-        premultiplied: bool,
         clip: Clip,
     ) -> &wgpu::RenderPipeline {
-        let key = MeshKey { format, blend, premultiplied, clip };
-        let entry_point = match (clip, premultiplied) {
-            (Clip::None | Clip::Outline, false) => "fs_straight",
-            (Clip::None | Clip::Outline, true) => "fs_premultiplied",
-            (Clip::Coverage { inverted: false }, false) => "fs_straight_covered",
-            (Clip::Coverage { inverted: false }, true) => "fs_premultiplied_covered",
-            (Clip::Coverage { inverted: true }, false) => "fs_straight_uncovered",
-            (Clip::Coverage { inverted: true }, true) => "fs_premultiplied_uncovered",
+        let key = MeshKey { format, blend, clip };
+        let entry_point = match clip {
+            Clip::None | Clip::Outline => "fs_mesh",
+            Clip::Coverage { inverted: false } => "fs_mesh_covered",
+            Clip::Coverage { inverted: true } => "fs_mesh_uncovered",
         };
         let layout = if matches!(clip, Clip::Coverage { .. }) { &self.covered_layout } else { &self.mesh_layout };
         self.mesh.entry(key).or_insert_with(|| {
