@@ -1,7 +1,7 @@
 //! Running independent work on several threads.
 
-/// How many items are worked on at once. Models have few texture pages, and each
-/// one being decoded can take 1 GB at worst.
+/// How many items are worked on at once. The heaviest are texture pages: each one
+/// being decoded can take 1 GB at worst.
 const AT_ONCE: usize = 4;
 
 /// `work` on every item, several at once. The results are in the items' order.
