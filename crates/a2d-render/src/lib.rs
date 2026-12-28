@@ -47,4 +47,4 @@ pub use gpu::{GpuContext, RenderError};
 pub use pipeline::{blend_state, Pipelines, DEPTH_STENCIL_FORMAT};
 pub use renderer::{FrameSettings, FrameStats, Renderer};
 pub use target::OffscreenTarget;
-pub use texture::{decode_png, encode_png, ImageDiff, Rgba8Image, SamplerConfig, TextureCache};
+pub use texture::{decode_png, encode_png, ImageDiff, Page, Rgba8Image, SamplerConfig, TextureCache};

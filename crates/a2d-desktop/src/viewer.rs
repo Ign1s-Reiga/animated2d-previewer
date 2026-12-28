@@ -530,25 +530,13 @@ impl Viewer {
         }
         self.renderer.textures_mut().clear();
         self.uploaded = None; // no model's pages are there until all of these are
-        let pages = &self.models[self.active].pages;
-        for (name, image, premultiplied, sampler) in pages {
-            match image {
-                Some(image) => {
-                    self.renderer.textures_mut().upload(&self.gpu, name, image, *premultiplied, *sampler)?;
-                }
-                // A visible magenta placeholder, in this page's own slot.
-                None => {
-                    let placeholder = Rgba8Image::solid(2, 2, [255, 0, 255, 255]);
-                    self.renderer.textures_mut().upload(
-                        &self.gpu,
-                        name,
-                        &placeholder,
-                        false,
-                        SamplerConfig::default(),
-                    )?;
-                }
-            }
-        }
+        let placeholder = Rgba8Image::solid(2, 2, [255, 0, 255, 255]);
+        let pages = self.models[self.active].pages.iter().map(|(name, image, premultiplied, sampler)| match image {
+            Some(image) => (name.as_str(), image, *premultiplied, *sampler),
+            // A visible magenta placeholder, in this page's own slot.
+            None => (name.as_str(), &placeholder, false, SamplerConfig::default()),
+        });
+        self.renderer.textures_mut().upload_all(&self.gpu, &pages.collect::<Vec<_>>())?;
         // After the pages, so their slots stay put: a mesh naming a page past
         // the list is drawn like a missing one instead of vanishing.
         self.renderer.textures_mut().install_fallback(&self.gpu)?;

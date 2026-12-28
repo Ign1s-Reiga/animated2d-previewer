@@ -342,6 +342,20 @@ fn every_pair_of_filters_makes_a_sampler() {
     }
 }
 
+/// More pages than are prepared at once, the largest first, so that they are not
+/// ready in their order.
+#[test]
+fn pages_uploaded_together_keep_their_order() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    let sides = [512, 64, 8, 4, 256, 2];
+    let images = sides.map(|side| Rgba8Image::solid(side, side, [255; 4]));
+    let pages: Vec<_> = images.iter().map(|image| ("page", image, false, SamplerConfig::default())).collect();
+    renderer.textures_mut().upload_all(&gpu, &pages).expect("the pages upload");
+    let widths: Vec<_> = (0..6).filter_map(|id| Some(renderer.textures_mut().get(TextureId(id))?.width)).collect();
+    assert_eq!(widths, sides);
+}
+
 /// A straight page may store black where it is transparent. A white shape on it
 /// has to stay white to its very edge, at any size.
 #[test]

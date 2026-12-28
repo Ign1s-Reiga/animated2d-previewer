@@ -262,6 +262,37 @@ fn half_size(image: &Rgba8Image) -> Rgba8Image {
     Rgba8Image { width: width as u32, height: height as u32, pixels }
 }
 
+/// A page to upload: its label, its image, whether that is premultiplied, and
+/// how it is sampled.
+pub type Page<'a> = (&'a str, &'a Rgba8Image, bool, SamplerConfig);
+
+fn max_side(gpu: &GpuContext) -> u32 {
+    gpu.device.limits().max_texture_dimension_2d
+}
+
+/// The page as the GPU gets it: premultiplied, whichever way it came, followed
+/// by its smaller copies if its filter uses any. Never empty.
+fn mip_levels<'a>(
+    &(label, image, premultiplied, sampler): &Page<'a>,
+    max_side: u32,
+) -> Result<Vec<Cow<'a, Rgba8Image>>, RenderError> {
+    image.validate(label)?;
+    // The device would panic instead of refusing.
+    if image.width.max(image.height) > max_side {
+        return Err(RenderError::Texture {
+            label: label.to_string(),
+            message: format!("{}x{} is larger than this GPU's {max_side} pixels a side", image.width, image.height),
+        });
+    }
+    let mut levels = vec![if premultiplied { Cow::Borrowed(image) } else { Cow::Owned(premultiply(image)) }];
+    if mip_filter(sampler.min_filter).is_some() {
+        while let Some(last) = levels.last().filter(|last| last.width.max(last.height) > 1) {
+            levels.push(Cow::Owned(half_size(last)));
+        }
+    }
+    Ok(levels)
+}
+
 fn address_mode(wrap: TextureWrap) -> wgpu::AddressMode {
     match wrap {
         TextureWrap::Repeat => wgpu::AddressMode::Repeat,
@@ -359,27 +390,34 @@ impl TextureCache {
         premultiplied_alpha: bool,
         sampler: SamplerConfig,
     ) -> Result<TextureId, RenderError> {
-        image.validate(label)?;
-        // The device would panic instead of refusing.
-        let max_side = gpu.device.limits().max_texture_dimension_2d;
-        if image.width.max(image.height) > max_side {
-            return Err(RenderError::Texture {
-                label: label.to_string(),
-                message: format!("{}x{} is larger than this GPU's {max_side} pixels a side", image.width, image.height),
-            });
-        }
+        let levels = mip_levels(&(label, image, premultiplied_alpha, sampler), max_side(gpu))?;
+        Ok(self.upload_levels(gpu, label, &levels, sampler))
+    }
 
-        // Every page is stored premultiplied, whichever way it came.
-        let mut level = if premultiplied_alpha { Cow::Borrowed(image) } else { Cow::Owned(premultiply(image)) };
+    /// Uploads several pages, which get their ids in the order of `pages`.
+    /// Quicker than one [`TextureCache::upload`] after another.
+    pub fn upload_all(&mut self, gpu: &GpuContext, pages: &[Page<'_>]) -> Result<(), RenderError> {
+        let max_side = max_side(gpu);
+        let levels = a2d_core::parallel_map(pages, |page| mip_levels(page, max_side));
+        for ((label, _, _, sampler), levels) in pages.iter().zip(levels) {
+            self.upload_levels(gpu, label, &levels?, *sampler);
+        }
+        Ok(())
+    }
+
+    fn upload_levels(
+        &mut self,
+        gpu: &GpuContext,
+        label: &str,
+        levels: &[Cow<'_, Rgba8Image>],
+        sampler: SamplerConfig,
+    ) -> TextureId {
         let size = |of: &Rgba8Image| wgpu::Extent3d { width: of.width, height: of.height, depth_or_array_layers: 1 };
-        let mip_level_count = match mip_filter(sampler.min_filter) {
-            Some(_) => size(image).max_mips(wgpu::TextureDimension::D2),
-            None => 1,
-        };
+        let image = &levels[0];
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: size(image),
-            mip_level_count,
+            mip_level_count: levels.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             // Not Srgb: the shader must see the stored values. See shader.wgsl.
@@ -388,10 +426,7 @@ impl TextureCache {
             view_formats: &[],
         });
 
-        for mip_level in 0..mip_level_count {
-            if mip_level > 0 {
-                level = Cow::Owned(half_size(&level));
-            }
+        for (mip_level, level) in (0..).zip(levels) {
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -405,7 +440,7 @@ impl TextureCache {
                     bytes_per_row: Some(level.width * 4),
                     rows_per_image: Some(level.height),
                 },
-                size(&level),
+                size(level),
             );
         }
 
@@ -422,7 +457,7 @@ impl TextureCache {
 
         let id = TextureId(self.textures.len() as u32);
         self.textures.push(GpuTexture { width: image.width, height: image.height, bind_group });
-        Ok(id)
+        id
     }
 
     /// Uploads a page from encoded PNG bytes.
@@ -721,6 +756,22 @@ mod tests {
             assert_eq!((page.width, page.height), size);
             assert_eq!(page, Rgba8Image::solid(size.0, size.1, [9, 8, 7, 255]));
         }
+    }
+
+    #[test]
+    fn a_page_gets_every_mip_level_only_if_its_filter_uses_them() {
+        let image = Rgba8Image::solid(5, 2, [200, 100, 0, 128]);
+        let levels = |premultiplied, min_filter| {
+            let sampler = SamplerConfig { min_filter, ..Default::default() };
+            mip_levels(&("page", &image, premultiplied, sampler), 5).unwrap()
+        };
+        let sizes = |levels: &[Cow<'_, Rgba8Image>]| levels.iter().map(|l| (l.width, l.height)).collect::<Vec<_>>();
+        let all = levels(false, TextureFilter::Linear);
+        assert_eq!(sizes(&all), [(5, 2), (2, 1), (1, 1)]);
+        assert!(all.iter().all(|l| l.pixels[..4] == [100, 50, 0, 128]));
+        assert_eq!(sizes(&levels(true, TextureFilter::Nearest)), [(5, 2)]);
+        assert_eq!(*levels(true, TextureFilter::Nearest)[0], image);
+        assert!(mip_levels(&("page", &image, true, SamplerConfig::default()), 4).is_err());
     }
 
     #[test]
