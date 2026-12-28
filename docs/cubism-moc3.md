@@ -1020,6 +1020,21 @@ to linear light, a bundle does not say whether its own was, and such a game
 would show softer blends than its assets' editor does. With HDR on, Windows
 combines windows in linear light, where neither way is exact.
 
+### Pages drawn smaller are averaged
+
+A page is often 4096 pixels wide and the window a few hundred. Each page of a
+Cubism model gets smaller copies (mipmaps), and drawing blends between the two
+nearest in size. Without them most texels are skipped, which breaks thin lines
+into dots.
+
+Colours are scaled by their alpha before that, once. Mixing neighbours first
+would let what the page stores under its transparent parts darken every edge.
+
+*Read in a source*: Live2D's OpenGL and Web samples do the same, with the same
+filter, where they premultiply. Their Direct3D 11 sample makes no copies then.
+
+A Spine page follows the filter its atlas names.
+
 ## 6a. Blend shapes and keyform colours (versions 4 and 5)
 
 A blend shape is a stored *difference* from an element's default form, weighted

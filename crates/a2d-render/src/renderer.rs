@@ -298,8 +298,7 @@ impl Renderer {
                     debug_assert!(shape.is_none() || !batch.clip_inverted, "an outline mask cannot be inverted");
                     Clip::Outline
                 };
-                let pipeline =
-                    self.pipelines.mesh(&self.gpu, format, batch.blend_mode, texture.premultiplied_alpha, clip);
+                let pipeline = self.pipelines.mesh(&self.gpu, format, batch.blend_mode, clip);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, texture.bind_group(), &[]);
                 pass.draw_indexed(batch.indices.clone(), 0, 0..1);

@@ -3,10 +3,10 @@
 // Colours are the values the page stores, tinted and blended as they are, never
 // converted to linear light: the Cubism and Spine editors and their runtimes do
 // the same, and so does Windows when it puts the window over the desktop. Tints
-// are straight alpha; a page is straight or premultiplied, and each kind has its own fragment
-// entry points. Not an `override`: wgpu 26's OpenGL backend reuses a compiled
-// program without comparing override values. The fragment output is always
-// premultiplied, so the blend factors never depend on the page.
+// are straight alpha; pages are premultiplied when they are uploaded, and so is
+// the fragment output. Each way of clipping has its own entry point, not an
+// `override`: wgpu 26's OpenGL backend reuses a compiled program without
+// comparing override values.
 //
 // One fragment shader serves both tinting modes. The two-colour tint
 // formula degenerates exactly to a plain multiply when the dark colour is
@@ -53,17 +53,8 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
-fn straight(in: VertexOut) -> vec4<f32> {
+fn shade(in: VertexOut) -> vec4<f32> {
     let tex = textureSample(page, page_sampler, in.uv);
-    return shade(in, vec4<f32>(tex.rgb * tex.a, tex.a));
-}
-
-fn premultiplied(in: VertexOut) -> vec4<f32> {
-    return shade(in, textureSample(page, page_sampler, in.uv));
-}
-
-// Tints a premultiplied texel.
-fn shade(in: VertexOut, tex: vec4<f32>) -> vec4<f32> {
     // With dark = 0 this is `tex.rgb * light.rgb`; with a dark colour it lifts
     // the shadowed end of the ramp towards `dark.rgb`.
     let rgb = ((tex.a - 1.0) * in.dark.a + 1.0 - tex.rgb) * in.dark.rgb + tex.rgb * in.light.rgb;
@@ -72,13 +63,8 @@ fn shade(in: VertexOut, tex: vec4<f32>) -> vec4<f32> {
 }
 
 @fragment
-fn fs_straight(in: VertexOut) -> @location(0) vec4<f32> {
-    return straight(in);
-}
-
-@fragment
-fn fs_premultiplied(in: VertexOut) -> @location(0) vec4<f32> {
-    return premultiplied(in);
+fn fs_mesh(in: VertexOut) -> @location(0) vec4<f32> {
+    return shade(in);
 }
 
 // Clipping by a textured mask, or by the rest of it. The whole premultiplied
@@ -88,27 +74,16 @@ fn covered(in: VertexOut) -> f32 {
 }
 
 @fragment
-fn fs_straight_covered(in: VertexOut) -> @location(0) vec4<f32> {
-    return straight(in) * covered(in);
+fn fs_mesh_covered(in: VertexOut) -> @location(0) vec4<f32> {
+    return shade(in) * covered(in);
 }
 
 @fragment
-fn fs_premultiplied_covered(in: VertexOut) -> @location(0) vec4<f32> {
-    return premultiplied(in) * covered(in);
+fn fs_mesh_uncovered(in: VertexOut) -> @location(0) vec4<f32> {
+    return shade(in) * (1.0 - covered(in));
 }
 
-@fragment
-fn fs_straight_uncovered(in: VertexOut) -> @location(0) vec4<f32> {
-    return straight(in) * (1.0 - covered(in));
-}
-
-@fragment
-fn fs_premultiplied_uncovered(in: VertexOut) -> @location(0) vec4<f32> {
-    return premultiplied(in) * (1.0 - covered(in));
-}
-
-// Textured mask layers. Writes the page's alpha (linear; the same whether the
-// page is straight or premultiplied) into a single-channel linear target, where
+// Textured mask layers. Writes the page's alpha (linear) into a single-channel linear target, where
 // `One, OneMinusSrc` blending builds the union. Tints do not count.
 @fragment
 fn fs_coverage(in: VertexOut) -> @location(0) vec4<f32> {
