@@ -42,12 +42,13 @@ fn the_verified_look_rig_is_information_with_its_parameters_and_absent_drivers_a
     let goal = [rig.rest_target.0 - rig.center.0, rig.rest_target.1 - rig.center.1, rig.rest_target.2 - rig.center.2];
     let zero_at_rest = rig.blend == a2d_core::ir::cubism::LookBlend::Additive
         && rig.parameters.iter().all(|p| {
-            let axis = match p.axis {
-                a2d_core::ir::cubism::LookAxis::X => 0,
-                a2d_core::ir::cubism::LookAxis::Y => 1,
-                a2d_core::ir::cubism::LookAxis::Z => 2,
+            let at_rest = match p.axis {
+                a2d_core::ir::cubism::LookAxis::X => goal[0],
+                a2d_core::ir::cubism::LookAxis::Y => goal[1],
+                a2d_core::ir::cubism::LookAxis::Z => goal[2],
+                a2d_core::ir::cubism::LookAxis::Xy => goal[0] * goal[1],
             };
-            p.factor * goal[axis] == 0.0
+            p.factor * at_rest == 0.0
         });
     let kind: Vec<bool> = report
         .warnings()

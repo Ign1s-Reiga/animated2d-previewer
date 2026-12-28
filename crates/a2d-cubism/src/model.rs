@@ -263,8 +263,11 @@ impl GenericCubismModel {
             }
         }
         let physics = moc.physics.as_ref().and_then(|p| PhysicsState::new(p, &moc.parameters));
-        let look =
-            moc.look.as_ref().and_then(|rig| LookState::new(rig, &moc.parameters)).filter(|state| !state.is_empty());
+        let look = moc
+            .look
+            .as_ref()
+            .and_then(|rig| LookState::new(rig, &moc.parameters, &moc.canvas))
+            .filter(|state| !state.is_empty());
         let mut model = GenericCubismModel {
             moc,
             name: display_name.into(),
@@ -2655,6 +2658,22 @@ mod tests {
     }
 
     #[test]
+    fn a_target_in_a_corner_tilts_by_the_factor_and_a_mirrored_model_tilts_the_same_way_on_screen() {
+        let rig =
+            look_rig(LookBlend::Additive, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), &[("ParamAngleX", LookAxis::Xy, -20.0)]);
+        let mut m = with_look(vec![hold("Idle", "ParamAngleX", 5.0)], rig);
+        let half = m.moc.canvas.size.1 / m.moc.canvas.pixels_per_unit / 2.0;
+        // Half way out on x and all the way on y: half the factor.
+        m.set_look_target(Some(a2d_core::Vec2::new(half / 2.0, half)));
+        settle(&mut m);
+        assert!((value(&m, "ParamAngleX") - (5.0 - 10.0)).abs() < 1e-3, "{}", value(&m, "ParamAngleX"));
+        // Drawn mirrored, the same point is on the model's other side.
+        m.set_scale(a2d_core::Vec2::new(-1.0, 1.0));
+        settle(&mut m);
+        assert!((value(&m, "ParamAngleX") - (5.0 + 10.0)).abs() < 1e-3, "{}", value(&m, "ParamAngleX"));
+    }
+
+    #[test]
     fn a_model_loaded_from_the_same_ir_eases_in_afresh() {
         let bytes = crate::moc3::tests::Builder::new().build();
         let mut ir: CubismIr = Moc3::parse(&bytes).expect("should parse").into();
@@ -2790,7 +2809,7 @@ mod tests {
         // once, so every expected value is the handover test's plus 0.5.
         let mut m = queued_ramp(Some(0.5), 1.0);
         let rig = look_rig(LookBlend::Additive, (1.0, 0.0, 0.0), (0.0, 0.0, 0.0), &[("ParamExtra", LookAxis::X, 0.5)]);
-        m.look = LookState::new(&rig, &m.moc.parameters);
+        m.look = LookState::new(&rig, &m.moc.parameters, &m.moc.canvas);
         if let Some(look) = &mut m.look {
             look.rest(); // settled, so the expected values are the handover test's plus 0.5
         }

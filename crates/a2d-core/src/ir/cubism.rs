@@ -612,12 +612,16 @@ pub enum LookBlend {
     Override,
 }
 
-/// One axis of the look position.
+/// What of the look position feeds a parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookAxis {
     X,
     Y,
     Z,
+    /// X times Y, for a tilt: each counted in half canvas heights and kept
+    /// within -1 and 1, so the factor is the value toward a corner. Without that
+    /// limit a far target would swing the tilt from end to end at eye level.
+    Xy,
 }
 
 /// One parameter a look rig drives.
@@ -625,9 +629,9 @@ pub enum LookAxis {
 pub struct LookParameter {
     /// A parameter of the model, by id.
     pub parameter: String,
-    /// Which component of the look position feeds it.
+    /// What of the look position feeds it.
     pub axis: LookAxis,
-    /// Multiplier on that component. Finite.
+    /// Multiplier on that. Finite.
     pub factor: f32,
 }
 
@@ -653,7 +657,8 @@ pub struct LookParameter {
 /// The target is a *point* in model space (the rest target, or a driven one).
 /// The position fed to the blend is `point - center`, per component, and
 /// `position[axis]` in the formulas on [`LookBlend`] is that. At rest the
-/// position is `rest_target - center`.
+/// position is `rest_target - center`. For [`LookAxis::Xy`] it is the limited
+/// product described there, whose factor has no unit of length.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LookRig {
     pub blend: LookBlend,
