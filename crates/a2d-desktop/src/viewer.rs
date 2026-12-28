@@ -87,38 +87,64 @@ fn reaction_seed(name_seed: u64) -> u64 {
 /// The box to frame a model in, from the animation it opens with.
 ///
 /// Sampling the opening animation rather than the pose of the moment is what
-/// makes the frame stable: a rig whose standing pose is compact but whose
-/// attack reaches twice its own height would otherwise be framed differently
-/// depending on when the camera happened to be asked.
+/// makes the frame stable: a rig whose standing pose is compact but which later
+/// reaches out would otherwise be framed differently depending on when the
+/// camera happened to be asked. What reaches out far and only briefly is left
+/// out, see [`frame_around`].
 ///
 /// A model that cannot be posed at a timestamp falls back to whatever it
-/// reports now. A Cubism model can be posed, but its bounds are the canvas, so
-/// sampling it yields the same stable box.
+/// reports now.
 fn frame_of(model: &mut dyn AnimatedModel) -> Aabb {
     let opening = model.default_animation().map(str::to_string);
     let Some(name) = opening else { return model.bounds() };
     let duration = model.animations().iter().find(|a| a.name == name).map(|a| a.duration).unwrap_or(0.0);
 
-    let mut framing = Aabb::EMPTY;
-    const SAMPLES: u32 = 8;
-    for step in 0..=SAMPLES {
+    let mut boxes = Vec::new();
+    const SAMPLES: u32 = 16;
+    let last = if model.bounds_follow_pose() { SAMPLES } else { 0 };
+    for step in 0..=last {
         let at = duration * step as f32 / SAMPLES as f32;
         if model.pose_at(&name, at).is_err() {
             return model.bounds();
         }
         let bounds = model.bounds();
         if !bounds.is_empty() {
-            framing.extend(bounds.min);
-            framing.extend(bounds.max);
+            boxes.push(bounds);
         }
     }
     // Leave it where it started rather than at the last sample, so the pose the
     // viewer first shows is the one the animation opens on.
     let _ = model.pose_at(&name, 0.0);
-    if framing.is_empty() {
+    if boxes.is_empty() {
         model.bounds()
     } else {
-        framing
+        frame_around(&boxes)
+    }
+}
+
+/// The box around all of `boxes`, without the bursts [`span`] leaves out.
+fn frame_around(boxes: &[Aabb]) -> Aabb {
+    let (left, right) = span(boxes.iter().map(|b| (b.min.x, b.max.x)));
+    let (bottom, top) = span(boxes.iter().map(|b| (b.min.y, b.max.y)));
+    Aabb::new(Vec2::new(left, bottom), Vec2::new(right, top))
+}
+
+/// The range that holds all of `ranges`, or, where that is over one and a half
+/// times as long, the one three quarters of them stay in at each end: a short
+/// burst of effects is cut at the window's edge instead of drawing the character
+/// small. Nothing tells an effect from the body, so a brief lunge that far is
+/// cut too.
+fn span(ranges: impl Iterator<Item = (f32, f32)>) -> (f32, f32) {
+    let (mut low, mut high): (Vec<f32>, Vec<f32>) = ranges.unzip();
+    low.sort_unstable_by(f32::total_cmp);
+    high.sort_unstable_by(f32::total_cmp);
+    let without = |n: usize| (low[n], high[high.len() - 1 - n]);
+    let (whole, usual) = (without(0), without(low.len() / 4));
+    let length = |(from, to): (f32, f32)| to - from;
+    if length(usual) > 0.0 && length(whole) > 1.5 * length(usual) {
+        usual
+    } else {
+        whole
     }
 }
 
@@ -1450,10 +1476,13 @@ mod tests {
     }
 
     /// A model whose extent grows partway through its animation, like a rig
-    /// that swings a weapon well past its standing silhouette.
+    /// that swings a weapon past its standing silhouette, but not so far that
+    /// [`frame_around`] would leave it out.
     struct Reaching {
         animations: Vec<a2d_core::AnimationInfo>,
         at: f32,
+        poses: u32,
+        follows: bool,
     }
 
     impl AnimatedModel for Reaching {
@@ -1475,12 +1504,15 @@ mod tests {
             &[]
         }
         fn bounds(&self) -> Aabb {
-            // Compact at the ends, twice as tall in the middle.
-            let reach = if (self.at - 0.5).abs() < 0.01 { 20.0 } else { 10.0 };
+            // Compact at the ends, taller in the middle.
+            let reach = if (self.at - 0.5).abs() < 0.01 { 14.0 } else { 10.0 };
             let mut b = Aabb::EMPTY;
             b.extend(Vec2::new(-5.0, 0.0));
             b.extend(Vec2::new(5.0, reach));
             b
+        }
+        fn bounds_follow_pose(&self) -> bool {
+            self.follows
         }
         fn hit_test(&self, _x: f32, _y: f32) -> Option<a2d_core::HitAreaId> {
             None
@@ -1491,6 +1523,7 @@ mod tests {
         }
         fn pose_at(&mut self, _animation: &str, time: f32) -> Result<(), a2d_core::RuntimeError> {
             self.at = time;
+            self.poses += 1;
             Ok(())
         }
     }
@@ -1499,7 +1532,17 @@ mod tests {
         Reaching {
             animations: vec![a2d_core::AnimationInfo { name: "Stand".into(), duration: 1.0, then: None }],
             at: 0.0,
+            poses: 0,
+            follows: true,
         }
+    }
+
+    #[test]
+    fn a_model_whose_bounds_never_change_is_not_posed_over_and_over() {
+        let mut model = Reaching { follows: false, at: 0.3, ..reaching() };
+        assert_eq!(frame_of(&mut model).max.y, 10.0);
+        assert!(model.poses <= 2, "posed {} times", model.poses);
+        assert_eq!(model.at, 0.0, "it still opens on the start of its animation");
     }
 
     #[test]
@@ -1509,8 +1552,29 @@ mod tests {
         // opening animation once gives a frame that already contains it.
         let mut model = reaching();
         let framing = frame_of(&mut model);
-        assert_eq!(framing.max.y, 20.0, "the frame must contain the animation's furthest reach");
+        assert_eq!(framing.max.y, 14.0, "the frame must contain the animation's furthest reach");
         assert_eq!(framing.min.y, 0.0);
+    }
+
+    #[test]
+    fn a_short_burst_does_not_make_the_character_small() {
+        let usual = Aabb::new(Vec2::new(-5.0, 0.0), Vec2::new(5.0, 10.0));
+        // Just over one and a half times as large, on all four sides.
+        let burst = Aabb::new(Vec2::new(-8.0, -3.0), Vec2::new(7.1, 12.1));
+        let mut boxes = vec![usual; 12];
+        boxes.extend([burst; 4]);
+        assert_eq!(frame_around(&boxes), usual);
+        // Something that shows for longer belongs to the character.
+        boxes.extend([burst; 2]);
+        assert_eq!(frame_around(&boxes), burst);
+        // Below the limit a little less room for the character is better than a
+        // cut, and each axis has its own limit.
+        let low_and_wide = Aabb::new(Vec2::new(-8.0, -3.0), Vec2::new(7.1, 12.0));
+        let expected = Aabb::new(Vec2::new(-5.0, -3.0), Vec2::new(5.0, 12.0));
+        assert_eq!(frame_around(&[usual, usual, usual, low_and_wide]), expected);
+        // Most moments showing a single point say nothing about the size.
+        let point = Aabb::new(Vec2::ZERO, Vec2::ZERO);
+        assert_eq!(frame_around(&[point, point, point, point, usual]), usual);
     }
 
     #[test]
