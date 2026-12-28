@@ -16,7 +16,7 @@ Unity-packaged variants.
 **Importers are named for the asset shape they reconstruct, never for a title.** The three
 initial targets are: Cubism models inside Unity AssetBundles (`unity_cubism`), Spine skeletons
 shipped as `.skel.bytes` / `.atlas.txt` pairs (`spine_bytes`), and Spine rigs inside Unity
-AssetBundles (`unity_spine`). Keep it that way: do not reintroduce title names anywhere in this
+AssetBundles (`unity_spine`). A fourth, `cubism_files`, reads loose `.model3.json` folders. Keep it that way: do not reintroduce title names anywhere in this
 repository, including comments, tests, fixture names and commit messages.
 
 Primary objective: **correct character playback for desktop viewing.** Nothing else.
@@ -24,16 +24,17 @@ Primary objective: **correct character playback for desktop viewing.** Nothing e
 **Current phase:** Phase 1 complete for the Spine path and now confirmed against a real
 export; Phases 3 and 4 working for Cubism — real `unity_cubism` bundles import into loadable
 packages and their motions play in the shared viewer; Phase 5 discovery done; Phase 6
-implemented. Phase 2's goal — idle playing correctly across several characters — is still
-unverified by eye for Spine.
+implemented. Phase 2's goal — idle playing correctly across several characters — was
+confirmed by eye for Spine on 2026-12-24.
 
 Implemented: `a2d-core`, `a2d-spine` (atlas, detection, JSON 2.x/3.x/4.x, binary 3.x and 4.0/4.1),
 `a2d-runtime` (transforms, timelines, skinning, deform, IK, transform constraints in all four
 modes, path constraints, mixing,
-idle), `a2d-pack`, `a2d-import` (generic + spine_bytes + unity_spine; `import` turns a Unity-packaged Spine bundle into a package), `a2d-render` (wgpu, batching, blend
+idle), `a2d-pack`, `a2d-import` (generic + spine_bytes + unity_spine + cubism_files; `import` turns a Unity-packaged Spine bundle into a package), `a2d-render` (wgpu, batching, blend
 modes, stencil clipping, offscreen render + read-back), `a2d-desktop` (transparent frameless
 window — on Windows through a DirectComposition surface — drag, scale, click-through,
-always-on-top, tray, config persistence, frame pacing, click-to-react), `a2d-cli`.
+always-on-top, tray, config persistence, frame pacing, click-to-react, playback speed, a second
+character in its own window from the tray), `a2d-cli`.
 
 **The Spine binary 3.8 decoder is now validated against real exports.** 24 Unity-packaged
 rigs from one source decode without a single failure, and the rigs come out coherent — one
@@ -44,8 +45,9 @@ own fixture writer. It says nothing about 4.0/4.1, which remains unvalidated.
 The Cubism path is implemented end to end: `a2d-unity` (UnityFS container, serialized
 files, object inventory, MonoBehaviour bodies, `AnimationClip` decoding with CRC-32
 bindings), `a2d-import`'s `unity_cubism` (bundle → `.a2dpack`, motions recovered from
-`AnimationClip`s and fade motion data, and the physics rig recovered from the bundle), and `a2d-cubism` (MOC3 v2 decode, keyform binding
-and blending, warp and rotation deformers, glue, drawable and deformer opacity, motion
+`AnimationClip`s and fade motion data, and the physics rig recovered from the bundle) and `cubism_files` (a loose `.model3.json` folder → `.a2dpack`, with its `motion3.json` and `physics3.json` files), and `a2d-cubism` (MOC3 versions 1 to 5 decode, keyform binding
+and blending, warp and rotation deformers, glue, drawable, deformer and part opacity, draw-order
+groups, every texture page, motion
 playback, physics simulated during playback, and the look-at rig applied (at its rest target; it follows a pointer only when the host drives it) — checked
 against the SDK's described algorithm and hand-computed steps, **not yet against the official
 runtime**). **A MOC3 holds no resting pose** — coordinates come from blending keyforms by
@@ -57,12 +59,32 @@ against the official runtime yet (§11 cross-impl).
 Cubism hit areas are recovered from `CubismHitDrawable` / `CubismRaycastable` components (or, with
 none in the bundle, from a drawable whose ID is exactly `HitArea`, reported as inferred), stored in the
 package from format 11, and answered by the model's `hit_test` against the posed mesh; not checked
-against the SDK's own hit testing.
+against the SDK's own hit testing. Where areas overlap, the one with the smallest box wins. A loose folder uses
+the areas its `model3.json` lists, or, when it lists none, infers them from drawables named like a touch motion
+(`TouchHead`, `touch_head`); import the model again to get them.
 
 Known gaps, all reported rather than silently ignored: the Spine 2.x and 4.2 binary layouts;
-for Cubism, expressions, pose and part opacity (not applied; none of the target bundles carries any, and part-opacity curves in a clip are reported by name), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration),
-multiple texture pages, and the model-level curves (opacity, eye blink,
-lip sync) that motions may carry.
+for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration),
+and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
+Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
+one layer (format 12); packages made before those formats must be imported again to get them. Both
+were checked on one real model, neither against the official runtime.
+Physics steps at the rate a `physics3.json` states (format 14), and a looping `motion3.json` motion
+closes back to its first keys over one extra authored frame (format 15). Both rules come from reading
+the native framework's source and are not compared with the official runtime; older packages must be
+imported again to get them. Unity bundles state neither: their rigs take 60 steps a second (our choice,
+the rate a game ran at is not known) and their clips loop as before.
+Blend shapes with their limits, and multiply and screen colours per keyform (MOC3 versions 4 and 5), are
+decoded and applied (format 16; import again to get them). Checked by loading 271 real models and by eye
+on some, not against the official runtime; that parent and child colours multiply and screen is an assumption.
+A deformer or drawable shows only while every parameter it follows is within its own keys, and a hidden
+deformer hides what is below it. A crossfade blends a parameter except between separate states (something
+shows only at each end and nothing that changes shows somewhere on the way), where it changes over half way.
+The first rule comes from Live2D's editor manual and the models' structure, the second is this player's own.
+**Known gap, not reported on load:** every warp is posed with the newer (3.3) conversion, although files
+without MOC3 section 101, and warps whose flag there is 0, are taken to need the older (3.2) one.
+A `motion3.json` lip-sync curve is added into the parameters of the model's `LipSync` group at import, the native
+framework's rule read in its source, not compared with the official runtime; import the model again to get it.
 Looping (repeat) parameters are read from the per-parameter repeat flag (MOC3 section 54) and
 stored in the package from format 6; those parameters are wrapped instead of clamped. Inference from motions
 that key a parameter wholly beyond one end of its range is only the fallback for older packages, or sources
@@ -126,7 +148,7 @@ Rust, cargo workspace. Rendering via `wgpu`. Desktop shell via `winit` + `tray-i
 | `a2d-spine` | `formats/spine/` | version detect, v2/v3/v4 decoders, normalize → Generic Spine IR | core |
 | `a2d-cubism` | `formats/cubism/` | moc3/motion3/physics decode, normalize → Generic Cubism model | core |
 | `a2d-unity` | (support) | Unity serialized file / AssetBundle object graph reading | core |
-| `a2d-import` | `importers/` | generic + unity_cubism + spine_bytes + unity_spine importers | core, unity, spine, cubism |
+| `a2d-import` | `importers/` | generic + unity_cubism + spine_bytes + unity_spine + cubism_files importers | core, unity, spine, cubism |
 | `a2d-pack` | (support) | `.a2dpack` read/write, manifest, deterministic serialization | core |
 | `a2d-runtime` | `runtime/` | skeleton/param evaluation, timelines, constraints, mixing | core |
 | `a2d-render` | `renderer/` | wgpu device, texture cache, batching, clipping/masks | core |
@@ -262,6 +284,8 @@ Output = a generic source-format package, or a normalized `.a2dpack`.
   a `Live2D`-style resource path; extract MOC3 payload from `CubismMoc`/TextAsset-like data;
   extract `Texture2D`; find `AnimationClip`s originating from `*.motion3.json`; inspect fade
   motions; reconstruct model metadata.
+- **cubism_files** — a loose folder with a `.model3.json`, its `.moc3`, textures, `motion3.json` and
+  `physics3.json` files. Only the files the `.model3.json` names are read, and each must stay inside the folder.
 - **spine_bytes** — `*.skel.bytes`, `*.atlas.txt`, `*.png`. Pair skeleton/atlas/textures, normalize
   suffixes internally (`.skel.bytes` → `.skel`, `.atlas.txt` → `.atlas`), detect Spine version,
   hand off to the right decoder.
@@ -292,7 +316,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 4,
+  "formatVersion": 16,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",
@@ -425,6 +449,14 @@ cargo run -p a2d-cli -- preview  <package>
 
 UPDATE_GOLDEN=1 cargo test -p a2d-spine   # regenerate golden fixtures (review the diff!)
 ```
+
+### Build output
+
+- Never set `CARGO_TARGET_DIR`. Every build (main tree, worktrees, subagents) uses the shared
+  target dir from `.cargo/config.toml` (`C:/Development/.cargo-target/animated2d-previewer`).
+- Do not create cargo target dirs in the scratchpad.
+- If two builds must run at the same time, the second one may use
+  `C:/Development/.cargo-target/animated2d-previewer-2` (no other slots).
 
 `validate` must check: missing textures · unresolved attachments · unsupported timeline types ·
 invalid bone parents · invalid slot references · malformed atlas references · unsupported constraints.
