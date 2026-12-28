@@ -394,9 +394,44 @@ check instead of deforming something quietly.
 
 A **warp deformer** is a grid of control points, stored row-major with
 `divisions.1 + 1` points to a row. Its children live in the grid's unit square, and
-posing a point is a bilinear lookup. Outside the square the edge cells are
-*extended* rather than clamped, so geometry that overhangs a deformer keeps its
-shape instead of collapsing onto the border.
+posing a point is a bilinear lookup.
+
+*Outside the square* (meshes often overhang their deformer) the rule is another:
+
+- The grid's four corners give an even frame: its middle is their average, its
+  two axes the average of the top and bottom side and of the left and right side.
+- Two widths of the square away and further, a point goes where that frame puts
+  it. The rest of the grid does not matter there.
+- In between lies a ring of cells: one for each border cell, with two corners on
+  the grid's border and two on the frame at distance 2, and one at each corner of
+  the square. Every ring cell is split into two flat triangles along the diagonal
+  from its top right to its bottom left (right along the grid's rows, down along
+  its columns), also around a warp that is bilinear inside.
+
+*What established it:* the artwork. At the default pose many meshes still are the
+flat picture they were cut from, so their posed points are an affine image of
+their texture coordinates. In meshes partly outside their warp whose inside
+points fit such an image to under 0.003 pixels, that image says where the outside
+points belong. Meshes that are even in the grid's own coordinates (to 1e-4) are left
+out: they were never fitted to the bent grid, and more than one rule reproduces
+them. Over 271 models that leaves 327 points where the candidates below differ by
+more than 0.3 pixels:
+
+| rule outside | right to 0.03 pixels |
+|---|---|
+| edge cells extended (used here before) | 0 |
+| ring at distance 2, bilinear | 104 |
+| ring at distance 2, split top left to bottom right | 73 |
+| **ring at distance 2, split top right to bottom left** | **300** |
+
+Those 300 points are on 49 meshes of 25 models; the old rule was up to 244 pixels
+off there. The other 27 points, on 5 meshes, fit none of the rules. The distance
+comes from the same points: with 1.9, 1.98, 2, 2.02 and 2.1 instead, 157, 264, 300,
+265 and 165 of them are right.
+
+*Where this is thin:* only one of the 300 points lies beyond the ring and none
+between distance 1 and 2, and 17 are in the corner cells, none of those at the top
+right.
 
 A **rotation deformer** is a rigid frame: origin, angle in degrees, uniform
 scale, opacity. It also carries a **base angle** — section 28, one float per
@@ -958,7 +993,7 @@ not read there.
 
 | # | Per | Contents |
 |---|---|---|
-| 101 | warp | a `u32` flag, not read (exists from version 3); see below |
+| 101 | warp | a `u32` flag, not read (exists from version 2); see below |
 | 102 | parameter | 8 zero bytes (runtime space) |
 | 103, 104 | parameter | key range begin and count, not needed |
 | 105, 106, 107 | warp, rotation, drawable | where the element's keyform colours begin |
@@ -978,8 +1013,8 @@ not read there.
 | 137 to 142 | warp, rotation, drawable keyform | version 5: index of its multiply and screen colour |
 | 143 to 151 | slots 32 to 34 | version 5: target part, rotation, glue, each with begin and count |
 
-Section 101 is a flag per warp: 1 on 46,454 and 0 on 1,618 warps of 97 files of
-version 3 to 5, with 22 files holding some 0. Live2D's manual says the warp
+Section 101 is a flag per warp: 1 on 76,827 and 0 on 3,962 warps of 225 files of
+version 2 to 5, with 71 files holding some 0. Live2D's manual says the warp
 conversion changed in 3.3 and that the old one can still be chosen, so 0, and
 files without the section, very likely mean the older conversion. Every warp is
 posed with the same bilinear rule here, which is a known gap.
