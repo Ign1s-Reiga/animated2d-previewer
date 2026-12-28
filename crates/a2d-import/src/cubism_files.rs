@@ -517,10 +517,14 @@ fn motions(
     let mut names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
     dedupe_names(&mut names, report);
 
+    // Several at once: a virus scanner can take longer over opening a file than reading and
+    // parsing it takes. Parsed one by one, so that the one report limits all notes.
+    let texts = a2d_core::parallel_map(&files, |(_, path, _)| read_text(path));
+
     let mut motions = Vec::new();
     let mut loaded: HashMap<PathBuf, String> = HashMap::new();
-    for ((_, path, entry), name) in files.into_iter().zip(names) {
-        match read_text(&path).map(|text| a2d_cubism::motion3::parse(&text, &name, eye_blink, lip_sync, report)) {
+    for (((_, path, entry), name), text) in files.into_iter().zip(names).zip(texts) {
+        match text.map(|text| a2d_cubism::motion3::parse(&text, &name, eye_blink, lip_sync, report)) {
             Ok(Ok(mut motion)) => {
                 motion.fade_in = entry.fade_in.unwrap_or(motion.fade_in);
                 motion.fade_out = entry.fade_out.unwrap_or(motion.fade_out);
