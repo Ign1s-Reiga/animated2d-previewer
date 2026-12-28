@@ -257,8 +257,8 @@ impl DepthStencil {
     }
 }
 
-/// The textured-mask coverage target: one linear 8-bit channel, target-sized,
-/// with the bind group the clipped meshes read it through.
+/// The textured-mask coverage target: four linear 8-bit channels, one per mask,
+/// target-sized, with the bind group the clipped meshes read it through.
 #[derive(Debug)]
 pub(crate) struct Coverage {
     view: wgpu::TextureView,

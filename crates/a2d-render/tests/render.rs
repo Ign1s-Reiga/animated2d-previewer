@@ -948,6 +948,42 @@ fn two_textured_masks_do_not_leak_into_each_other_or_the_next_frame() {
 }
 
 #[test]
+fn masks_sharing_a_coverage_target_draw_as_each_does_alone() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    // Five masks of the full height, each with its own spread across the width.
+    // A second layer over the upper half blends into what the channel holds.
+    let spans =
+        [(0.0, 24.0, OPAQUE), (8.0, 40.0, HALF), (16.0, 48.0, QUARTER), (32.0, 64.0, OPAQUE), (4.0, 60.0, HALF)];
+    // One strip per mesh, so no mesh hides another. The first four masks fill
+    // one target, mask 0 is used again and mask 4 needs the next one.
+    let strips = [(0, false), (1, true), (2, false), (3, false), (0, false), (4, false)];
+    let frame = |renderer: &mut Renderer, only: Option<usize>| {
+        let mut list = RenderList::new();
+        let masks = spans.map(|(left, right, page)| {
+            let (from, to) = (Vec2::new(left, 0.0), Vec2::new(right, 64.0));
+            textured(&mut list, &[(from, to, page), (from, Vec2::new(right, 35.0), HALF)])
+        });
+        for (i, &(mask, inverted)) in strips.iter().enumerate() {
+            if only.is_none_or(|only| only == i) {
+                let y = i as f32 * 10.0;
+                list.push_mesh(clipped(masks[mask], Vec2::new(0.0, y), Vec2::new(64.0, y + 10.0), inverted));
+            }
+        }
+        render(&gpu, renderer, &target, &list)
+    };
+    let together = frame(&mut renderer, None);
+    let mut alone = vec![0u8; together.pixels.len()];
+    for i in 0..strips.len() {
+        let image = frame(&mut renderer, Some(i));
+        assert!(image.pixels.iter().any(|&v| v != 0), "strip {i} draws something");
+        alone.iter_mut().zip(&image.pixels).for_each(|(a, &v)| *a = (*a).max(v));
+    }
+    let differs = together.pixels.iter().zip(&alone).position(|(a, b)| a != b);
+    assert_eq!(differs.map(|at| (at / 4 % 64, at / 4 / 64)), None, "first pixel that differs");
+}
+
+#[test]
 fn mask_layers_can_sample_different_pages() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, target) = setup_masks(&gpu);

@@ -94,6 +94,11 @@ impl FrameGeometry {
         self.batches.is_empty()
     }
 
+    /// The mask's shape, if it has one. `masks` is in id order.
+    pub(crate) fn mask(&self, id: MaskId) -> Option<&MaskShape> {
+        self.masks.binary_search_by_key(&id, |s| s.id).ok().map(|i| &self.masks[i])
+    }
+
     /// Total triangles across every batch.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
@@ -119,7 +124,7 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
     out.clear();
 
     // Masks first, so their geometry is in the buffer before any batch that
-    // references one, and so mask ids index `out.masks` directly.
+    // references one.
     for (i, mask) in list.masks().iter().enumerate() {
         let start = out.indices.len() as u32;
         append_mask(mask, out);
