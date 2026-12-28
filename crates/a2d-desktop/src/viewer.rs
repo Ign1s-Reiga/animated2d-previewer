@@ -147,19 +147,18 @@ impl LoadedModel {
         // Pages are decoded in atlas order, and a page whose file is missing
         // keeps its slot as `None`. Skipping would shift every later texture id
         // and silently draw the wrong art.
-        let mut pages = Vec::with_capacity(ir.atlas.pages.len());
-        for page in &ir.atlas.pages {
+        let decoded = a2d_core::parallel_map(&ir.atlas.pages, |page| {
+            let file = package.textures.iter().find(|t| t.file == page.name)?;
+            Some(a2d_render::decode_png(&file.bytes, &page.name))
+        });
+        let mut pages = Vec::with_capacity(decoded.len());
+        for (page, decoded) in ir.atlas.pages.iter().zip(decoded) {
             let sampler = SamplerConfig {
                 min_filter: page.min_filter,
                 mag_filter: page.mag_filter,
                 u_wrap: page.u_wrap,
                 v_wrap: page.v_wrap,
             };
-            let decoded = package
-                .textures
-                .iter()
-                .find(|t| t.file == page.name)
-                .map(|t| a2d_render::decode_png(&t.bytes, &page.name));
             let image = match decoded {
                 Some(Ok(image)) => Some(image),
                 Some(Err(e)) => {
@@ -1629,6 +1628,26 @@ mod tests {
         let mut report = LoadReport::new();
         let err = open_spine(Path::new("no/such.a2dpack"), &mut report).unwrap_err();
         assert!(matches!(err, ViewerError::Decode(_)), "{err}");
+    }
+
+    #[test]
+    fn a_page_without_an_image_keeps_its_place_and_is_noted_in_order() {
+        let mut ir = a2d_core::ir::spine::SpineIr::default();
+        let names = ["broken.png", "gone.png", "good.png"];
+        ir.atlas.pages = names.map(a2d_core::ir::atlas::AtlasPage::new).into();
+        let good = a2d_render::encode_png(&Rgba8Image::solid(2, 1, [255; 4])).unwrap();
+        let mut package = Package::from_spine(ir, "m");
+        for (file, bytes) in [("good.png", good), ("broken.png", b"no png".to_vec())] {
+            package.textures.push(a2d_pack::package::TextureFile { file: file.into(), bytes });
+        }
+        let mut report = LoadReport::new();
+        let model = LoadedModel::from_package(Path::new("m"), &package, &mut report).unwrap();
+        assert_eq!(model.pages.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(model.missing_pages(), names[..2]);
+        let notes: Vec<_> = report.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("texture page \"broken.png\" could not be decoded"), "{notes:?}");
+        assert_eq!(notes[1], "texture page \"gone.png\" is missing from the package");
     }
 
     #[test]

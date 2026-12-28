@@ -4,7 +4,7 @@
 //! physics rig. Only what it names is read, and every path in it is untrusted:
 //! it must stay inside the folder of the `.model3.json`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use a2d_core::ir::cubism::{
@@ -183,7 +183,6 @@ fn locate(path: &Path) -> Result<PathBuf, DecodeError> {
 }
 
 /// Why a listed file was not used.
-#[derive(Clone)]
 enum NotRead {
     Missing,
     /// What went wrong, worded to follow the file's name.
@@ -282,24 +281,24 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
         crate::cubism::package(model, physics, name.to_string(), source_format, Importer::CubismFiles, report);
 
     let mut pages = Vec::with_capacity(listed.textures.len());
+    // An entry that is no path was reported when the model3 was read.
+    let paths: Vec<_> = listed.textures.iter().map(|source| Some(inside(dir, source.as_deref()?))).collect();
     // Each resolved file is read and decoded once, however often it is listed.
-    let mut checked = HashMap::new();
-    for (index, source) in listed.textures.into_iter().enumerate() {
+    let files: Vec<_> = paths.iter().flatten().flatten().collect::<BTreeSet<_>>().into_iter().collect();
+    let checked: HashMap<_, _> =
+        files.iter().copied().zip(a2d_core::parallel_map(&files, |path| read_page(path))).collect();
+    for (index, (source, path)) in listed.textures.into_iter().zip(&paths).enumerate() {
         // Named by place, so the name is safe and unique whatever the source's.
         let file = format!("texture_{index:02}.png");
-        // An entry that is no path was reported when the model3 was read.
-        let size = source.as_deref().and_then(|source| {
-            let read = inside(dir, source).and_then(|path| {
-                checked.entry(path).or_insert_with_key(|path| read_page(path)).as_ref().map_err(Clone::clone)
-            });
-            match read {
+        let size = source.as_deref().zip(path.as_ref()).and_then(|(source, path)| {
+            match path.as_ref().and_then(|path| checked[path].as_ref()) {
                 Ok((bytes, size)) => {
                     package.textures.push(TextureFile { file: file.clone(), bytes: bytes.clone() });
                     Some(*size)
                 }
                 Err(why) => {
                     // `validate` only knows the stored name, so say which page it is there.
-                    not_read(report, "texture page", &format!("{source} ({file} in the package)"), &why);
+                    not_read(report, "texture page", &format!("{source} ({file} in the package)"), why);
                     None
                 }
             }
@@ -726,9 +725,13 @@ mod tests {
             r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Textures":["t","a\u0000.png","gone.png"]}}"#,
         );
         let report = folder.import().1;
-        assert!(report.contains("texture page \"t (texture_00.png in the package)\" is not a file"), "{report}");
-        assert!(report.contains("texture page \"a\\0.png (texture_01.png in the package)\" was not read:"), "{report}");
-        assert!(report.contains("missing texture page: gone.png (texture_02.png in the package)"), "{report}");
+        let at = |note: &str| report.find(note).unwrap_or_else(|| panic!("{note:?} is not in {report}"));
+        let notes = [
+            at("texture page \"t (texture_00.png in the package)\" is not a file"),
+            at("texture page \"a\\0.png (texture_01.png in the package)\" was not read:"),
+            at("missing texture page: gone.png (texture_02.png in the package)"),
+        ];
+        assert!(notes.is_sorted(), "not in the order of the pages: {report}");
     }
 
     #[test]

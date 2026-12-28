@@ -38,8 +38,8 @@ pub(crate) fn check_png(bytes: &[u8]) -> Result<(u32, u32), String> {
     if width > LARGEST || height > LARGEST {
         return Err(format!("it is {width}x{height}, above the {LARGEST} limit"));
     }
-    let size = reader.output_buffer_size().ok_or("its decoded size overflows")?;
-    reader.next_frame(&mut vec![0; size]).map_err(|e| format!("not a readable PNG: {e}"))?;
+    // Row by row, so that a page never takes its full size in memory here.
+    while reader.next_row().map_err(|e| format!("not a readable PNG: {e}"))?.is_some() {}
     Ok((width, height))
 }
 

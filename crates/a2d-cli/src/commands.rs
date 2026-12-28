@@ -528,19 +528,21 @@ type CubismPage = (String, Option<Rgba8Image>, bool);
 /// noted in `report`: skipping it would shift every later page into its place
 /// and draw the wrong art.
 fn cubism_pages(package: &Package, report: &mut LoadReport) -> Vec<CubismPage> {
-    let mut pages = Vec::with_capacity(package.manifest.textures.len());
-    for entry in &package.manifest.textures {
-        let image = match package.textures.iter().find(|t| t.file == entry.file) {
-            Some(file) => match a2d_render::decode_png(&file.bytes, &entry.file) {
-                Ok(image) => Some(image),
-                Err(e) => {
-                    report.note(format!(
-                        "texture page {:?} could not be decoded, so a placeholder is drawn instead: {e}",
-                        entry.file
-                    ));
-                    None
-                }
-            },
+    let decoded = a2d_core::parallel_map(&package.manifest.textures, |entry| {
+        let file = package.textures.iter().find(|t| t.file == entry.file)?;
+        Some(a2d_render::decode_png(&file.bytes, &entry.file))
+    });
+    let mut pages = Vec::with_capacity(decoded.len());
+    for (entry, decoded) in package.manifest.textures.iter().zip(decoded) {
+        let image = match decoded {
+            Some(Ok(image)) => Some(image),
+            Some(Err(e)) => {
+                report.note(format!(
+                    "texture page {:?} could not be decoded, so a placeholder is drawn instead: {e}",
+                    entry.file
+                ));
+                None
+            }
             None => {
                 report.note(format!(
                     "texture page {:?} is listed but missing from the package; a placeholder is drawn instead",

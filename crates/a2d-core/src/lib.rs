@@ -13,6 +13,7 @@ pub mod error;
 pub mod ir;
 pub mod math;
 pub mod model;
+pub mod parallel;
 pub mod render;
 pub mod report;
 /// Test-only corruption sweep, for the decoders' tests (`testing` feature).
@@ -22,5 +23,6 @@ pub mod sweep;
 pub use error::{DecodeError, ModelKind, RuntimeError};
 pub use math::{Aabb, Affine2, Bezier, Interpolation, Rgb, Rgba, Vec2};
 pub use model::{preferred_animation, AnimatedModel, AnimationInfo, ExpressionInfo, Handover, PlayOptions};
+pub use parallel::parallel_map;
 pub use render::{BlendMode, HitAreaId, MaskId, MaskLayer, RenderList, RenderMask, RenderMesh, TextureId};
 pub use report::{Degradation, LoadReport};
