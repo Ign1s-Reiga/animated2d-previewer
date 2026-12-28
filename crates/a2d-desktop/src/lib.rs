@@ -15,6 +15,7 @@
 //! | Input | Effect |
 //! | --- | --- |
 //! | drag | move the character |
+//! | drag with the middle button | the same, from the window's edges too and never a click |
 //! | click the character | plays a reaction motion |
 //! | scroll | scale |
 //! | drag a window edge or corner | resize the window |

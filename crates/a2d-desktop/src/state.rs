@@ -42,6 +42,7 @@ struct Drag {
     slop: f32,
     /// Whether the cursor has travelled past `slop`. Once it has, the press is
     /// a drag for good: coming back inside the slop does not make it a click.
+    /// True from the start for a press that can only drag.
     moved: bool,
 }
 
@@ -553,7 +554,7 @@ impl ViewerState {
     /// [`end_press`](ViewerState::end_press).
     ///
     /// Ignored while click-through is on, since the window receives no clicks.
-    /// The caller does not call this for a press in a resize zone, which is
+    /// The caller does not call this for a left press in a resize zone, which is
     /// never a click or a drag of the character.
     pub fn begin_press(&mut self, cursor: Vec2, scale_factor: f32) -> bool {
         if self.click_through || !cursor.is_finite() {
@@ -562,6 +563,16 @@ impl ViewerState {
         let factor = if scale_factor.is_finite() && scale_factor > 0.0 { scale_factor } else { 1.0 };
         self.drag = Some(Drag { grab: cursor, slop: CLICK_SLOP * factor, moved: false });
         true
+    }
+
+    /// Arms a drag that is never a click, however short: the middle button.
+    /// Refused where [`begin_press`](ViewerState::begin_press) is.
+    pub fn begin_drag(&mut self, cursor: Vec2) -> bool {
+        let armed = self.begin_press(cursor, 1.0);
+        if let Some(drag) = self.drag.as_mut().filter(|_| armed) {
+            drag.moved = true;
+        }
+        armed
     }
 
     /// Continues a press.
@@ -849,6 +860,18 @@ mod tests {
         assert_eq!(s.drag_to(Vec2::new(110.0, 70.0)), Action::MoveWindow(Vec2::new(10.0, 20.0)));
         assert_eq!(s.end_press(), None, "a drag is not a click");
         assert!(!s.is_dragging());
+    }
+
+    #[test]
+    fn a_middle_button_drag_moves_at_once_and_is_never_a_click() {
+        let mut s = state();
+        assert!(s.begin_drag(Vec2::new(100.0, 50.0)));
+        assert_eq!(s.drag_to(Vec2::new(101.0, 50.0)), Action::MoveWindow(Vec2::new(1.0, 0.0)));
+        assert_eq!(s.end_press(), None);
+        s.begin_drag(Vec2::new(100.0, 50.0));
+        assert_eq!(s.end_press(), None, "released where it was pressed");
+        s.toggle_click_through();
+        assert!(!s.begin_drag(Vec2::new(100.0, 50.0)));
     }
 
     #[test]

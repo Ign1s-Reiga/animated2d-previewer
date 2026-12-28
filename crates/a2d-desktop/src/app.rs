@@ -994,7 +994,8 @@ impl App {
         if self.resizing {
             return;
         }
-        let zone = self.zone_at_cursor();
+        // A middle drag may start in a zone, but it moves the window.
+        let zone = self.zone_at_cursor().filter(|_| !self.state.is_dragging());
         if zone == self.edge_cursor {
             return;
         }
@@ -1276,6 +1277,8 @@ impl ApplicationHandler<MenuFrame> for App {
                 }
                 if resized {
                     self.resizing = true;
+                    // The resize would swallow the release of a middle drag.
+                    self.state.end_press();
                 } else {
                     if self.resize_unsupported {
                         self.update_cursor_icon();
@@ -1299,6 +1302,15 @@ impl ApplicationHandler<MenuFrame> for App {
                 if let Some(at) = self.state.end_press() {
                     self.click(at);
                 }
+            }
+            // The middle button only drags, from the border too.
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Middle, .. } => {
+                if let Some(at) = self.window_cursor() {
+                    self.state.begin_drag(at);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Middle, .. } => {
+                self.state.end_press();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
