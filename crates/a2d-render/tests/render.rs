@@ -277,6 +277,45 @@ fn a_page_drawn_much_smaller_is_averaged() {
     }
 }
 
+/// Squashed to a quarter of its height, a page is still as sharp across.
+#[test]
+fn a_page_squashed_one_way_stays_sharp_the_other_way() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
+        return;
+    }
+    let mut renderer = Renderer::new(gpu.clone());
+    let pixels = (0..64 * 64).flat_map(|i| if i % 64 < 32 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let page = Rgba8Image { width: 64, height: 64, pixels };
+    renderer.textures_mut().upload(&gpu, "halves", &page, true, SamplerConfig::default()).expect("the page uploads");
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let mut list = RenderList::new();
+    list.push_mesh(quad(Vec2::ZERO, Vec2::new(64.0, 16.0), Rgba::WHITE, BlendMode::Normal));
+    let image = render(&gpu, &mut renderer, &target, &list);
+    let row: Vec<u8> = image.pixels.chunks_exact(4).filter(|p| p[3] == 255).take(64).map(|p| p[0]).collect();
+    // Blurred both ways, these two are 96 and 159. Drivers differ in how sharp
+    // they get.
+    assert!(row[31] < 75 && row[32] > 180, "a sharp edge at 32, got {row:?}");
+}
+
+/// Some pairs may not be combined with every sampler setting, and the device
+/// panics on one it refuses.
+#[test]
+fn every_pair_of_filters_makes_a_sampler() {
+    use a2d_core::ir::atlas::TextureFilter::*;
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(gpu.clone());
+    let all =
+        [Nearest, Linear, MipMap, MipMapNearestNearest, MipMapLinearNearest, MipMapNearestLinear, MipMapLinearLinear];
+    for (min_filter, mag_filter) in all.iter().flat_map(|min| all.map(|mag| (*min, mag))) {
+        let config = SamplerConfig { min_filter, mag_filter, ..Default::default() };
+        renderer
+            .textures_mut()
+            .upload(&gpu, "page", &Rgba8Image::solid(4, 4, [255; 4]), true, config)
+            .expect("uploads");
+    }
+}
+
 /// A straight page may store black where it is transparent. A white shape on it
 /// has to stay white to its very edge, at any size.
 #[test]

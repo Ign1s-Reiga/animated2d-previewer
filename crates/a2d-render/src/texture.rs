@@ -463,14 +463,20 @@ impl TextureCache {
         self.samplers
             .entry(config)
             .or_insert_with(|| {
+                let filters = [filter_mode(config.mag_filter), filter_mode(config.min_filter)];
+                let mipmap_filter = mip_filter(config.min_filter).unwrap_or_default();
+                // Only a sampler that smooths everywhere may ask for more than 1.
+                let smooth = filters == [wgpu::FilterMode::Linear; 2] && mipmap_filter == wgpu::FilterMode::Linear;
                 gpu.device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("a2d page sampler"),
                     address_mode_u: address_mode(config.u_wrap),
                     address_mode_v: address_mode(config.v_wrap),
                     address_mode_w: wgpu::AddressMode::ClampToEdge,
-                    mag_filter: filter_mode(config.mag_filter),
-                    min_filter: filter_mode(config.min_filter),
-                    mipmap_filter: mip_filter(config.min_filter).unwrap_or_default(),
+                    mag_filter: filters[0],
+                    min_filter: filters[1],
+                    mipmap_filter,
+                    // Keeps a page squashed in one direction from blurring in the other.
+                    anisotropy_clamp: if smooth { 4 } else { 1 },
                     ..Default::default()
                 })
             })

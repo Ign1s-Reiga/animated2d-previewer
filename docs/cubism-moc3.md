@@ -1033,6 +1033,11 @@ would let what the page stores under its transparent parts darken every edge.
 *Read in a source*: Live2D's OpenGL and Web samples do the same, with the same
 filter, where they premultiply. Their Direct3D 11 sample makes no copies then.
 
+*Ours*: up to four reads along the direction a page is squashed in (anisotropic
+filtering), which Live2D's OpenGL and Web samples do not use. Without it one
+real model's soft frame, a strip shrunk far more one way than the other, spread
+its glow visibly wider than before there were smaller copies.
+
 A Spine page follows the filter its atlas names.
 
 ## 6a. Blend shapes and keyform colours (versions 4 and 5)
