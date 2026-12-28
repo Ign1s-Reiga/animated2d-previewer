@@ -1190,7 +1190,7 @@ impl App<'_> {
         })
     }
 
-    /// Opens and shows a model. When that fails, everything stays as it was.
+    /// Opens and shows a model. When that fails, the one on show stays and the tray says so.
     /// Returns whether it is on show now and was not before.
     fn change_model(&mut self, index: usize) -> bool {
         let mut next = self.state.clone();
@@ -1221,6 +1221,10 @@ impl App<'_> {
         self.last_frame = Instant::now();
         if let Err(e) = shown {
             self.report.note(format!("could not switch to {name}: {e}"));
+            // The report is read after the viewer has closed, if at all.
+            if let Some(tray) = &self.tray {
+                tray.mark_unopened(index, &name);
+            }
             return false;
         }
 
