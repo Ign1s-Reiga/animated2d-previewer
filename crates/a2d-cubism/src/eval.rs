@@ -267,7 +267,7 @@ use a2d_core::Rgb;
 
 use crate::moc3::{
     BlendShape, BlendTarget, CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, KeyformColor,
-    RotationKeyform,
+    RotationKeyform, WarpDeformer,
 };
 
 /// A posed model: where every drawable's vertices ended up.
@@ -977,7 +977,7 @@ impl EvalInternals for CubismIr {
                         let resolved = resolve_warp(
                             warps.get(w as usize),
                             warp_opacities.get(w as usize).copied().unwrap_or(1.0),
-                            shape.map(|s| s.divisions),
+                            shape,
                             parent,
                         );
                         (resolved, warp_colors.get(w as usize))
@@ -1074,7 +1074,7 @@ fn limit_at(points: &[(f32, f32)], value: f32) -> f32 {
 #[derive(Debug, Clone)]
 enum Frame {
     /// A warp, with its grid already carried into canvas space.
-    Warp { grid: Vec<(f32, f32)>, columns: usize, rows: usize },
+    Warp { grid: Vec<(f32, f32)>, columns: usize, rows: usize, split: bool },
     /// A rotation, with its origin in canvas space and its angle in degrees,
     /// the sum of everything above it. `turn` is that angle's sine and cosine,
     /// worked out once rather than for every point.
@@ -1097,7 +1097,7 @@ impl Resolved {
     /// Carries a point from this deformer's child space into canvas space.
     fn map(&self, point: (f32, f32)) -> (f32, f32) {
         match &self.frame {
-            Frame::Warp { grid, columns, rows } => warp_point(grid, *columns, *rows, point),
+            Frame::Warp { grid, columns, rows, split } => warp_point(grid, *columns, *rows, *split, point),
             Frame::Rotation { origin, turn, .. } => rotate_point(*origin, *turn, self.total_scale, point),
             Frame::Identity => point,
         }
@@ -1107,19 +1107,20 @@ impl Resolved {
 fn resolve_warp(
     grid: Option<&Vec<(f32, f32)>>,
     opacity: f32,
-    divisions: Option<(u32, u32)>,
+    shape: Option<&WarpDeformer>,
     parent: Option<&Resolved>,
 ) -> Resolved {
     // The second division count is the one that runs along a stored row (see
     // `WarpDeformer::divisions`), so it is the number of columns.
-    let (rows, columns) = divisions.unwrap_or((0, 0));
+    let (rows, columns) = shape.map_or((0, 0), |s| s.divisions);
     let local: &[(f32, f32)] = grid.map(|g| g.as_slice()).unwrap_or(&[]);
     let (grid, total_scale) = match parent {
         Some(p) => (local.iter().map(|g| p.map(*g)).collect(), p.total_scale),
         None => (local.to_vec(), 1.0),
     };
     let opacity = parent.map_or(1.0, |p| p.opacity) * opacity.clamp(0.0, 1.0);
-    let frame = Frame::Warp { grid, columns: columns as usize, rows: rows as usize };
+    let split = shape.is_some_and(|s| s.split_cells);
+    let frame = Frame::Warp { grid, columns: columns as usize, rows: rows as usize, split };
     Resolved { frame, total_scale, opacity, color: KeyformColor::NEUTRAL }
 }
 
@@ -1204,11 +1205,18 @@ fn locate(keys: &[f32], value: f32) -> AxisPosition {
     AxisPosition { lower, fraction }
 }
 
-/// Bilinear lookup of a warp grid.
+/// Lookup in a warp grid: bilinear within a cell, or with `split` two flat
+/// triangles (see [`in_split_cell`]).
 ///
 /// A child of a warp lives in the grid's unit square, so its coordinates are
 /// the lookup. Outside the square, see [`around_warp`].
-fn warp_point(grid: &[(f32, f32)], divisions_x: usize, divisions_y: usize, point: (f32, f32)) -> (f32, f32) {
+fn warp_point(
+    grid: &[(f32, f32)],
+    divisions_x: usize,
+    divisions_y: usize,
+    split: bool,
+    point: (f32, f32),
+) -> (f32, f32) {
     let (cols, rows) = (divisions_x + 1, divisions_y + 1);
     if cols < 2 || rows < 2 || grid.len() < cols * rows {
         return point;
@@ -1225,6 +1233,9 @@ fn warp_point(grid: &[(f32, f32)], divisions_x: usize, divisions_y: usize, point
 
     let corner = |cx: usize, cy: usize| grid[cy * cols + cx];
     let (a, b, c, d) = (corner(ix, iy), corner(ix + 1, iy), corner(ix, iy + 1), corner(ix + 1, iy + 1));
+    if split {
+        return in_split_cell([a, b, c, d], tx, ty);
+    }
     let top = (a.0 + (b.0 - a.0) * tx, a.1 + (b.1 - a.1) * tx);
     let bottom = (c.0 + (d.0 - c.0) * tx, c.1 + (d.1 - c.1) * tx);
     (top.0 + (bottom.0 - top.0) * ty, top.1 + (bottom.1 - top.1) * ty)
@@ -1275,13 +1286,19 @@ fn around_warp(grid: &[(f32, f32)], nx: usize, ny: usize, (u, v): (f32, f32)) ->
     };
     let s = (u - across[0].0) / (across[1].0 - across[0].0);
     let t = (v - down[0].0) / (down[1].0 - down[0].0);
+    in_split_cell([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], s, t)
+}
+
+/// A point at `(s, t)` of a cell with corners top left, top right, bottom left
+/// and bottom right, split into two flat triangles from top right to bottom left.
+fn in_split_cell([a, b, c, d]: [(f32, f32); 4], s: f32, t: f32) -> (f32, f32) {
     let from = |o: (f32, f32), p: (f32, f32), q: (f32, f32), s: f32, t: f32| {
         (o.0 + (p.0 - o.0) * s + (q.0 - o.0) * t, o.1 + (p.1 - o.1) * s + (q.1 - o.1) * t)
     };
     if s + t <= 1.0 {
-        from(at(0, 0), at(1, 0), at(0, 1), s, t)
+        from(a, b, c, s, t)
     } else {
-        from(at(1, 1), at(0, 1), at(1, 0), 1.0 - s, 1.0 - t)
+        from(d, c, b, 1.0 - s, 1.0 - t)
     }
 }
 
@@ -1761,12 +1778,41 @@ mod tests {
     fn a_warp_grid_reproduces_its_own_corners() {
         // A 1x1 grid is a quad; looking it up at the corners must return them.
         let grid = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 20.0), (10.0, 20.0)];
-        assert_eq!(warp_point(&grid, 1, 1, (0.0, 0.0)), (0.0, 0.0));
-        assert_eq!(warp_point(&grid, 1, 1, (1.0, 0.0)), (10.0, 0.0));
-        assert_eq!(warp_point(&grid, 1, 1, (0.0, 1.0)), (0.0, 20.0));
-        assert_eq!(warp_point(&grid, 1, 1, (1.0, 1.0)), (10.0, 20.0));
+        assert_eq!(warp_point(&grid, 1, 1, false, (0.0, 0.0)), (0.0, 0.0));
+        assert_eq!(warp_point(&grid, 1, 1, false, (1.0, 0.0)), (10.0, 0.0));
+        assert_eq!(warp_point(&grid, 1, 1, false, (0.0, 1.0)), (0.0, 20.0));
+        assert_eq!(warp_point(&grid, 1, 1, false, (1.0, 1.0)), (10.0, 20.0));
         // And the middle is the middle.
-        assert_eq!(warp_point(&grid, 1, 1, (0.5, 0.5)), (5.0, 10.0));
+        assert_eq!(warp_point(&grid, 1, 1, false, (0.5, 0.5)), (5.0, 10.0));
+    }
+
+    #[test]
+    fn a_split_cell_is_two_flat_triangles() {
+        // The trapezoid: 10 wide at the top, 30 at the bottom.
+        let grid = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (30.0, 10.0)];
+        let both = |u, v| (warp_point(&grid, 1, 1, true, (u, v)), warp_point(&grid, 1, 1, false, (u, v)));
+        // Above the diagonal, below it and on it.
+        assert_eq!(both(0.25, 0.25), ((2.5, 2.5), (3.75, 2.5)));
+        assert_eq!(both(0.75, 0.75), ((17.5, 7.5), (18.75, 7.5)));
+        assert_eq!(both(0.75, 0.25), ((7.5, 2.5), (11.25, 2.5)));
+        assert_eq!(both(0.5, 0.5), ((5.0, 5.0), (10.0, 5.0)));
+        // The corners are the same under both.
+        assert_eq!(both(1.0, 1.0), ((30.0, 10.0), (30.0, 10.0)));
+    }
+
+    #[test]
+    fn each_warp_is_posed_by_its_own_rule() {
+        // Two root warps over the same trapezoid, one of each kind.
+        let grid = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (30.0, 10.0)];
+        let nodes = [
+            Node::SplitWarp { parent: None, divisions: (1, 1), grid: grid.clone() },
+            Node::Warp { parent: None, divisions: (1, 1), grid },
+        ];
+        // Posed positions run y up.
+        for (deformer, expected) in [(0, (2.5, -2.5)), (1, (3.75, -2.5))] {
+            let pose = hand_model(&nodes, Some(deformer), &[(0.25, 0.25)]).pose(&[]);
+            assert_eq!(pose.drawables[0], [expected], "under deformer {deformer}");
+        }
     }
 
     #[test]
@@ -1774,7 +1820,7 @@ mod tests {
         // A trapezoid, 10 wide at the top and 30 at the bottom. The frame of its
         // corners is (20u + 10v - 5, 10v).
         let grid = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (30.0, 10.0)];
-        let at = |u, v| warp_point(&grid, 1, 1, (u, v));
+        let at = |u, v| warp_point(&grid, 1, 1, false, (u, v));
         // Two widths out and beyond, the frame alone.
         assert_eq!(at(-3.0, 0.5), (-60.0, 5.0));
         assert_eq!(at(-2.0, 0.5), (-40.0, 5.0));
@@ -1796,7 +1842,7 @@ mod tests {
     fn an_even_grid_goes_on_evenly_outside_the_square() {
         let grid: Vec<(f32, f32)> = (0..12).map(|i| ((i % 4) as f32 * 10.0, (i / 4) as f32 * 20.0)).collect();
         for (u, v) in [(-0.5, 0.25), (1.75, 0.6), (0.5, -1.5), (0.1, 1.2), (-1.0, 1.5), (5.0, -4.0)] {
-            let (x, y) = warp_point(&grid, 3, 2, (u, v));
+            let (x, y) = warp_point(&grid, 3, 2, false, (u, v));
             assert!((x - u * 30.0).abs() < 1e-3 && (y - v * 40.0).abs() < 1e-3, "({u}, {v}) went to ({x}, {y})");
         }
     }
@@ -1818,15 +1864,30 @@ mod tests {
     // ---- Hand-built deformer trees -------------------------------------------
 
     enum Node {
-        Warp { parent: Option<u32>, divisions: (u32, u32), grid: Vec<(f32, f32)> },
-        Rotation { parent: Option<u32>, origin: (f32, f32), angle: f32, scale: f32 },
+        Warp {
+            parent: Option<u32>,
+            divisions: (u32, u32),
+            grid: Vec<(f32, f32)>,
+        },
+        /// A warp whose cells are split into triangles.
+        SplitWarp {
+            parent: Option<u32>,
+            divisions: (u32, u32),
+            grid: Vec<(f32, f32)>,
+        },
+        Rotation {
+            parent: Option<u32>,
+            origin: (f32, f32),
+            angle: f32,
+            scale: f32,
+        },
     }
 
     /// A model with the given deformer nodes (indexed in order) and one drawable
     /// carrying `points` under `drawable_parent`. No parameters, so every
     /// element has exactly its one keyform.
     fn hand_model(nodes: &[Node], drawable_parent: Option<u32>, points: &[(f32, f32)]) -> CubismIr {
-        use crate::moc3::{Drawable, RotationDeformer, WarpDeformer};
+        use crate::moc3::{Drawable, RotationDeformer};
         let mut moc = CubismIr::default();
         let mut floats: Vec<f32> = Vec::new();
         let store = |floats: &mut Vec<f32>, data: &[(f32, f32)]| -> u32 {
@@ -1840,11 +1901,12 @@ mod tests {
         for node in nodes {
             let id = format!("d{}", moc.deformers.len());
             match node {
-                Node::Warp { parent, divisions, grid } => {
+                Node::Warp { parent, divisions, grid } | Node::SplitWarp { parent, divisions, grid } => {
                     let index = moc.warp_deformers.len() as u32;
                     moc.warp_deformers.push(WarpDeformer {
                         id: format!("warp{index}"),
                         divisions: *divisions,
+                        split_cells: matches!(node, Node::SplitWarp { .. }),
                         point_count: grid.len() as u32,
                         keyform_begin: moc.keyforms.warp_offsets.len() as u32,
                         keyform_count: 1,

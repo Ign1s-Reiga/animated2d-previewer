@@ -81,8 +81,10 @@ A deformer or drawable shows only while every parameter it follows is within its
 deformer hides what is below it. A crossfade blends a parameter except between separate states (something
 shows only at each end and nothing that changes shows somewhere on the way), where it changes over half way.
 The first rule comes from Live2D's editor manual and the models' structure, the second is this player's own.
-**Known gap, not reported on load:** every warp is posed with the newer (3.3) conversion, although files
-without MOC3 section 101, and warps whose flag there is 0, are taken to need the older (3.2) one.
+Warps use the older (3.2) conversion, each grid cell split into two flat triangles, in files without MOC3
+section 101 and where a warp's flag there is 0 (format 17; import again to get it). Points outside a warp's
+grid run through a ring of cells to an even frame two grid widths out. Both rules come from how the artwork
+of 271 real models lines up, not from the official runtime; the evidence for flag 0 is thin.
 A `motion3.json` lip-sync curve is added into the parameters of the model's `LipSync` group at import, the native
 framework's rule read in its source, not compared with the official runtime; import the model again to get it.
 Looping (repeat) parameters are read from the per-parameter repeat flag (MOC3 section 54) and
@@ -316,7 +318,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 16,
+  "formatVersion": 17,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

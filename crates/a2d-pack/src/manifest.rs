@@ -46,7 +46,10 @@ use serde::{Deserialize, Serialize};
 /// * 16 -- Cubism `model.bin` gains blend shapes, their limits and keyform
 ///   colours; an older package has none, which `validate` notes where the
 ///   import warned of a newer layout. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 16;
+/// * 17 -- Cubism `model.bin` records which warps split their cells; an older
+///   package reads as all bilinear, which `validate` notes where there is a
+///   warp. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 17;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

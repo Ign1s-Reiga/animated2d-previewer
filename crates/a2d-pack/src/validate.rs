@@ -469,6 +469,14 @@ pub fn validate_cubism(
         ));
     }
 
+    if format_version < 17 && !ir.warp_deformers.is_empty() {
+        report.warn(Degradation::Note(
+            "this package does not record which warps split their grid cells into triangles (format 17): any that do \
+             are bent slightly wrong; re-import the source to include it"
+                .into(),
+        ));
+    }
+
     // A package written before physics was stored cannot say whether its source
     // had any. Absence is legitimate in a current package, so only an older
     // format is told to re-import.

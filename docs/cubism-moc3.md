@@ -396,6 +396,37 @@ A **warp deformer** is a grid of control points, stored row-major with
 `divisions.1 + 1` points to a row. Its children live in the grid's unit square, and
 posing a point is a bilinear lookup.
 
+*The older conversion.* Files of version 1, and single warps of later files, do
+not look a cell up bilinearly: each cell is two flat triangles, split along the
+diagonal from its top right to its bottom left, as the ring cells below are.
+With `(s, t)` the position in the cell and `a`, `b`, `c`, `d` its top left, top
+right, bottom left and bottom right corners, `s + t <= 1` gives
+`a + (b - a)s + (c - a)t`, and the rest `d + (c - d)(1 - s) + (b - d)(1 - t)`.
+Section 101 says which warps these are (section 6a).
+
+*What established it:* the artwork at the default pose again: posed points
+against an affine image of their texture coordinates, pairs of glued vertices
+that should meet, and child grids that should be even. Counted are the cases
+that fit exactly one rule to under 0.005 pixels, with the next at least 20 times
+worse and over 0.05 pixels:
+
+| warps | bilinear | split top right to bottom left | split top left to bottom right |
+|---|---|---|---|
+| version 1 | 20 | **56** (in 17 files) | 3 |
+| flag 0 | 15 | **9** (in 4 files) | 0 |
+| flag 1 | **1,076** | 14 | 22 |
+
+Meshes below warps of both kinds are left out (10 bilinear, 1 split). By file, flag
+0 has the split in 4 and the bilinear rule in 2, 13 of its 15 cases in one of them.
+In one file that holds both flags, the meshes under flag 1 fit the bilinear rule (5)
+and the one under flag 0 fits the split. That flag 0 selects the same rule as
+version 1 rests on this and on Live2D's manual, which says there are two
+conversions, that 3.3 changed it and that the old one can still be chosen. That
+some artwork of version 1 and flag 0 fits the bilinear rule is taken to mean it was
+drawn under the newer conversion and switched later; such artwork is now posed up
+to about 2 pixels off the picture it was cut from. Not compared with the official
+runtime.
+
 *Outside the square* (meshes often overhang their deformer) the rule is another:
 
 - The grid's four corners give an even frame: its middle is their average, its
@@ -993,7 +1024,7 @@ not read there.
 
 | # | Per | Contents |
 |---|---|---|
-| 101 | warp | a `u32` flag, not read (exists from version 2); see below |
+| 101 | warp | `u32`: 1 bilinear cells, 0 the older conversion (exists from version 2); see below |
 | 102 | parameter | 8 zero bytes (runtime space) |
 | 103, 104 | parameter | key range begin and count, not needed |
 | 105, 106, 107 | warp, rotation, drawable | where the element's keyform colours begin |
@@ -1013,11 +1044,19 @@ not read there.
 | 137 to 142 | warp, rotation, drawable keyform | version 5: index of its multiply and screen colour |
 | 143 to 151 | slots 32 to 34 | version 5: target part, rotation, glue, each with begin and count |
 
-Section 101 is a flag per warp: 1 on 76,827 and 0 on 3,962 warps of 225 files of
-version 2 to 5, with 71 files holding some 0. Live2D's manual says the warp
-conversion changed in 3.3 and that the old one can still be chosen, so 0, and
-files without the section, very likely mean the older conversion. Every warp is
-posed with the same bilinear rule here, which is a known gap.
+Section 101 is a flag per warp, present from version 2. Version 1 has no such
+section, and all its warps are taken to use the older conversion (section 4). Over 271 files:
+
+| version | files | flag 1 | flag 0 | files with some 0 |
+|---|---|---|---|---|
+| 1 | 46 | - | - | - |
+| 2 | 128 | 30,373 | 2,344 | 49 |
+| 3 | 1 | 549 | 0 | 0 |
+| 4 | 35 | 12,651 | 1,218 | 11 |
+| 5 | 61 | 33,254 | 400 | 11 |
+
+No other value occurs. Here a missing section, or another value, is read as
+bilinear and noted.
 
 ### What established it
 
@@ -1210,8 +1249,9 @@ names.
   still stretch it. Whether Cubism shows the same pull needs a reference. A
   glue with a gap at rest is mostly between alternate pieces that deformer
   opacity hides in that pose (section 6), so the pull is not on screen.
-- **Warp conversion.** Section 101 (section 6a) very likely selects the older
-  conversion on some warps; all are posed with the bilinear rule.
+- **Warp conversion.** Which warps use the older one, and its split, are measured
+  from artwork (section 4); that flag 0 means the same as version 1 rests on 9
+  cases and the manual. No comparison with the official runtime.
 - **Blend shapes and colours.** The combination of parent and child colours,
   where the ranges are enforced, and any comparison with the official runtime
   (section 6a).

@@ -289,10 +289,14 @@ mod section {
     /// Where each *drawable* keyform's coordinates begin, in floats.
     pub const DRAWABLE_KEYFORM_POSITION_OFFSETS: usize = 70;
 
-    // Keyform colours and blend shapes, from version 4. Sections 101 to 104
-    // (a warp flag, eight zero bytes per parameter and each parameter's key
-    // range), 114 (parameter kind) and 119 (index of the base key) are not
-    // needed to pose a model.
+    /// From version 2, per warp: 1 for bilinear cells, 0 for split ones.
+    /// Version 1 has no such section and splits them all.
+    pub const WARP_BILINEAR: usize = 101;
+
+    // Keyform colours and blend shapes, from version 4. Sections 102 to 104
+    // (eight zero bytes per parameter and each parameter's key range), 114
+    // (parameter kind) and 119 (index of the base key) are not needed to pose a
+    // model.
     /// Version 4: per warp, rotation and drawable, the colour of its first
     /// keyform; the rest follow one by one.
     pub const WARP_COLOR_BEGIN: usize = 105;
@@ -503,7 +507,7 @@ impl Moc3 {
         let parameter_bindings = read_parameter_bindings(bytes, &sections, &counts)?;
         let keyform_bindings = read_keyform_bindings(bytes, &sections, &parameter_bindings)?;
         let drawables = read_drawables(bytes, &sections, &counts, &drawable_ids, &mut notes)?;
-        let warp_deformers = read_warp_deformers(bytes, &sections, &counts, &deformer_ids)?;
+        let warp_deformers = read_warp_deformers(bytes, &sections, &counts, &deformer_ids, version, &mut notes)?;
         let (mut rotation_deformers, rotation_keyforms) =
             read_rotation_deformers(bytes, &sections, &counts, &mut notes)?;
         let deformers = read_deformers(bytes, &sections, &counts, &deformer_ids)?;
@@ -1442,6 +1446,8 @@ fn read_warp_deformers(
     sections: &[u32],
     counts: &Counts,
     deformer_ids: &[String],
+    version: u8,
+    notes: &mut Vec<String>,
 ) -> Result<Vec<WarpDeformer>, DecodeError> {
     let n = counts.warp_deformers as usize;
     if n == 0 {
@@ -1457,6 +1463,7 @@ fn read_warp_deformers(
     let points = u32s(section::WARP_GRID_POINTS, "warp grid point")?;
     let div_a = u32s(section::WARP_DIVISIONS_A, "warp division")?;
     let div_b = u32s(section::WARP_DIVISIONS_B, "warp division")?;
+    let split_cells = read_split_cells(bytes, sections, n, version, notes)?;
 
     let mut expect = 0u64;
     let mut out = Vec::with_capacity(n);
@@ -1480,6 +1487,7 @@ fn read_warp_deformers(
         out.push(WarpDeformer {
             id: deformer_ids.get(i).cloned().unwrap_or_default(),
             divisions: (div_a[i], div_b[i]),
+            split_cells: split_cells[i],
             point_count: points[i],
             keyform_begin: begin[i],
             keyform_count: count_of[i],
@@ -1487,6 +1495,29 @@ fn read_warp_deformers(
         });
     }
     Ok(out)
+}
+
+/// Which warps split their cells: see [`section::WARP_BILINEAR`]. Where a file
+/// does not say, a warp is read as bilinear, and a note says so.
+fn read_split_cells(
+    bytes: &[u8],
+    sections: &[u32],
+    n: usize,
+    version: u8,
+    notes: &mut Vec<String>,
+) -> Result<Vec<bool>, DecodeError> {
+    if version < 2 {
+        return Ok(vec![true; n]);
+    }
+    if section_offset(sections, section::WARP_BILINEAR, "warp conversion").is_err() {
+        notes.push("no warp conversion flags; every warp is read as bilinear".to_string());
+        return Ok(vec![false; n]);
+    }
+    let flags = read_u32s(bytes, sections, section::WARP_BILINEAR, n, "warp conversion")?;
+    if let Some(bad) = flags.iter().find(|f| **f > 1) {
+        notes.push(format!("a warp conversion flag is {bad}, not 0 or 1; such warps are read as bilinear"));
+    }
+    Ok(flags.iter().map(|f| *f == 0).collect())
 }
 
 /// Reads the keyform pool and divides it between warps and drawables.
@@ -2307,6 +2338,8 @@ pub mod testing {
         pub(super) parameters: Vec<(&'static str, f32, f32, f32)>,
         deformers: Vec<&'static str>,
         warp_divisions: (u32, u32),
+        /// The warp's conversion flag, written from version 2; none omits it.
+        warp_flag: Option<u32>,
         version: u8,
         /// Opacity of each drawable keyform, or none to omit the section the
         /// way an older model does.
@@ -2385,6 +2418,7 @@ pub mod testing {
                 parameters: vec![("ParamAngleX", -30.0, 30.0, 0.0), ("ParamEyeLOpen", 0.0, 1.2, 1.0)],
                 deformers: vec!["Rotation1", "Warp1"],
                 warp_divisions: (1, 1),
+                warp_flag: Some(1),
                 version: 2,
                 opacities: None,
                 masked: false,
@@ -2628,6 +2662,11 @@ pub mod testing {
             self
         }
 
+        pub fn warp_flag(mut self, flag: Option<u32>) -> Self {
+            self.warp_flag = flag;
+            self
+        }
+
         /// A non-square grid, for tests where rows and columns must differ.
         pub fn warp_divisions(mut self, rows: u32, columns: u32) -> Self {
             self.warp_divisions = (rows, columns);
@@ -2687,6 +2726,10 @@ pub mod testing {
             offsets[section::PARAMETER_MINIMUMS] = place(&mut body, &floats(|e| e.1, &self.parameters));
             offsets[section::PARAMETER_MAXIMUMS] = place(&mut body, &floats(|e| e.2, &self.parameters));
             offsets[section::PARAMETER_DEFAULTS] = place(&mut body, &floats(|e| e.3, &self.parameters));
+
+            if let Some(flag) = self.warp_flag.filter(|_| self.version >= 2) {
+                offsets[section::WARP_BILINEAR] = place(&mut body, &flag.to_le_bytes());
+            }
 
             if !self.omit_repeats {
                 let flags: Vec<u8> = (0..self.parameters.len())
@@ -3296,6 +3339,32 @@ pub(crate) mod tests {
         assert!(moc.notes[0].contains("warp opacity"), "{:?}", moc.notes);
         let complete = Moc3::parse(&Builder::new().build()).expect("fixture");
         assert!(complete.notes.is_empty(), "{:?}", complete.notes);
+    }
+
+    #[test]
+    fn a_warp_flag_of_zero_and_a_version_1_file_split_their_cells() {
+        let split = |b: Builder| {
+            let moc = Moc3::parse(&b.build()).expect("fixture");
+            (moc.warp_deformers[0].split_cells, moc.notes.clone())
+        };
+        assert_eq!(split(Builder::new()), (false, vec![]));
+        assert_eq!(split(Builder::new().warp_flag(Some(0))), (true, vec![]));
+        assert_eq!(split(Builder::new().version(1)), (true, vec![]));
+        for (flag, why) in [(None, "no warp conversion flags"), (Some(2), "flag is 2")] {
+            let (split, notes) = split(Builder::new().warp_flag(flag));
+            assert!(!split);
+            assert!(notes.len() == 1 && notes[0].contains(why), "{flag:?}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn a_warp_flag_section_that_runs_past_the_file_is_an_error() {
+        let mut bad = Builder::new().build();
+        let slot = 0x40 + section::WARP_BILINEAR * 4;
+        let at = bad.len() as u32;
+        bad[slot..slot + 4].copy_from_slice(&at.to_le_bytes());
+        let err = Moc3::parse(&bad).expect_err("no room for the flag");
+        assert!(err.to_string().contains("wanted four bytes"), "{err}");
     }
 
     #[test]
