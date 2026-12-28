@@ -1312,6 +1312,10 @@ impl ApplicationHandler<MenuFrame> for App {
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Middle, .. } => {
                 self.state.end_press();
             }
+            // Switching windows mid-drag (Alt+Tab) can swallow the release.
+            WindowEvent::Focused(false) => {
+                self.state.end_press();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
