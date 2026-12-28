@@ -246,6 +246,14 @@ impl Tray {
         check_only(&self.models, state.active_index());
         check_only(&self.animations, state.shown_index());
     }
+
+    /// Says at model `index`, called `name`, that it could not be opened. It can
+    /// still be picked, and the menu built after the next switch lists it as before.
+    pub fn mark_unopened(&self, index: usize, name: &str) {
+        if let Some(item) = self.models.get(index) {
+            item.set_text(format!("{name} (could not be opened)"));
+        }
+    }
 }
 
 fn new_icon(menu: Menu, title: String) -> Result<TrayIcon, TrayError> {
