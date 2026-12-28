@@ -91,7 +91,9 @@ Looping (repeat) parameters are read from the per-parameter repeat flag (MOC3 se
 stored in the package from format 6; those parameters are wrapped instead of clamped. Inference from motions
 that key a parameter wholly beyond one end of its range is only the fallback for older packages, or sources
 without the section, and it is reported where the motions suggest a repeat the source does not mark. The editor's "rightmost key
-ignored" keyform rule for them is not implemented.
+ignored" rule is read as "the maximum is the minimum", which rests on one real scene, while the key still shapes the
+way there, which the artwork of 33 real models needs. Neither was compared with the official runtime.
+A loose folder's inferred look-at rig also tilts the head (format 18; import again to get it).
 
 **The 4.0/4.1 binary decoder has not been checked against a real export.** Its tests
 round-trip through the fixture writer, which proves the decoder and the writer agree with

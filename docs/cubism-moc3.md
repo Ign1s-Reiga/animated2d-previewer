@@ -870,7 +870,7 @@ What established it:
   (the first bytes of one read `01 00 00 00 01 00 00 00`, not packed bytes), and
   its distance to section 55 equals the distance between the neighbouring
   parameter sections in the same file.
-- Meaning. On the one model with repeating parameters, twelve are flagged. All
+- Meaning. On the one of the first six models with repeating parameters, twelve are flagged. All
   twelve are rotation controls whose keyform angles cover a full turn over the
   range (-180, 0, 180 at keys -30, 0, 30 on `[-30, 30]`). A second, low-detail
   sibling of that model flags two parameters that have no bindings at all and are
@@ -905,7 +905,7 @@ value into `[min, max)` (the maximum maps to the minimum) instead of clamping it
 
 How the inference measured against the flag, on all six real models: it finds a
 subset of the flagged set every time and never a parameter the source leaves
-unflagged. On the model that has them, it found six of the twelve flagged. The
+unflagged. On the one that has them, it found six of the twelve flagged. The
 other six climb from 0 by one to three ranges in one motion and return to 0, and
 the original rule left them out on purpose: a ramp that visits the range and
 comes back is as likely a value the author expected to saturate. They were
@@ -928,20 +928,30 @@ Unverified:
   and both official SDKs need an opt-in before they honour the editor's flag, so
   whether the source game's runtime wrapped these values or clamped them is open.
 - The boundary. This crate folds into `[min, max)`, so a value exactly on the
-  maximum (modulo the span) becomes the minimum. The Framework keeps the closed
-  interval `[min, max]`: a value on the maximum stays there, and exact multiples
-  land on the minimum above the range and on the maximum below it. The two
-  differ only for a value exactly on a boundary, and matter only where the
-  keyforms at the two ends differ (0.0199 canvas units at worst on the one model).
-  Ours follows the editor manual's description (the maximum is the same point as
-  the minimum); the Framework follows its code. Not changed.
-- The editor manual says that with repeat on, the rightmost key is "no longer
-  recognised" and the slider jumps to the leftmost point just before reaching it,
-  and advises a key at the rightmost point anyway for a full rotation. Read as a
-  statement about the value domain (the maximum is the minimum), not about
-  rerouting keyform interpolation; that is an interpretation, unverified against
-  the Core. Wrapping the value alone leaves a drawable whose keyforms differ
-  between the two ends moving by that difference when a curve crosses the join.
+  maximum (modulo the span) becomes the minimum, as the editor manual describes:
+  with repeat on, the slider jumps to the leftmost point just before reaching the
+  rightmost one. The Framework keeps the closed interval `[min, max]`: a value on
+  the maximum stays there, and exact multiples land on the minimum above the
+  range and on the maximum below it. The two differ only for a value exactly on a
+  boundary, and it shows only where the keyforms at the two ends differ. Of 271
+  real models, 227 flag 2,518 parameters, and 334 of those pose something visible
+  differently at their two ends; at least 82 motions in 16 models hold such a one
+  exactly at its maximum. In one of those motions a character fades in and the camera
+  closes in on it while the parameter stands at its maximum of 10: with the
+  maximum read as the minimum the character is there, with the closed interval
+  all of that happens over an empty scene. 38 other motions of the same model
+  end at 9.99 instead, as if 10 were known to be the start again. Two more models
+  were posed both ways at such moments without any difference in the picture. So
+  the evidence for ours is one scene; the official runtime was not compared.
+- The editor manual also says that the rightmost key is "no longer recognised",
+  and advises a key there anyway for a full rotation. Read as a statement about
+  the value (the maximum is the minimum), not as one about the keyforms: the key
+  still shapes the way to the maximum. The artwork needs it: at least 96 of those
+  334 parameters, in 33 models, have keys at their two ends only and move
+  something by a tenth of the canvas height or more between them, streaks of wind
+  that cross the scene for instance. Without the last key none of them would move
+  at all. A drawable whose keyforms differ between the two ends therefore jumps by
+  that difference when a curve crosses the join.
 - Crossfading between two motions takes the shortest way round a repeating
   parameter (then wraps). The Framework blends fades linearly in value space for
   repeating and non-repeating parameters alike, with no shortest arc. This is a
