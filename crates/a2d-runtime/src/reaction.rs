@@ -35,7 +35,11 @@ fn has_word(name: &str, phrase: &str) -> bool {
 ///    whole word (see [`has_word`]);
 /// 2. animations that carry a source hand-back (`AnimationInfo::then`), the
 ///    shape of an emotion motion that returns to the default by itself;
-/// 3. animations with `tap`, `touch` or `click` as a whole word;
+/// 3. animations with `tap`, `touch`, `click` or `hitaction` as a whole word
+///    (250 real Spine rigs carry a pair `Hitaction_1`, `Hitaction_2`; on 243
+///    both open like the resting pose, on the others with more parts, such as a
+///    background. A few also have `Hitactionsp_1`, left out because it fits the
+///    resting pose on some rigs and not on others);
 /// 4. otherwise nothing: the character does not react.
 ///
 /// A hit that matches nothing falls through to tier 2, so a hit area without
@@ -55,7 +59,7 @@ pub fn reaction_candidates<'a>(hit: Option<&str>, animations: &'a [AnimationInfo
     if !handed_back.is_empty() {
         return handed_back;
     }
-    pick(&|a| ["tap", "touch", "click"].iter().any(|w| has_word(&a.name, w)))
+    pick(&|a| ["tap", "touch", "click", "hitaction"].iter().any(|w| has_word(&a.name, w)))
 }
 
 /// Picks one of `candidates` uniformly, never `last` while another exists.
@@ -99,6 +103,14 @@ mod tests {
     fn a_hit_name_wins_over_every_later_tier() {
         let a = [plain("stand"), plain("tap_body"), back("happy"), plain("touch_Head")];
         assert_eq!(reaction_candidates(Some("Head"), &a, "stand"), vec!["touch_Head"]);
+    }
+
+    #[test]
+    fn a_rig_with_a_pair_of_hit_actions_plays_those() {
+        let a = ["Hitaction_1", "Hitaction_2", "Hitactionsp_1", "Stand", "Standef", "Stop"].map(plain);
+        assert_eq!(reaction_candidates(None, &a, "Stand"), vec!["Hitaction_1", "Hitaction_2"]);
+        // Such a rig's areas may be named for something else.
+        assert_eq!(reaction_candidates(Some("head_audio"), &a, "Stand"), vec!["Hitaction_1", "Hitaction_2"]);
     }
 
     #[test]
