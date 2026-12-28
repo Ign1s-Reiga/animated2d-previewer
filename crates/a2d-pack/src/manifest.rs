@@ -51,7 +51,9 @@ use serde::{Deserialize, Serialize};
 /// * 17 -- Cubism `model.bin` records which warps split their cells; an older
 ///   package reads as all bilinear, which `validate` notes where there is a
 ///   warp. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 17;
+/// * 18 -- a Cubism look rig may tilt the head by the product of both axes; a
+///   loose folder imported before has no tilt. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 18;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

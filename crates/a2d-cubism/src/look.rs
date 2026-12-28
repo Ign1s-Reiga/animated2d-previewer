@@ -44,7 +44,7 @@
 //! is a jump to within a few parts in a hundred thousand rather than a division
 //! by zero.
 
-use a2d_core::ir::cubism::{LookAxis, LookBlend, LookRig, Parameter};
+use a2d_core::ir::cubism::{Canvas, LookAxis, LookBlend, LookRig, Parameter};
 use a2d_core::Vec2;
 
 /// The smallest smoothing time, in seconds, as in Unity's `SmoothDamp`.
@@ -84,14 +84,6 @@ pub(crate) fn smooth_damp(
     output
 }
 
-fn axis_index(axis: LookAxis) -> usize {
-    match axis {
-        LookAxis::X => 0,
-        LookAxis::Y => 1,
-        LookAxis::Z => 2,
-    }
-}
-
 /// A rig resolved against its model, and the state of its follow.
 #[derive(Debug, Clone)]
 pub(crate) struct LookState {
@@ -99,9 +91,11 @@ pub(crate) struct LookState {
     damping: f32,
     rest_target: [f32; 3],
     center: [f32; 3],
-    /// The driven parameters: index into the model's parameters, the component
-    /// of the position that feeds it, and its factor.
-    slots: Vec<(usize, usize, f32)>,
+    /// The driven parameters: index into the model's parameters, what of the
+    /// position feeds it, and its factor.
+    slots: Vec<(usize, LookAxis, f32)>,
+    /// Half the canvas height, in model space: the unit of [`LookAxis::Xy`].
+    half_height: f32,
     position: [f32; 3],
     velocity: [f32; 3],
     /// What the host asked to look at, in model space.
@@ -109,10 +103,10 @@ pub(crate) struct LookState {
 }
 
 impl LookState {
-    /// The state for `rig` on a model with `parameters`, with the smoothed
+    /// The state for `rig` on a model with `parameters` and `canvas`, with the smoothed
     /// position at zero and still (it eases in from there); `None` for a
     /// rig that cannot be used with them (see [`LookRig::problem`]).
-    pub fn new(rig: &LookRig, parameters: &[Parameter]) -> Option<LookState> {
+    pub fn new(rig: &LookRig, parameters: &[Parameter], canvas: &Canvas) -> Option<LookState> {
         if rig.problem(parameters).is_some() {
             return None;
         }
@@ -121,7 +115,7 @@ impl LookState {
             .iter()
             .filter_map(|p| {
                 let index = parameters.iter().position(|m| m.id == p.parameter)?;
-                Some((index, axis_index(p.axis), p.factor))
+                Some((index, p.axis, p.factor))
             })
             .collect();
         Some(LookState {
@@ -130,6 +124,7 @@ impl LookState {
             rest_target: [rig.rest_target.0, rig.rest_target.1, rig.rest_target.2],
             center: [rig.center.0, rig.center.1, rig.center.2],
             slots,
+            half_height: canvas.size.1 / canvas.pixels_per_unit / 2.0,
             position: [0.0; 3],
             velocity: [0.0; 3],
             target: None,
@@ -186,7 +181,15 @@ impl LookState {
     pub fn apply(&self, values: &mut [f32], parameters: &[Parameter], repeating: &[bool]) {
         for &(index, axis, factor) in &self.slots {
             let (Some(slot), Some(param)) = (values.get_mut(index), parameters.get(index)) else { continue };
-            let driven = self.position[axis] * factor;
+            let [x, y, z] = self.position;
+            let part = |v: f32| (v / self.half_height).clamp(-1.0, 1.0);
+            let driven = factor
+                * match axis {
+                    LookAxis::X => x,
+                    LookAxis::Y => y,
+                    LookAxis::Z => z,
+                    LookAxis::Xy => part(x) * part(y),
+                };
             let v = match self.blend {
                 LookBlend::Additive => *slot + driven,
                 LookBlend::Multiply => *slot * driven,
@@ -316,6 +319,9 @@ mod tests {
         close(v, 0.0, 1e-3);
     }
 
+    /// Two units high, so half of it is one.
+    const CANVAS: Canvas = Canvas { pixels_per_unit: 100.0, origin: (0.0, 0.0), size: (300.0, 200.0) };
+
     fn params() -> Vec<Parameter> {
         vec![
             Parameter { id: "A".into(), minimum: -30.0, maximum: 30.0, default: 0.0 },
@@ -338,8 +344,8 @@ mod tests {
 
     #[test]
     fn a_rig_starts_at_zero_and_rest_puts_it_at_the_goal_less_the_centre() {
-        let mut s =
-            LookState::new(&rig(LookBlend::Additive, (0.5, 0.25, 1.0), (0.1, 0.0, 0.5)), &params()).expect("usable");
+        let mut s = LookState::new(&rig(LookBlend::Additive, (0.5, 0.25, 1.0), (0.1, 0.0, 0.5)), &params(), &CANVAS)
+            .expect("usable");
         assert_eq!(s.position(), [0.0; 3]);
         // No contribution at t = 0: A = 0 * 10, B = 0 * 0.5 added to 2 and 0.8.
         let p = params();
@@ -359,8 +365,8 @@ mod tests {
         //   position = 0.4 + (-0.4 - 0.0888889) * exp = 0.0084204.
         // Step 2: change = -0.3915795, temp = (0.949283 - 5.221061) / 60 = -0.0711963,
         //   position = 0.4 + (-0.3915795 - 0.0711963) * exp = 0.4 - 0.4627758 * 0.8009582 = 0.0293359.
-        let mut s =
-            LookState::new(&rig(LookBlend::Additive, (0.5, 0.0, 0.0), (0.1, 0.0, 0.0)), &params()).expect("usable");
+        let mut s = LookState::new(&rig(LookBlend::Additive, (0.5, 0.0, 0.0), (0.1, 0.0, 0.0)), &params(), &CANVAS)
+            .expect("usable");
         s.advance(1.0 / 60.0);
         close(s.position()[0], 0.008_420_4, 1e-5);
         s.advance(1.0 / 60.0);
@@ -378,8 +384,8 @@ mod tests {
 
     #[test]
     fn a_2d_target_leaves_z_at_the_rest_targets() {
-        let mut s =
-            LookState::new(&rig(LookBlend::Additive, (0.0, 0.0, 0.75), (0.0, 0.0, 0.25)), &params()).expect("usable");
+        let mut s = LookState::new(&rig(LookBlend::Additive, (0.0, 0.0, 0.75), (0.0, 0.0, 0.25)), &params(), &CANVAS)
+            .expect("usable");
         s.set_target(Some(Vec2::new(0.3, -0.2)));
         for _ in 0..1000 {
             s.advance(0.1);
@@ -394,7 +400,7 @@ mod tests {
     fn each_blend_combines_with_the_value_the_parameter_has() {
         let p = params();
         let at = |blend| {
-            let mut s = LookState::new(&rig(blend, (0.4, 0.0, 1.0), (0.0, 0.0, 0.0)), &p).expect("usable");
+            let mut s = LookState::new(&rig(blend, (0.4, 0.0, 1.0), (0.0, 0.0, 0.0)), &p, &CANVAS).expect("usable");
             s.rest();
             let mut values = vec![2.0, 0.8];
             s.apply(&mut values, &p, &[false, false]);
@@ -413,9 +419,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tilt_is_the_product_of_both_axes_in_half_canvas_heights_each_kept_within_one() {
+        let p = params();
+        let mut tilt = rig(LookBlend::Additive, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0));
+        tilt.parameters = vec![LookParameter { parameter: "A".into(), axis: LookAxis::Xy, factor: -30.0 }];
+        let canvas = Canvas { size: (300.0, 400.0), ..CANVAS };
+        let mut s = LookState::new(&tilt, &p, &canvas).expect("usable");
+        let mut at = |x: f32, y: f32| {
+            s.position = [x, y, 9.0];
+            let mut values = vec![1.0, 0.0];
+            s.apply(&mut values, &p, &[false, false]);
+            values[0]
+        };
+        // Half the canvas is 2 units: 1 is half of that way, 6 and -6 are past its end.
+        close(at(1.0, 1.0), 1.0 - 7.5, 1e-5);
+        close(at(-1.0, 2.0), 1.0 + 15.0, 1e-5);
+        close(at(6.0, 1.0), 1.0 - 15.0, 1e-5);
+        close(at(-6.0, -1.0), 1.0 - 15.0, 1e-5);
+        assert_eq!((at(0.0, 5.0), at(5.0, 0.0)), (1.0, 1.0));
+    }
+
+    #[test]
     fn a_repeating_parameter_wraps_instead_of_clamping() {
         let p = params();
-        let mut s = LookState::new(&rig(LookBlend::Additive, (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)), &p).expect("usable");
+        let mut s =
+            LookState::new(&rig(LookBlend::Additive, (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)), &p, &CANVAS).expect("usable");
         s.rest();
         let mut values = vec![25.0, 0.0];
         s.apply(&mut values, &p, &[true, false]);
@@ -429,6 +457,6 @@ mod tests {
     fn an_unusable_rig_builds_no_state() {
         let mut bad = rig(LookBlend::Additive, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0));
         bad.parameters[0].parameter = "Missing".into();
-        assert!(LookState::new(&bad, &params()).is_none());
+        assert!(LookState::new(&bad, &params(), &CANVAS).is_none());
     }
 }

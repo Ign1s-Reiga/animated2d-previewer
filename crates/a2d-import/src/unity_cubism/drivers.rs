@@ -193,12 +193,13 @@ pub(super) fn look_unverified(scan: &Scan, rig: &LookRig) -> Vec<String> {
         );
     }
     let goal = [rig.rest_target.0 - rig.center.0, rig.rest_target.1 - rig.center.1, rig.rest_target.2 - rig.center.2];
-    let axis = |a: LookAxis| match a {
-        LookAxis::X => 0,
-        LookAxis::Y => 1,
-        LookAxis::Z => 2,
+    let at_rest = |a: LookAxis| match a {
+        LookAxis::X => goal[0],
+        LookAxis::Y => goal[1],
+        LookAxis::Z => goal[2],
+        LookAxis::Xy => goal[0] * goal[1],
     };
-    if rig.parameters.iter().any(|p| p.factor * goal[axis(p.axis)] != 0.0) {
+    if rig.parameters.iter().any(|p| p.factor * at_rest(p.axis) != 0.0) {
         out.push("the rig adds a non-zero offset at rest; the source passes the raw sum to the Cubism Core, whether the Core clamps it is not established, and playback clamps or wraps it".into());
     }
     out

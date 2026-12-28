@@ -100,6 +100,10 @@
 //!   version 16 body is a prefix of a version 17 one. A version 16 or older
 //!   model reads every warp as bilinear, and `validate` says to import again.
 //!
+//! * Version 18: a look parameter's axis may be 3, the product of X and Y. The
+//!   layout is that of version 17. An older package cannot say whether its
+//!   source would have had such a tilt, so `validate` does not note it.
+//!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
@@ -529,6 +533,7 @@ fn write_look(w: &mut Writer, l: &LookRig) {
             LookAxis::X => 0,
             LookAxis::Y => 1,
             LookAxis::Z => 2,
+            LookAxis::Xy => 3,
         });
         w.f32(p.factor);
     });
@@ -553,7 +558,8 @@ fn read_look(r: &mut Reader<'_>) -> Result<LookRig, DecodeError> {
                     0 => LookAxis::X,
                     1 => LookAxis::Y,
                     2 => LookAxis::Z,
-                    other => return Err(DecodeError::corrupt(format!("a look axis is {other}, not 0, 1 or 2"))),
+                    3 => LookAxis::Xy,
+                    other => return Err(DecodeError::corrupt(format!("a look axis is {other}, not 0 to 3"))),
                 },
                 factor: r.f32()?,
             })
@@ -2632,6 +2638,7 @@ mod tests {
             if let Some(look) = ir.look.as_mut() {
                 look.blend = blend;
                 look.parameters[0].axis = LookAxis::Y;
+                look.parameters[1].axis = LookAxis::Xy;
             }
             let first = encode(&ir);
             let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
@@ -2724,8 +2731,8 @@ mod tests {
         let bytes = with_raw_look(|w| raw_look(w, 3, 0.1, [0.0; 3], [0.0; 3], &[]));
         let err = read(&mut Reader::new(&bytes), 8).expect_err("blend 3");
         assert!(err.to_string().contains("look blend"), "{err}");
-        let bytes = with_raw_look(|w| raw_look(w, 0, 0.1, [0.0; 3], [0.0; 3], &[(&a, 3, 1.0)]));
-        let err = read(&mut Reader::new(&bytes), 8).expect_err("axis 3");
+        let bytes = with_raw_look(|w| raw_look(w, 0, 0.1, [0.0; 3], [0.0; 3], &[(&a, 4, 1.0)]));
+        let err = read(&mut Reader::new(&bytes), 8).expect_err("axis 4");
         assert!(err.to_string().contains("look axis"), "{err}");
     }
 

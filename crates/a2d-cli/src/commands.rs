@@ -1314,6 +1314,7 @@ fn print_look(out: &mut dyn std::io::Write, look: Option<&a2d_core::ir::cubism::
             LookAxis::X => "X",
             LookAxis::Y => "Y",
             LookAxis::Z => "Z",
+            LookAxis::Xy => "X*Y",
         };
         writeln!(out, "    {}  axis {axis}  factor {}", p.parameter, p.factor)?;
     }

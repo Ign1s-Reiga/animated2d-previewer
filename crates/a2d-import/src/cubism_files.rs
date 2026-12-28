@@ -29,15 +29,14 @@ const SIDECARS: [&str; 6] = [".moc3", ".motion3.json", ".physics3.json", ".cdi3.
 
 /// The standard parameters that turn a model toward a point, with the axis each
 /// follows and its value when the point is half a canvas height away. These are
-/// the numbers of the native sample; its head tilt (`ParamAngleZ`) is left out,
-/// because it follows the product of both axes. The eyes come first: see
-/// [`standard_look`].
-const LOOK: [(&str, LookAxis, f32); 5] = [
+/// the numbers of the native sample. The eyes come first: see [`standard_look`].
+const LOOK: [(&str, LookAxis, f32); 6] = [
     ("ParamEyeBallX", LookAxis::X, 1.0),
     ("ParamEyeBallY", LookAxis::Y, 1.0),
     ("ParamAngleX", LookAxis::X, 30.0),
     ("ParamAngleY", LookAxis::Y, 30.0),
     ("ParamBodyAngleX", LookAxis::X, 10.0),
+    ("ParamAngleZ", LookAxis::Xy, -30.0),
 ];
 /// Smoothing time of the look, in seconds: what every rig found in a Unity bundle states.
 const LOOK_DAMPING: f32 = 0.15;
@@ -441,7 +440,7 @@ fn standard_look(model: &CubismIr, report: &mut LoadReport) -> Option<LookRig> {
                 .map(|(_, (id, axis, reach))| LookParameter {
                     parameter: id.to_string(),
                     axis: *axis,
-                    factor: reach / half_height,
+                    factor: if *axis == LookAxis::Xy { *reach } else { reach / half_height },
                 })
                 .collect(),
         })
@@ -905,6 +904,7 @@ mod tests {
             "ParamBodyAngleX",
             "ParamEyeBallX",
             "ParamAngleX",
+            "ParamAngleZ",
         ]);
         let rig = |ir: &CubismIr| standard_look(ir, &mut LoadReport::new());
         let center = |ir: &CubismIr| rig(ir).map(|r| r.center);
@@ -918,6 +918,7 @@ mod tests {
             ("ParamAngleX", LookAxis::X, 7.5),
             ("ParamAngleY", LookAxis::Y, 7.5),
             ("ParamBodyAngleX", LookAxis::X, 2.5),
+            ("ParamAngleZ", LookAxis::Xy, -30.0),
         ];
         assert_eq!(driven, want);
 
@@ -926,7 +927,7 @@ mod tests {
         assert_eq!(center(&ir), Some((43.0, -4.0, 0.0)));
 
         // Eyes that are hidden, that move nothing or that cannot be posed are passed over.
-        ir.drawable_keyform_opacities = (0..18).map(|k| if k / 3 == 4 { 0.0 } else { 1.0 }).collect();
+        ir.drawable_keyform_opacities = (0..21).map(|k| if k / 3 == 4 { 0.0 } else { 1.0 }).collect();
         assert_eq!(center(&ir), Some((22.0, -4.0, 0.0)));
         ir.parameter_bindings[2].parameter = 1;
         assert_eq!(center(&ir), Some((52.0, -4.0, 0.0)));
