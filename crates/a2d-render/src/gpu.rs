@@ -70,13 +70,23 @@ impl GpuContext {
     ///
     /// Every call gives the same device, open until the process ends: opening
     /// and closing one again and again crashed an NVIDIA driver.
+    ///
+    /// On Windows this prefers Direct3D 12, as the viewer's window does: on an
+    /// NVIDIA card, what Vulkan drew was now and then garbage while another
+    /// program was drawing through Direct3D 12.
     pub fn headless() -> Result<GpuContext, RenderError> {
         static SHARED: Mutex<Option<GpuContext>> = Mutex::new(None);
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gpu) = &*shared {
             return Ok(gpu.clone());
         }
-        let gpu = GpuContext::request(GpuContext::new_instance(), None)?;
+        let any = || GpuContext::request(GpuContext::new_instance(), None);
+        let gpu = if cfg!(windows) {
+            let dx12 = wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() };
+            GpuContext::request(wgpu::Instance::new(&dx12), None).or_else(|_| any())?
+        } else {
+            any()?
+        };
         Ok(shared.insert(gpu).clone())
     }
 
@@ -159,6 +169,14 @@ mod tests {
 
         let e = RenderError::NoAdapter("no backend available".into());
         assert!(e.to_string().contains("no suitable GPU adapter"), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offscreen_drawing_uses_the_same_backend_as_the_window() {
+        if let Ok(gpu) = GpuContext::headless() {
+            assert_eq!(gpu.backend, "Dx12");
+        }
     }
 
     #[test]
