@@ -433,21 +433,6 @@ impl ViewerState {
         (1..count).map(|step| (self.active + step) % count).collect()
     }
 
-    /// Moves to the next model, wrapping. No-op with fewer than two models.
-    pub fn next_model(&mut self) -> bool {
-        if self.models.len() < 2 {
-            return false;
-        }
-        self.select_model((self.active + 1) % self.models.len())
-    }
-
-    pub fn previous_model(&mut self) -> bool {
-        if self.models.len() < 2 {
-            return false;
-        }
-        self.select_model((self.active + self.models.len() - 1) % self.models.len())
-    }
-
     pub fn select_animation(&mut self, index: usize) -> bool {
         let count = self.active_model().map_or(0, |m| m.animations.len());
         // Picking what is already picked does nothing, unless it has since handed
@@ -643,6 +628,11 @@ mod tests {
         }
     }
 
+    /// What the next-model key does when the model opens.
+    fn next_model(s: &mut ViewerState) -> bool {
+        s.others().first().is_some_and(|&index| s.select_model(index))
+    }
+
     fn state() -> ViewerState {
         ViewerState {
             models: vec![entry("hero", &["idle", "walk", "wave"]), entry("villain", &["idle", "laugh"])],
@@ -773,19 +763,17 @@ mod tests {
         let mut s = ViewerState::default();
         assert!(s.active_model().is_none());
         assert_eq!(s.animation_name(), None);
-        assert!(!s.next_model());
+        assert!(!next_model(&mut s));
         assert!(!s.next_animation());
     }
 
     #[test]
     fn cycling_models_wraps() {
         let mut s = state();
-        assert!(s.next_model());
+        assert!(next_model(&mut s));
         assert_eq!(s.active_index(), 1);
-        assert!(s.next_model());
+        assert!(next_model(&mut s));
         assert_eq!(s.active_index(), 0, "should wrap back to the first");
-        assert!(s.previous_model());
-        assert_eq!(s.active_index(), 1);
     }
 
     #[test]
@@ -796,7 +784,7 @@ mod tests {
         s.next_animation();
         s.next_animation();
         assert_eq!(s.animation_index(), 2);
-        s.next_model();
+        next_model(&mut s);
         assert_eq!(s.animation_index(), 0);
         assert_eq!(s.animation_name(), Some("idle"));
     }
@@ -804,8 +792,7 @@ mod tests {
     #[test]
     fn a_single_model_does_not_cycle() {
         let mut s = ViewerState { models: vec![entry("hero", &["idle"])], ..ViewerState::default() };
-        assert!(!s.next_model());
-        assert!(!s.previous_model());
+        assert!(!next_model(&mut s));
         assert_eq!(s.active_index(), 0);
     }
 
@@ -1086,7 +1073,7 @@ mod tests {
         assert!(s.is_dirty());
         s.clear_dirty();
         assert!(!s.is_dirty());
-        s.next_model();
+        next_model(&mut s);
         assert!(s.is_dirty());
     }
 
@@ -1192,7 +1179,7 @@ mod tests {
     #[test]
     fn state_writes_back_into_a_config_for_saving() {
         let mut s = state();
-        s.next_model();
+        next_model(&mut s);
         s.select_animation_by_name("laugh");
         s.set_scale(1.5);
         s.set_offset(Vec2::new(3.0, 4.0));
@@ -1282,7 +1269,7 @@ mod tests {
         s.write_into(&mut config);
         assert_eq!(config.active, 2, "the model that did not load may be back next time");
 
-        s.next_model();
+        next_model(&mut s);
         assert!(!s.is_stand_in());
         s.write_into(&mut config);
         assert_eq!(config.active, 0, "a model the user picked is the one to remember");
@@ -1292,7 +1279,7 @@ mod tests {
     fn the_title_names_the_character_and_fits_a_tray_tooltip() {
         let mut s = state();
         assert_eq!(s.title(), "hero - animated2d");
-        s.next_model();
+        next_model(&mut s);
         assert_eq!(s.title(), "villain - animated2d");
         s.models[1].display_name = "\u{1F600}".repeat(200);
         assert!(s.title().encode_utf16().count() < 128);
@@ -1311,7 +1298,7 @@ mod tests {
 
         let mut s = ViewerState::from_config(&config, state().models);
         assert_eq!(s.place(), Some(at(1)));
-        s.next_model();
+        next_model(&mut s);
         assert_eq!(s.place(), None, "the hero's place is not the villain's");
         s.set_place(at(2));
         s.write_into(&mut config);
@@ -1321,7 +1308,7 @@ mod tests {
         // Passing through a character, or closing while minimized, which records
         // no place, changes nothing.
         let mut s = ViewerState::from_config(&config, state().models);
-        s.next_model();
+        next_model(&mut s);
         s.write_into(&mut config);
         assert_eq!(places(&config), [Some(at(1)), Some(at(2))]);
 
@@ -1354,7 +1341,7 @@ mod tests {
         // other options.
         let mut two = open();
         two.set_offset(Vec2::new(7.0, 8.0));
-        two.next_model();
+        next_model(&mut two);
         two.toggle_flip();
         two.toggle_click_through();
         two.toggle_half_rate();
@@ -1416,12 +1403,12 @@ mod tests {
         s.set_offset(Vec2::new(5.0, 6.0));
         s.toggle_flip();
 
-        assert!(s.next_model());
+        assert!(next_model(&mut s));
         assert_eq!(live(&s), (0.5, Vec2::new(5.0, -0.5), true, Some("laugh")));
         s.set_scale(1.5);
-        assert!(s.next_model());
+        assert!(next_model(&mut s));
         assert_eq!(live(&s), (2.0, Vec2::new(5.0, 6.0), true, Some("wave")));
-        assert!(s.next_model());
+        assert!(next_model(&mut s));
         assert_eq!(s.scale(), 1.5, "the change made before leaving is kept");
     }
 
@@ -1430,7 +1417,7 @@ mod tests {
         let mut s = state();
         s.set_scale(2.0);
         s.select_animation_by_name("walk");
-        s.next_model();
+        next_model(&mut s);
         s.set_scale(0.5);
         s.toggle_flip();
         let mut config = Config::default();
@@ -1458,7 +1445,7 @@ mod tests {
         s.set_scale(3.0);
         s.set_offset(Vec2::new(8.0, 9.0));
         s.toggle_flip();
-        s.next_model();
+        next_model(&mut s);
         assert_eq!(live(&s), (1.0, Vec2::ZERO, false, Some("idle")));
     }
 
@@ -1554,7 +1541,7 @@ mod tests {
         let mut s = state();
         s.select_animation_by_name("walk");
         s.note_shown(Some("wave"));
-        s.next_model();
+        next_model(&mut s);
         assert_eq!(s.shown_index(), s.animation_index());
     }
 }
