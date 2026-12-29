@@ -16,7 +16,7 @@ use crate::config::{Config, ModelConfig, Place, MAX_SCALE, MIN_SCALE, SPEEDS};
 /// A character the viewer knows how to show.
 ///
 /// One that is listed but has not been opened has no `animations` and no
-/// `default_animation`: only its package's manifest has been read.
+/// `default_animation`: at most its package's manifest has been read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelEntry {
     pub package: PathBuf,
@@ -26,17 +26,24 @@ pub struct ModelEntry {
     /// The animation the model opens on, when it names one. Selected on a
     /// fresh start and on a model switch; absent or unlisted means the first.
     pub default_animation: Option<String>,
-    /// Whether `package` can be opened again from a bare path on the next start.
+    /// Whether `package` is a package that opens, which the next start can list
+    /// again.
     ///
-    /// False for a model the caller built from something its package opener
-    /// cannot read (a raw bundle): remembering it would only produce a load
-    /// failure on every later start.
+    /// False for anything else the host made a model of (a raw bundle, say),
+    /// which has no manifest to list it by, and until it has been opened for
+    /// what was dropped on the window.
     pub reopenable: bool,
     /// Whether the last try to open it, or a window opened for it, failed.
     pub failed: bool,
 }
 
 impl ModelEntry {
+    /// One that has not been opened. What is `reopenable` can be told only of
+    /// what was opened before.
+    pub(crate) fn unopened(package: PathBuf, display_name: String, reopenable: bool) -> ModelEntry {
+        ModelEntry { package, display_name, animations: Vec::new(), default_animation: None, reopenable, failed: false }
+    }
+
     /// What the tray menu calls it. One that failed can still be picked.
     pub fn label(&self) -> String {
         match self.failed {
@@ -197,6 +204,19 @@ impl ViewerState {
         if let Some(model) = self.models.get_mut(index) {
             model.failed = failed && index != self.active;
         }
+    }
+
+    /// The index of a model in the list, which it joins at the end if it is new.
+    pub(crate) fn list(&mut self, entry: ModelEntry) -> usize {
+        if let Some(listed) = self.models.iter().position(|m| m.package == entry.package) {
+            return listed;
+        }
+        let index = self.models.len();
+        if let Some(saved) = self.start.models.iter().find(|m| m.package == entry.package) {
+            self.settings.insert(index, saved.clone());
+        }
+        self.models.push(entry);
+        index
     }
 
     /// Replaces the active model's entry once it has been opened, which is when
@@ -646,6 +666,34 @@ mod tests {
             reopenable: true,
             failed: false,
         }
+    }
+
+    #[test]
+    fn a_dropped_model_is_listed_once_with_the_settings_it_was_left_with() {
+        // Remembered, but it could not be listed at the start: its drive was away.
+        let config = Config { models: vec![settled("away", "walk", 2.0)], ..Config::default() };
+        let mut s = ViewerState::from_config(&config, vec![entry("hero", &["idle"])]);
+        let away = ModelEntry::unopened("away.a2dpack".into(), "Away".into(), false);
+        let folder = ModelEntry::unopened("models/folder".into(), "folder".into(), false);
+
+        assert_eq!([s.list(away.clone()), s.list(folder), s.list(away)], [1, 2, 1]);
+        assert_eq!(s.list(entry("hero", &[])), 0);
+        assert_eq!((s.models().len(), s.active_index(), s.models()[0].animations.len()), (3, 0, 1));
+
+        let mut saved = config.clone();
+        s.write_into(&mut saved);
+        assert_eq!(saved.models[0], config.models[0], "unopened, so nothing about it has changed");
+        assert_eq!(
+            saved.models.iter().map(|m| m.package.clone()).collect::<Vec<_>>(),
+            ["away.a2dpack", "hero.a2dpack"].map(PathBuf::from)
+        );
+
+        s.select_model(1);
+        assert_eq!(s.scale(), 2.0);
+        s.set_active_entry(ModelEntry { package: "away.a2dpack".into(), ..entry("Away", &["idle", "walk"]) });
+        s.set_scale(3.0);
+        s.write_into(&mut saved);
+        assert_eq!((saved.models[0].scale, saved.models.len()), (3.0, 2), "opened now, and the folder is no package");
     }
 
     #[test]

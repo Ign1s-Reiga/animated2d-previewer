@@ -41,8 +41,7 @@ pub enum ViewerError {
 /// One package, decoded and ready to play.
 pub struct LoadedModel {
     pub package_path: PathBuf,
-    /// Whether `package_path` can be read back by the host's package opener,
-    /// which decides whether the config may remember it.
+    /// Whether `package_path` is a package, which the config may remember.
     reopenable: bool,
     /// Any runtime family, behind the shared interface (spec §5). The viewer
     /// deliberately cannot name a concrete model type: knowing which family it
@@ -73,8 +72,9 @@ pub struct LoadedModel {
     /// Whether the user's pick hands back in a cycle and so never settles; a
     /// reaction would break it, so a click then does nothing.
     cyclic_pick: bool,
-    /// It cannot be read from disk again while others are listed, so it is kept
-    /// with its pixels.
+    /// The host may not be able to open it again (its importer was named by the
+    /// user, say) and others were listed at the start, so it is kept with its
+    /// pixels.
     pub(crate) kept: bool,
 }
 
@@ -202,7 +202,7 @@ impl LoadedModel {
         }
 
         let model = Box::new(GenericSpineModel::load(ir, &package.manifest.display_name));
-        Ok(LoadedModel::from_parts(path, model, pages, report).reopenable())
+        Ok(LoadedModel::from_parts(path, model, pages, report))
     }
 
     /// Builds a model the caller has already decoded.
@@ -237,8 +237,8 @@ impl LoadedModel {
         let idle = IdleDirector::from_animations(model.animations(), seed);
         let mut model = model;
         let framing = frame_of(model.as_mut());
-        // Not remembered unless the caller says the path can be opened again
-        // (see `reopenable`): it may have built this from a raw bundle.
+        // Not remembered unless the caller says it read a package (see
+        // `reopenable`): it may have built this from a raw bundle.
         LoadedModel {
             package_path: absolute_path(path),
             model,
@@ -256,8 +256,8 @@ impl LoadedModel {
         }
     }
 
-    /// Marks a caller-built model as one whose package the host's opener can
-    /// read back, so the config may remember it.
+    /// Marks a model as read from a package on disk, so that the config may
+    /// remember it.
     pub fn reopenable(mut self) -> LoadedModel {
         self.reopenable = true;
         self
@@ -490,7 +490,7 @@ pub(crate) fn take_kept(kept: &mut Vec<LoadedModel>, package: &Path) -> Option<L
 }
 
 /// The model of `package`: the one held in `kept`, else opened by the host's
-/// opener, which makes it one that can be opened again.
+/// opener.
 pub(crate) fn take_or_open(
     kept: &mut Vec<LoadedModel>,
     package: &Path,
@@ -499,7 +499,7 @@ pub(crate) fn take_or_open(
 ) -> Result<LoadedModel, ViewerError> {
     match take_kept(kept, package) {
         Some(model) => Ok(model),
-        None => open(package, report).map(LoadedModel::reopenable),
+        None => open(package, report),
     }
 }
 
@@ -1731,7 +1731,7 @@ mod tests {
         let taken = take_or_open(&mut kept, &path, &open, &mut report).unwrap();
         assert_eq!((opens.get(), kept.len(), taken.entry().reopenable), (0, 0, false));
         let opened = take_or_open(&mut kept, &path, &open, &mut report).unwrap();
-        assert_eq!((opens.get(), opened.entry().reopenable), (1, true));
+        assert_eq!((opens.get(), opened.entry().reopenable), (1, false), "only the opener knows what it read");
     }
 
     #[test]

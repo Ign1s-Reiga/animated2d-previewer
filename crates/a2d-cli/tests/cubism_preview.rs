@@ -82,6 +82,35 @@ fn a_cubism_package_without_motions_keeps_one_rest_pose_frame() {
 }
 
 #[test]
+fn a_loose_folder_renders_like_its_package_and_takes_the_importer_named() {
+    if !has_gpu() {
+        return;
+    }
+    let dir = temp_dir("loose");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let moc = a2d_cubism::moc3::testing::Builder::new().build();
+    std::fs::write(dir.path().join("m.moc3"), moc).unwrap();
+    let model3 = r#"{"Version":3,"FileReferences":{"Moc":"m.moc3"}}"#;
+    std::fs::write(dir.path().join("hero.model3.json"), model3).unwrap();
+    // Another character beside it, so that no importer can be chosen alone.
+    support::Fixture::spine_json().write_to(dir.path());
+
+    let render = |game: Option<&str>, frames: &str| {
+        let flags = ViewerFlags { game: a2d_cli::parse_game(game).unwrap(), ..ViewerFlags::default() };
+        let mut out = Vec::new();
+        let result = preview(&mut out, dir.path(), Some(&dir.path().join(frames)), flags);
+        result.map(|()| String::from_utf8_lossy(&out).into_owned()).map_err(|e| e.to_string())
+    };
+    let refused = render(None, "none").unwrap_err();
+    assert!(refused.contains("--game cubism_files"), "{refused}");
+    let text = render(Some("cubism_files"), "cubism").unwrap();
+    assert!(dir.path().join("cubism/pose.png").is_file(), "a model without motions:\n{text}");
+    let text = render(Some("generic"), "spine").unwrap();
+    assert!(dir.path().join("spine/frame_0.50.png").is_file(), "{text}");
+    assert!(!text.contains("recorded at import"), "{text}");
+}
+
+#[test]
 fn import_warnings_recorded_in_the_manifest_are_printed() {
     let mut package = cubism_package(true);
     package.manifest.import_warnings.push("a curve was dropped".into());

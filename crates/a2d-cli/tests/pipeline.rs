@@ -196,11 +196,11 @@ fn preview_refuses_game_for_a_package() {
     let package_dir = dir.path().join("hero.a2dpack");
     capture(|out| a2d_cli::import(out, dir.path(), &package_dir, None).map_err(|e| e.to_string()));
 
-    // --game only picks a bundle's importer; on a package it would be silently ignored.
+    // --game picks an importer; on a package it would be silently ignored.
     let flags =
         a2d_cli::ViewerFlags { game: a2d_cli::parse_game(Some("spine_bytes")).expect("name"), ..Default::default() };
     let err = a2d_cli::preview(&mut Vec::new(), &package_dir, Some(&dir.path().join("frames")), flags).unwrap_err();
-    assert!(err.to_string().contains("--game chooses the importer for a Unity bundle"), "{err}");
+    assert!(err.to_string().contains("is already a package"), "{err}");
 
     // A mistyped path is reported as missing, not blamed on the flag.
     let missing = dir.path().join("typo.a2dpack");

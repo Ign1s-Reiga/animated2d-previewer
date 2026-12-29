@@ -19,6 +19,7 @@
 //! | click the character | plays a reaction motion |
 //! | scroll | scale |
 //! | drag a window edge or corner | resize the window |
+//! | drop a file or folder | list and show it, if the host can open it (of several, the last) |
 //! | `Space` | pause / resume |
 //! | `Tab` | next animation |
 //! | `M` | next model |

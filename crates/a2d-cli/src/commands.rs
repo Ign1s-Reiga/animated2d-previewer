@@ -301,6 +301,13 @@ fn inspect_cubism_files(out: &mut dyn std::io::Write, input: &Path) -> Result<()
 
 /// `animated2d import <input> -o <output>`
 pub fn import(out: &mut dyn std::io::Write, input: &Path, output: &Path, game: Option<&str>) -> Result<(), CliError> {
+    let (package, report) = import_input(input, game)?;
+    package.write_to(output)?;
+    describe_import(out, output, &package, &report)
+}
+
+/// Reconstructs the one character `input` holds.
+fn import_input(input: &Path, game: Option<&str>) -> Result<(Package, LoadReport), DecodeError> {
     let importer = resolve_importer(input, game)?;
 
     // A Unity bundle arrives as one file holding one character, so it needs
@@ -309,41 +316,32 @@ pub fn import(out: &mut dyn std::io::Write, input: &Path, output: &Path, game: O
     // A loose-file importer pointed at a bundle goes the same way, to be refused
     // with a message that says why.
     if matches!(importer, Importer::UnityCubism | Importer::UnitySpine) || unity_bundle_bytes(input).is_some() {
-        let (package, report) = games::import_bundle_file(importer, input)?;
-        package.write_to(output)?;
-        return describe_import(out, &package.manifest.display_name.clone(), output, &package, &report);
+        return games::import_bundle_file(importer, input);
     }
 
     if importer == Importer::CubismFiles {
         let mut report = LoadReport::new();
         let package = a2d_import::import_cubism_files(input, &mut report)?.package;
-        package.write_to(output)?;
-        return describe_import(out, &package.manifest.display_name, output, &package, &report);
+        return Ok((package, report));
     }
 
     let sets = games::discover(importer, input)?;
 
     if sets.len() > 1 {
-        // Writing several characters into one package directory would silently
-        // clobber; ask for a narrower input instead.
-        return Err(DecodeError::Ambiguous { candidates: sets.iter().map(|s| s.name.clone()).collect() }.into());
+        // A package holds one character; ask for a narrower input instead.
+        return Err(DecodeError::Ambiguous { candidates: sets.iter().map(|s| s.name.clone()).collect() });
     }
-    let set = &sets[0];
-
-    let (package, report) = games::import(importer, set)?;
-    package.write_to(output)?;
-    describe_import(out, &set.name, output, &package, &report)
+    games::import(importer, &sets[0])
 }
 
 /// The shape every `import` prints, whichever importer produced the package.
 fn describe_import(
     out: &mut dyn std::io::Write,
-    name: &str,
     output: &Path,
     package: &Package,
     report: &LoadReport,
 ) -> Result<(), CliError> {
-    writeln!(out, "Imported {name} -> {}", output.display())?;
+    writeln!(out, "Imported {} -> {}", package.manifest.display_name, output.display())?;
     writeln!(out, "  model type:    {}", package.manifest.model_type.as_str())?;
     writeln!(out, "  source format: {}", package.manifest.source_format)?;
     writeln!(out, "  source game:   {}", package.manifest.source_game)?;
@@ -421,9 +419,9 @@ pub const REGRESSION_TIMESTAMPS: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
 /// Size of an exported frame, in pixels.
 const EXPORT_SIZE: u32 = 512;
 
-/// `animated2d preview <package> [-o <dir>]`
+/// `animated2d preview <input> [-o <dir>]`
 ///
-/// Without `-o`, opens the package in the desktop viewer (spec §14). With `-o`,
+/// Without `-o`, opens the character in the desktop viewer (spec §14). With `-o`,
 /// renders the regression timestamps offscreen and writes them as PNGs, which
 /// is what a machine with no display or no compositor can still do.
 /// Renders a Cubism model straight out of a Unity bundle.
@@ -488,36 +486,7 @@ fn open_spine_bundle(
     if let Some(dir) = frames_dir {
         return render_frames(out, loaded, dir, report);
     }
-
-    writeln!(
-        out,
-        "
-Opening {} in the desktop viewer.",
-        path.display()
-    )?;
-    print_controls(out)?;
-    if let Some(after) = flags.exit_after {
-        writeln!(out, "  quitting automatically after {:.1}s.", after.as_secs_f32())?;
-    }
-    writeln!(out)?;
-
-    let options = run_options(None, flags);
-    let result = a2d_desktop::run_with(options, vec![loaded], open_package, &mut report);
-    print_report(out, &report)?;
-
-    let summary = result?;
-    writeln!(
-        out,
-        "
-Presented {} frames in {:.1}s ({:.0} fps) on {} with {} alpha.",
-        summary.frames,
-        summary.elapsed.as_secs_f32(),
-        summary.frames as f32 / summary.elapsed.as_secs_f32().max(f32::MIN_POSITIVE),
-        summary.backend,
-        summary.alpha_mode
-    )?;
-    writeln!(out, "{}", summary.pacing_line())?;
-    Ok(())
+    run_viewer(out, Some(path), vec![loaded], report, flags)
 }
 
 /// One decoded texture page: its file name, the image (`None` when it could
@@ -569,14 +538,10 @@ fn cubism_pages(package: &Package, report: &mut LoadReport) -> Vec<CubismPage> {
     pages
 }
 
-/// Whether a package opened from `input` was read back from disk, as opposed
-/// to imported in memory from a Unity bundle right now. Decided from the input
-/// itself (its signature, not its extension), so every preview path agrees.
-fn is_read_back(input: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 16];
-    let read = std::fs::File::open(input).ok().and_then(|mut f| f.read(&mut head).ok()).unwrap_or(0);
-    !matches!(a2d_import::classify(&head[..read]), a2d_import::AssetKind::UnityBundle { .. })
+/// Whether `input` is for the package reader and not for an importer: a package,
+/// a broken one, or nothing at all, which the reader says best.
+fn is_package(input: &Path) -> bool {
+    !input.exists() || input.join("model.bin").exists() || a2d_pack::Manifest::read_from(input).is_ok()
 }
 
 /// Seeds a report with what the importer recorded in a package read from disk.
@@ -594,14 +559,35 @@ fn seed_report(recorded: &[String], report: &mut LoadReport, from_disk: bool) {
     }
 }
 
-/// Opens a package from disk for the viewer, whichever family it holds.
-fn open_package(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
-    let package = Package::read_from(path)?;
-    seed_report(&package.manifest.recorded_at_import(), report, true);
-    match package.manifest.model_type {
-        a2d_pack::ModelType::Spine => LoadedModel::from_package(path, &package, report),
-        a2d_pack::ModelType::Cubism => Ok(cubism_loaded(path, &package, report)?.0),
-    }
+/// The most files a folder may hold to be imported by the viewer.
+const MOST_FILES: usize = 2000;
+
+/// Opens a character for the viewer, whichever family it is of: a package, or
+/// anything else `import` takes, which is imported in memory.
+fn open_character(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
+    let is_package = is_package(path);
+    let package = if is_package {
+        let package = Package::read_from(path)?;
+        seed_report(&package.manifest.recorded_at_import(), report, true);
+        package
+    } else {
+        // The Spine importers read every file of a folder. In one with thousands
+        // that takes minutes, and the viewer can open nothing else meanwhile.
+        // shortcut: this counts files and not bytes; tell a file's kind by its
+        // first bytes in the importer if folders of large files get dropped.
+        if std::fs::read_dir(path).is_ok_and(|files| files.take(MOST_FILES + 1).count() > MOST_FILES) {
+            let message = format!("{} holds over {MOST_FILES} files; choose one of the character's", path.display());
+            return Err(DecodeError::UnsupportedFormat(message).into());
+        }
+        let (package, imported) = import_input(path, None)?;
+        report.absorb(imported);
+        package
+    };
+    let model = match package.manifest.model_type {
+        a2d_pack::ModelType::Spine => LoadedModel::from_package(path, &package, report)?,
+        a2d_pack::ModelType::Cubism => cubism_loaded(path, &package, report)?.0,
+    };
+    Ok(if is_package { model.reopenable() } else { model })
 }
 
 /// Turns a Cubism package into a viewer-ready model with its texture pages, and
@@ -658,7 +644,7 @@ fn preview_cubism(
     frames_dir: Option<&Path>,
     flags: ViewerFlags,
 ) -> Result<(), CliError> {
-    let from_disk = is_read_back(path);
+    let from_disk = is_package(path);
     seed_report(&package.manifest.recorded_at_import(), &mut report, from_disk);
     if let Some(dir) = frames_dir {
         return render_cubism_frames(out, path, &package, dir, report);
@@ -669,36 +655,7 @@ fn preview_cubism(
     if from_disk {
         loaded = loaded.reopenable();
     }
-
-    writeln!(
-        out,
-        "
-Opening {} in the desktop viewer.",
-        path.display()
-    )?;
-    print_controls(out)?;
-    if let Some(after) = flags.exit_after {
-        writeln!(out, "  quitting automatically after {:.1}s.", after.as_secs_f32())?;
-    }
-    writeln!(out)?;
-
-    let options = run_options(None, flags);
-    let result = a2d_desktop::run_with(options, vec![loaded], open_package, &mut report);
-    print_report(out, &report)?;
-
-    let summary = result?;
-    writeln!(
-        out,
-        "
-Presented {} frames in {:.1}s ({:.0} fps) on {} with {} alpha.",
-        summary.frames,
-        summary.elapsed.as_secs_f32(),
-        summary.frames as f32 / summary.elapsed.as_secs_f32().max(f32::MIN_POSITIVE),
-        summary.backend,
-        summary.alpha_mode
-    )?;
-    writeln!(out, "{}", summary.pacing_line())?;
-    Ok(())
+    run_viewer(out, Some(path), vec![loaded], report, flags)
 }
 
 /// Renders a Cubism package at the regression timestamps of its default motion.
@@ -811,8 +768,8 @@ pub struct ViewerFlags {
     pub exit_after: Option<Duration>,
     /// Create the window invisible and unfocused, for scripted runs and tests.
     pub hidden: bool,
-    /// The importer to use for a Unity bundle instead of detecting one, which
-    /// is the override for a bundle detection refuses.
+    /// The importer to use for what is no package instead of detecting one,
+    /// which is the override for an input detection refuses.
     pub game: Option<Importer>,
 }
 
@@ -858,11 +815,24 @@ pub fn preview(
         drop(bytes);
         return preview_cubism(out, package_dir, package, report, frames_dir, flags);
     }
+    if !is_package(package_dir) {
+        writeln!(out, "Input:     {}", package_dir.display())?;
+        let (package, mut report) = import_input(package_dir, flags.game.map(Importer::as_str))?;
+        if package.manifest.model_type == a2d_pack::ModelType::Cubism {
+            return preview_cubism(out, package_dir, package, report, frames_dir, flags);
+        }
+        let model = LoadedModel::from_package(package_dir, &package, &mut report)?;
+        drop(package); // Its files would stay in memory for as long as the window is open.
+        return match frames_dir {
+            Some(dir) => render_frames(out, model, dir, report),
+            None => run_viewer(out, Some(package_dir), vec![model], report, flags),
+        };
+    }
     // A package already records its importer, so the flag would change nothing.
     // A missing path falls through to the loader, which says it is missing.
     if flags.game.is_some() && package_dir.exists() {
         return Err(DecodeError::UnsupportedFormat(format!(
-            "--game chooses the importer for a Unity bundle, and {} is not one",
+            "--game chooses the importer, and {} is already a package",
             package_dir.display()
         ))
         .into());
@@ -888,7 +858,8 @@ fn print_controls(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         "  drag to move, scroll to scale, Space pauses, Tab cycles animations, L follows the cursor, Esc quits."
     )?;
     writeln!(out, "  M next model, T always on top, C click-through, F mirror, R resets size and position.")?;
-    writeln!(out, "  the tray menu has all of these except moving, scaling and mirroring.")
+    writeln!(out, "  the tray menu has all of these except moving, scaling and mirroring.")?;
+    writeln!(out, "  drop a package, a model's folder or a Unity bundle on the window to open it.")
 }
 
 /// Opens the viewer on a package, or without one on the character it last showed.
@@ -897,8 +868,20 @@ pub fn open_viewer(
     package_dir: Option<&Path>,
     flags: ViewerFlags,
 ) -> Result<(), CliError> {
-    match package_dir {
-        Some(dir) => writeln!(out, "Opening {} in the desktop viewer.", dir.display())?,
+    run_viewer(out, package_dir, Vec::new(), LoadReport::new(), flags)
+}
+
+/// Runs the viewer on `input`, which is a package unless its model is
+/// `preloaded`, and prints what came of it.
+fn run_viewer(
+    out: &mut dyn std::io::Write,
+    input: Option<&Path>,
+    preloaded: Vec<LoadedModel>,
+    mut report: LoadReport,
+    flags: ViewerFlags,
+) -> Result<(), CliError> {
+    match input {
+        Some(input) => writeln!(out, "\nOpening {} in the desktop viewer.", input.display())?,
         None => writeln!(out, "Reopening the last character in the desktop viewer.")?,
     }
     print_controls(out)?;
@@ -907,11 +890,10 @@ pub fn open_viewer(
     }
     writeln!(out)?;
 
-    let mut report = LoadReport::new();
-    let options = run_options(package_dir, flags);
-    let result = a2d_desktop::run_with(options, Vec::new(), open_package, &mut report);
-    if package_dir.is_none() && report.is_empty() && matches!(result, Err(ViewerError::NoModels)) {
-        writeln!(out, "No character is remembered yet. Open one with: animated2d preview <package>")?;
+    let options = run_options(input, flags);
+    let result = a2d_desktop::run_with(options, preloaded, open_character, &mut report);
+    if input.is_none() && report.is_empty() && matches!(result, Err(ViewerError::NoModels)) {
+        writeln!(out, "No character is remembered yet. Open one with: animated2d preview <input>")?;
     } else {
         print_report(out, &report)?;
     }
@@ -935,7 +917,7 @@ Presented {} frames in {:.1}s ({:.0} fps) on {} with {} alpha.",
 
 fn export_frames(out: &mut dyn std::io::Write, package_dir: &Path, frames_dir: &Path) -> Result<(), CliError> {
     let mut report = LoadReport::new();
-    let model = open_package(package_dir, &mut report)?;
+    let model = open_character(package_dir, &mut report)?;
     writeln!(out, "Package:   {}", package_dir.display())?;
     render_frames(out, model, frames_dir, report)
 }
@@ -1623,11 +1605,42 @@ mod tests {
         let path = dir.join("model.a2dpack");
         Package::from_cubism(a2d_pack::testing::model(), "Model", "test").write_to(&path).expect("writes");
 
-        let loaded = open_package(&path, &mut LoadReport::new()).expect("opens").reopenable();
+        let loaded = open_character(&path, &mut LoadReport::new()).expect("opens");
         let entries = vec![loaded.entry()];
         let mut config = a2d_desktop::Config::default();
         a2d_desktop::ViewerState::from_config(&config, entries).write_into(&mut config);
         assert_eq!(config.active_model().map(|m| m.package.as_path()), Some(path.as_path()), "{:?}", config.models);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_no_package_opens_with_its_import_notes_and_is_not_to_be_remembered() {
+        let dir = std::env::temp_dir().join(format!("a2d-dropped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.moc3"), a2d_cubism::moc3::testing::Builder::new().build()).unwrap();
+        let model3 = r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Physics":"gone.physics3.json"}}"#;
+        std::fs::write(dir.join("hero.model3.json"), model3).unwrap();
+
+        let mut report = LoadReport::new();
+        let loaded = open_character(&dir, &mut report).expect("opens");
+        assert!(!loaded.entry().reopenable);
+        assert!(report.to_string().contains("gone.physics3.json"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_with_thousands_of_files_is_not_searched_for_a_character() {
+        let dir = std::env::temp_dir().join(format!("a2d-crowded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..=MOST_FILES {
+            std::fs::write(dir.join(n.to_string()), "").unwrap();
+        }
+        let refusal = |path: &Path| open_character(path, &mut LoadReport::new()).unwrap_err().to_string();
+        assert!(refusal(&dir).contains("holds over 2000 files"), "{}", refusal(&dir));
+        std::fs::remove_file(dir.join("0")).unwrap();
+        assert!(refusal(&dir).contains("no Spine skeleton found"), "{}", refusal(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1642,7 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_input_is_not_read_back_but_a_package_directory_is() {
+    fn a_package_is_told_from_what_an_importer_reads() {
         let dir = std::env::temp_dir().join(format!("a2d-origin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1652,6 +1665,10 @@ mod tests {
         std::fs::write(&bundle, &bytes).unwrap();
         let package = dir.join("model.a2dpack");
         std::fs::create_dir_all(&package).unwrap();
+        // Another program's file of that name does not make a package.
+        std::fs::write(package.join("manifest.json"), "{}").unwrap();
+        assert!(!is_package(&package));
+        std::fs::write(package.join("model.bin"), "").unwrap();
 
         // The decision `preview` really makes, end to end: input kind to
         // whether recorded warnings are printed. Passing "from disk" for a
@@ -1659,12 +1676,12 @@ mod tests {
         let recorded = vec!["a curve was dropped".to_string()];
         for (input, expected) in [(&bundle, 0), (&package, 1)] {
             let mut report = LoadReport::new();
-            seed_report(&recorded, &mut report, is_read_back(input));
+            seed_report(&recorded, &mut report, is_package(input));
             assert_eq!(report.len(), expected, "{}: {report}", input.display());
         }
-        assert!(!is_read_back(&bundle));
-        assert!(is_read_back(&package));
-        assert!(is_read_back(&dir.join("missing")));
+        assert!(!is_package(&bundle));
+        assert!(is_package(&package));
+        assert!(is_package(&dir.join("missing")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
