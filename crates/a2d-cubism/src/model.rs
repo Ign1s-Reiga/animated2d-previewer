@@ -18,18 +18,21 @@
 //!
 //! Replacing a playing motion with a non-zero [`PlayOptions::mix_duration`]
 //! crossfades: the outgoing motion keeps playing (a looping one keeps looping,
-//! a once-motion holds its last frame) while a weight `0.5 - 0.5 cos(pi t)`
-//! of the elapsed fraction `t` of the mix moves from 0 to 1. Each side is
+//! a once-motion holds its last frame) while a weight `0.5 - 0.5 cos(pi t)` of
+//! the elapsed fraction `t` of the mix moves from 0 to 1. Each side is
 //! evaluated alone from the parameter defaults and every parameter becomes
 //! `a + (b - a) * w`, so a parameter only one side drives fades to or from its
 //! default, and a repeating parameter blends along the shortest arc. A
 //! parameter that chooses between separate states, such as five hands each
 //! shown at its own number, jumps from one to the other half way instead: on
-//! the way between them none would show. A mix of zero is a cut. A loop wrap
-//! does not fade. The blend happens before physics, which therefore sees
-//! continuous inputs apart from those jumps. Replacing a motion again before
-//! the fade is done fades from the pose the model was showing (a snapshot of
-//! the blended values), so the pose does not jump at that moment.
+//! the way between them none would show. So does one that elements follow but
+//! none in sight, neither when the fade begins nor in the incoming motion half
+//! way: blending could play an effect that neither motion shows. A mix of zero
+//! is a cut. A loop wrap does not fade. The blend happens before physics, which
+//! therefore sees continuous inputs apart from the jumps between separate
+//! states. Replacing a motion again before the fade is done fades from the pose
+//! the model was showing (a snapshot of the blended values), so the pose does
+//! not jump at that moment.
 //!
 //! A queued motion with a handover time ([`PlayOptions::handover_at`]) starts
 //! its crossfade when the outgoing motion's playhead crosses that time; the
@@ -61,7 +64,7 @@ use a2d_core::{
 };
 
 use crate::emit::CubismEmit;
-use crate::eval::{partial_stretches, pose_shown, separate_states, CubismEval, Pose};
+use crate::eval::{partial_stretches, pose_shown, separate_states, unseen_parameters, CubismEval, Pose};
 use crate::look::LookState;
 use crate::moc3::CubismIr;
 use crate::motion::{wrap_time, MotionPlayer};
@@ -121,6 +124,9 @@ struct Fade {
     /// parameter. The arc is kept continuous from frame to frame: it is the
     /// shortest at the start, and afterwards the one nearest the previous.
     arcs: Vec<Option<f32>>,
+    /// Per parameter, whether it changes half way because nothing in sight
+    /// follows it; settled when the fade begins.
+    unseen: Vec<bool>,
 }
 
 impl Fade {
@@ -330,8 +336,24 @@ impl GenericCubismModel {
     fn start_motion(&mut self, index: usize, looping: bool, speed: f32, mix: f32) {
         let incoming = MotionPlayer::new(&self.moc, index, looping, speed);
         let from = if mix > 0.0 && mix.is_finite() && incoming.is_some() { self.fade_source() } else { None };
-        self.fading = from.map(|from| Fade { from, elapsed: 0.0, duration: mix, arcs: Vec::new() });
+        self.fading = None;
         self.motion = incoming;
+        if let Some(from) = from {
+            // `pose` shows the outgoing side as of the last update. The incoming
+            // motion is looked at where it starts and where the switch comes:
+            // many bring a part in a frame after their start. That costs two
+            // poses more than a cut, once per fade.
+            let [start, half] = [0.0, mix / 2.0].map(|at| {
+                let mut values = default_values(&self.moc);
+                if let Some(mut player) = self.motion.clone() {
+                    player.advance(&self.moc, at);
+                    player.apply(&self.moc, &mut values);
+                }
+                pose_shown(&self.moc, &values).opacities
+            });
+            let unseen = unseen_parameters(&self.moc, &[&self.pose.opacities, &start, &half]);
+            self.fading = Some(Fade { from, elapsed: 0.0, duration: mix, arcs: Vec::new(), unseen });
+        }
         // Pose the first frame now, so the model does not open at rest for one
         // update before the motion takes over. A fade starts at weight 0, so this
         // frame is the outgoing pose and nothing jumps.
@@ -372,7 +394,16 @@ impl GenericCubismModel {
         fade.arcs.resize(self.moc.parameters.len(), None);
         for (i, (out, &from)) in b.iter_mut().zip(&a).enumerate() {
             let param = self.moc.parameters.get(i);
-            *out = if let Some(param) = param.filter(|_| self.repeating.get(i).copied().unwrap_or(false)) {
+            let repeats = self.repeating.get(i) == Some(&true);
+            let switches = fade.unseen.get(i) == Some(&true)
+                || !repeats && self.stretches.get(i).is_some_and(|s| separate_states(s, from, *out));
+            *out = if switches {
+                if w < 0.5 {
+                    from
+                } else {
+                    *out
+                }
+            } else if let Some(param) = param.filter(|_| repeats) {
                 let span = param.maximum - param.minimum;
                 let mut d = *out - from;
                 if span.is_finite() && span > 0.0 && d.is_finite() {
@@ -384,12 +415,6 @@ impl GenericCubismModel {
                     fade.arcs[i] = Some(d);
                 }
                 param.wrap(from + d * w)
-            } else if self.stretches.get(i).is_some_and(|s| separate_states(s, from, *out)) {
-                if w < 0.5 {
-                    from
-                } else {
-                    *out
-                }
             } else {
                 from + (*out - from) * w
             };
@@ -2163,7 +2188,8 @@ mod tests {
 
     #[test]
     fn a_crossfade_switches_between_separate_states_and_blends_otherwise() {
-        // `keys` are the rotation's, the warp's and the drawable's on ParamAngleX.
+        // `keys` are the rotation's, the warp's and the drawable's on ParamAngleX,
+        // which a second drawable follows over its whole range.
         let model = |keys: [&[f32]; 3], a: f32, b: f32| {
             let mut ir: CubismIr = Moc3::parse(&crate::moc3::tests::Builder::new().build()).expect("fixture").into();
             ir.motions = vec![hold("A", "ParamAngleX", a), hold("B", "ParamAngleX", b), hold("C", "ParamAngleX", 20.0)];
@@ -2175,6 +2201,12 @@ mod tests {
                 ir.keyform_bindings.len() as u32 - 1
             };
             let bindings = keys.map(&mut keyed);
+            let always = keyed(&[-30.0, 30.0]);
+            ir.drawables.push(a2d_core::ir::cubism::Drawable {
+                parent_deformer: None,
+                keyform_binding: always,
+                ..ir.drawables[0].clone()
+            });
             ir.rotation_deformers[0].keyform_binding = bindings[0];
             ir.warp_deformers[0].keyform_binding = bindings[1];
             ir.drawables[0].keyform_binding = bindings[2];
@@ -2205,6 +2237,125 @@ mod tests {
         for (keys, a, b) in [(pieces, -30.0, 30.0), (pieces, 30.0, -20.0), (states, 0.0, 20.0), (states, 22.0, 28.0)] {
             let first = seen(&mut model(keys, a, b))[0];
             assert!((first - (a + (b - a) * 0.146_446_6)).abs() < 1e-3, "{a} to {b}: {first}");
+        }
+    }
+
+    /// A model whose first drawable shows for ParamAngleX from -10 to 10 only and
+    /// whose second always shows. Motion A holds the parameter before that
+    /// stretch, B after it. Gives its value a quarter and half way through the
+    /// fade from A to B.
+    fn fade_past_an_effect(change: impl FnOnce(&mut CubismIr)) -> [f32; 2] {
+        use a2d_core::ir::cubism::{Drawable, KeyformBinding, ParameterBinding};
+        let mut ir: CubismIr = Moc3::parse(&crate::moc3::tests::Builder::new().build()).expect("fixture").into();
+        ir.motions = vec![hold("A", "ParamAngleX", -30.0), hold("B", "ParamAngleX", 30.0)];
+        ir.parameter_bindings = vec![
+            ParameterBinding { parameter: 0, keys: vec![-10.0, 10.0] },
+            ParameterBinding { parameter: 0, keys: vec![-30.0, 30.0] },
+            ParameterBinding { parameter: 1, keys: vec![1.0, 1.2] },
+        ];
+        // The effect; nothing; all of ParamAngleX; the same, in sight only while
+        // ParamEyeLOpen is at least 1.
+        ir.keyform_bindings = [vec![0], vec![], vec![1], vec![1, 2]].map(|axes| KeyformBinding { axes }).to_vec();
+        ir.drawables.truncate(1);
+        ir.drawables[0].keyform_binding = 0;
+        ir.drawables.push(Drawable { keyform_binding: 1, ..ir.drawables[0].clone() });
+        ir.rotation_deformers[0].keyform_binding = 1;
+        ir.warp_deformers[0].keyform_binding = 1;
+        ir.glues.clear();
+        change(&mut ir);
+        let mut m = GenericCubismModel::load(ir, "test");
+        m.play_animation("A", PlayOptions::looping()).expect("known");
+        step(&mut m, 0.1);
+        m.play_animation("B", mix(1.0)).expect("known");
+        [0.25, 0.25].map(|s| {
+            step(&mut m, s);
+            value(&m, "ParamAngleX")
+        })
+    }
+
+    #[test]
+    fn a_crossfade_does_not_play_an_effect_that_neither_motion_shows() {
+        assert_eq!(fade_past_an_effect(|_| {}), [-30.0, 30.0]);
+        // Nor on the short way round a repeating parameter.
+        let repeating = fade_past_an_effect(|ir| {
+            ir.parameter_repeats = Some(vec![true, false]);
+            ir.motions[1] = hold("B", "ParamAngleX", 20.0);
+        });
+        assert_eq!(repeating, [-30.0, 20.0]);
+        // Nor where the parameter moves a warp above nothing but the effect.
+        let warped = fade_past_an_effect(|ir| {
+            ir.warp_deformers[0].keyform_binding = 2;
+            ir.drawables[1].parent_deformer = None;
+        });
+        assert_eq!(warped, [-30.0, 30.0]);
+    }
+
+    #[test]
+    fn a_crossfade_blends_a_parameter_whose_change_can_be_seen() {
+        use a2d_core::ir::cubism::{
+            BlendLimit, BlendShape, BlendTarget, DrawOrderGroup, DrawOrderObject, Glue, Physics, PhysicsGroup,
+            PhysicsInput,
+        };
+        /// ParamEyeLOpen in A, and in B before and after a tenth of a second.
+        fn eye(ir: &mut CubismIr, a: f32, b: [f32; 2]) {
+            ir.drawables[1].keyform_binding = 3;
+            ir.motions[0].curves.push(hold("", "ParamEyeLOpen", a).curves.remove(0));
+            let keys = vec![CurveKey { stepped: true, ..k(0.0, b[0], 0.0) }, k(0.1, b[1], 0.0), k(1.0, b[1], 0.0)];
+            let curve = MotionCurve { target: "ParamEyeLOpen".into(), keys, ..MotionCurve::default() };
+            ir.motions[1].curves.push(curve);
+        }
+        fn glue(ir: &mut CubismIr, mesh_a: u32, keyform_binding: u32) {
+            let glue = Glue { mesh_a, mesh_b: 1, keyform_binding, keyform_begin: 0, keyform_count: 0, pairs: vec![] };
+            ir.glues.push(glue);
+        }
+        fn group(ir: &mut CubismIr, binding: u32) {
+            let part = DrawOrderObject::Group { group: 1, binding, draw_orders: vec![500.0; 2] };
+            let objects = vec![DrawOrderObject::Drawable(0), DrawOrderObject::Drawable(1), part];
+            ir.draw_groups = vec![DrawOrderGroup { objects }, DrawOrderGroup::default()];
+        }
+        fn shape(ir: &mut CubismIr, target: BlendTarget, parameter: u32, limits: Vec<u32>) {
+            ir.blend_shapes.push(BlendShape { target, parameter, keys: vec![0.0, 1.0], keyform_begin: 0, limits });
+        }
+        type Change = fn(&mut CubismIr);
+        let cases: [(&str, Change); 18] = [
+            ("a drawable", |ir| ir.drawables[1].keyform_binding = 2),
+            ("one in sight before", |ir| eye(ir, 1.0, [0.0, 0.0])),
+            ("one in sight after", |ir| eye(ir, 0.0, [1.0, 1.0])),
+            ("one in sight at the start of what follows", |ir| eye(ir, 0.0, [1.0, 0.0])),
+            ("one that comes into sight a little later", |ir| eye(ir, 0.0, [0.0, 1.0])),
+            ("a rotation above one", |ir| ir.rotation_deformers[0].keyform_binding = 2),
+            ("a warp above one", |ir| ir.warp_deformers[0].keyform_binding = 2),
+            ("a mask of one", |ir| ir.drawables[1].masks = vec![0]),
+            ("a mesh glued to one", |ir| glue(ir, 0, 1)),
+            ("a glue", |ir| glue(ir, 1, 2)),
+            ("a part's draw order", |ir| group(ir, 2)),
+            ("a drawable's blend shape", |ir| shape(ir, BlendTarget::Drawable(1), 0, vec![])),
+            ("a warp's blend shape", |ir| shape(ir, BlendTarget::Warp(0), 0, vec![])),
+            ("a rotation's blend shape", |ir| shape(ir, BlendTarget::Rotation(0), 0, vec![])),
+            ("a glue's blend shape", |ir| {
+                glue(ir, 1, 1);
+                shape(ir, BlendTarget::Glue(0), 0, vec![]);
+            }),
+            ("a blend shape on a part's draw order", |ir| {
+                group(ir, 1);
+                shape(ir, BlendTarget::Group { group: 1, draw_orders: vec![0.0; 2] }, 0, vec![]);
+            }),
+            ("a blend shape's limit", |ir| {
+                ir.blend_limits.push(BlendLimit { parameter: 0, points: vec![(-30.0, 0.0), (30.0, 1.0)] });
+                shape(ir, BlendTarget::Drawable(1), 1, vec![0]);
+            }),
+            ("physics", |ir| {
+                let input = PhysicsInput { source: "ParamAngleX".into(), ..Default::default() };
+                let group = PhysicsGroup { inputs: vec![input], ..Default::default() };
+                ir.physics = Some(Physics { groups: vec![group], ..Default::default() });
+            }),
+        ];
+        for (what, change) in cases {
+            let [quarter, half] = fade_past_an_effect(change);
+            assert!(
+                (quarter - (-30.0 + 60.0 * 0.146_446_6)).abs() < 1e-3 && half.abs() < 1e-3,
+                "{what}: {quarter}, {half}"
+            );
         }
     }
 

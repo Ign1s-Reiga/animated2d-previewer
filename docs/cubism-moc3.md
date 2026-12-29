@@ -350,6 +350,24 @@ value changes over half way through the fade instead of blending. Pieces of a
 limb that hand over to each other still blend. That is this player's rule: the
 motions ask for a cut.
 
+A parameter also changes over half way where elements follow it but none in
+sight: neither when the fade begins, nor in the incoming motion half way through
+it. Such a parameter often plays an effect once from one end to the other and
+rests, unseen, at both; blending from one rest to the other would play all of it
+within the fade. The look at half way is there because many motions bring a part
+in a frame after their start, and its place would otherwise jump while it shows.
+Masks and glue partners of what shows, hit areas, and whatever moves physics or
+a part's draw order count as in sight. This is this player's rule too.
+
+It was measured on 7,200 crossfades of 0.2 seconds between the resting motion and
+every touch motion of 271 real models, both ways, against each motion alone. The
+area of parts that neither motion shows, summed over the frames, fell by a third.
+In all but two, no part that a motion shows at over a tenth opacity moves in one
+frame over twice as far as before, steps below a twentieth of the canvas height
+aside; in those two one parameter switches while another that shares the part
+still blends. In the eight cases traced, what still flashes hangs on a parameter
+that also moves something in sight, often the whole scene.
+
 **Keyform ordering is first-axis-fastest.** With axes `[A, B]`, keyform index is
 `i_A + i_B * len(A)`.
 
