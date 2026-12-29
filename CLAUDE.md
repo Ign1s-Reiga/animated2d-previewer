@@ -64,7 +64,7 @@ the areas its `model3.json` lists, or, when it lists none, infers them from draw
 (`TouchHead`, `touch_head`); import the model again to get them.
 
 Known gaps, all reported rather than silently ignored: the Spine 2.x and 4.2 binary layouts;
-for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration),
+for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the touch motions below, which blend over a quarter of a second of our choosing),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
 Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
 one layer (format 12); packages made before those formats must be imported again to get them. Both
@@ -95,6 +95,11 @@ without the section, and it is reported where the motions suggest a repeat the s
 ignored" rule is read as "the maximum is the minimum", which rests on one real scene, while the key still shapes the
 way there, which the artwork of 33 real models needs. Neither was compared with the official runtime.
 A loose folder's inferred look-at rig also tilts the head (format 18; import again to get it).
+Where a loose folder has several resting motions (`idle`, `idle1`, ...), its touch motions are taken to lead from the
+one whose pose they open on to the one whose pose they close on (format 19; import again to get it). A click then plays
+one that starts in the present pose and leaves the character where it ends; where none does, any other is played once and
+comes back. The idle timer goes out along such a motion and comes home to the picked animation. In a model with such
+motions, a pick that none leads out of has no idle variations. No file states this: it is inferred from the ends of the curves.
 
 **The 4.0/4.1 binary decoder has not been checked against a real export.** Its tests
 round-trip through the fixture writer, which proves the decoder and the writer agree with
@@ -322,7 +327,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 18,
+  "formatVersion": 19,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

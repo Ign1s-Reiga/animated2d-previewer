@@ -50,13 +50,24 @@ impl Rng {
     }
 }
 
+/// An animation that leads from one resting animation to another.
+#[derive(Debug, Clone)]
+struct Way {
+    name: String,
+    from: String,
+    to: String,
+}
+
 /// Picks idle animations for a resting character.
 #[derive(Debug, Clone)]
 pub struct IdleDirector {
     /// The animation played when nothing else is happening.
     default_idle: Option<String>,
     /// Occasional variations, played once before returning to the default.
+    /// Empty when there are `ways`.
     variations: Vec<String>,
+    /// The animations that lead from one resting animation to another.
+    ways: Vec<Way>,
     /// Seconds between variation attempts.
     pub interval: (f32, f32),
     elapsed: f32,
@@ -72,11 +83,29 @@ impl IdleDirector {
     /// Variations are only animations whose name contains `idle`, other than
     /// the default (`idle`, `idle_02`, `idle_blink`). A rig with no idle has
     /// none, and does not rotate through its other motions.
+    ///
+    /// Where animations lead from one resting animation to another
+    /// ([`a2d_core::Handover::starts_in`]), those take the variations' place:
+    /// the other idles are then resting poses of their own, which none of them
+    /// fits without the animation that leads there. A resting animation that
+    /// none leads out of has no variations then.
     pub fn from_animations(animations: &[AnimationInfo], seed: u64) -> Self {
         let default_idle = a2d_core::preferred_animation(animations).map(str::to_string);
+        let ways: Vec<Way> = animations
+            .iter()
+            .filter_map(|a| {
+                let then = a.then.as_ref()?;
+                let from = then.starts_in.clone()?;
+                (from != then.animation).then(|| Way { name: a.name.clone(), from, to: then.animation.clone() })
+            })
+            .collect();
         let mut variations: Vec<String> = animations
             .iter()
-            .filter(|a| a.name.to_ascii_lowercase().contains("idle") && Some(&a.name) != default_idle.as_ref())
+            .filter(|a| {
+                ways.is_empty()
+                    && a.name.to_ascii_lowercase().contains("idle")
+                    && Some(&a.name) != default_idle.as_ref()
+            })
             .map(|a| a.name.clone())
             .collect();
         variations.sort();
@@ -84,6 +113,7 @@ impl IdleDirector {
         let mut director = IdleDirector {
             default_idle,
             variations,
+            ways,
             interval: (8.0, 20.0),
             elapsed: 0.0,
             next_at: 0.0,
@@ -108,20 +138,35 @@ impl IdleDirector {
 
     /// Advances the idle timer. Returns a variation to play when one is due.
     ///
-    /// The caller is expected to play it once and then return to the animation
-    /// the user selected; this type only decides *what* and *when*.
-    pub fn update(&mut self, dt: f32) -> Option<String> {
-        if self.variations.is_empty() {
+    /// The character rests in `resting`, and `home` is where the user's choice
+    /// put it. The caller is expected to play a variation once and then return
+    /// to `resting`; one that leads to another resting animation leaves the
+    /// character there, and the next one due leads it home: by the animation
+    /// that does, or by `home` itself when none does. This type only decides
+    /// *what* and *when*.
+    pub fn update(&mut self, dt: f32, resting: Option<&str>, home: Option<&str>) -> Option<String> {
+        if self.variations.is_empty() && self.ways.is_empty() {
             return None;
         }
         self.elapsed += dt;
         if self.elapsed < self.next_at {
             return None;
         }
-        let pick = self.rng.below(self.variations.len());
-        let chosen = self.variations[pick].clone();
+        let away = resting != home;
+        let mut pool: Vec<&str> = self.variations.iter().map(String::as_str).collect();
+        pool.extend(
+            self.ways
+                .iter()
+                .filter(|w| Some(w.from.as_str()) == resting && (!away || Some(w.to.as_str()) == home))
+                .map(|w| w.name.as_str()),
+        );
+        if pool.is_empty() && away {
+            pool.extend(home);
+        }
+        let pick = self.rng.below(pool.len());
+        let chosen = pool.get(pick).map(|name| name.to_string());
         self.schedule_next();
-        Some(chosen)
+        chosen
     }
 
     /// Restarts the timer, e.g. after the user interacts with the character.
@@ -246,7 +291,7 @@ mod tests {
         d.interval = (5.0, 5.0);
         d.reset();
         for _ in 0..49 {
-            assert_eq!(d.update(0.1), None);
+            assert_eq!(d.update(0.1, None, None), None);
         }
     }
 
@@ -257,7 +302,7 @@ mod tests {
         d.reset();
         let mut fired = None;
         for _ in 0..20 {
-            if let Some(name) = d.update(0.1) {
+            if let Some(name) = d.update(0.1, None, None) {
                 fired = Some(name);
                 break;
             }
@@ -271,8 +316,28 @@ mod tests {
         d.interval = (0.1, 0.1);
         d.reset();
         for _ in 0..100 {
-            assert_eq!(d.update(1.0), None);
+            assert_eq!(d.update(1.0, None, None), None);
         }
+    }
+
+    #[test]
+    fn only_animations_that_lead_elsewhere_vary_beside_others_that_start_in_a_resting_one() {
+        let mut all = animations(&["idle", "idle1", "touch_head", "touch_1"]);
+        for (at, to) in [(2, "idle"), (3, "idle1")] {
+            let starts_in = Some("idle".to_string());
+            all[at].then = Some(a2d_core::Handover { animation: to.into(), at: 1.0, mix: 0.2, starts_in });
+        }
+        let mut d = IdleDirector::from_animations(&all, 1);
+        d.interval = (0.1, 0.1);
+        d.reset();
+        for _ in 0..20 {
+            assert_eq!(d.update(1.0, Some("idle"), Some("idle")).as_deref(), Some("touch_1"));
+            // Nothing leads out of this one, and it is where the user put it.
+            assert_eq!(d.update(1.0, Some("idle1"), Some("idle1")), None);
+        }
+        // Without one that leads elsewhere, the names decide as before.
+        all.pop();
+        assert_eq!(IdleDirector::from_animations(&all, 1).variations(), ["idle1"]);
     }
 
     #[test]
@@ -283,7 +348,7 @@ mod tests {
             d.reset();
             let mut picks = Vec::new();
             for _ in 0..300 {
-                if let Some(name) = d.update(0.1) {
+                if let Some(name) = d.update(0.1, None, None) {
                     picks.push(name);
                 }
             }

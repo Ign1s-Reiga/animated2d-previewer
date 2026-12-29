@@ -1452,6 +1452,25 @@ names.
   have `ParamAngleZ`. Packages made before this must be imported again (before
   format 18 for the tilt). Nothing was compared with the official
   runtime.
+- **Resting motions of a loose folder and the ways between them: inferred.** Of
+  271 real models, 114 have more than one resting motion (`idle`, `idle1`,
+  `idle2`, ...; 1,583 in all) and touch motions beside them. The numbered ones are
+  no variations of `idle`: at the median, 25 % of the parameters both key differ
+  between the end of `idle` and the start of a numbered one, by over a twentieth of
+  what the model's motions make them cover. The touch motions join them. Of 3,086
+  whose names start with `touch`, the median one opens within 0.6 % (counted the same
+  way) of some resting motion's first or last pose and closes within 2.5 % of some
+  resting motion's first; nine in ten open within 11.3 % and close within 21.8 %.
+  No file says so. The import takes a touch motion to start in the nearest resting
+  motion when at most 20 % of the parameters differ, and to lead to the nearest at
+  its end under the same limit, else back where it started. Physics outputs are left
+  out of the count. Viewed as steps, 1,841 lead from one resting motion to another,
+  and in 92 of the 114 models one leads out of `idle`. Playing them so, instead of
+  crossfading from `idle` to any of these motions and back, brought the largest
+  movement in one frame at a change of motion from 2.4 % to 0.2 % of the canvas
+  height at the median (31 models, 90 seconds each). Whether the source application
+  joins them the same way is not known; its rules are in its code, which was not
+  read.
 - **Eye blink of a loose folder: the motions' own.** The `EyeBlink` group of a
   `model3.json` names parameters, for two uses: a host may blink them by itself,
   and a motion's `EyeBlink` curve scales them. No blink is added here. The group

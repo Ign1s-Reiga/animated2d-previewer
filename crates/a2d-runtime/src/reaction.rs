@@ -29,7 +29,9 @@ fn has_word(name: &str, phrase: &str) -> bool {
 
 /// The animations a click may play, from the first non-empty priority tier.
 ///
-/// `standing` (the resting animation) is never a candidate. Tiers:
+/// `standing` (the resting animation) is never a candidate. Where animations
+/// start in it (`Handover::starts_in`), one that starts in another resting
+/// animation is none either. Tiers:
 ///
 /// 1. with `hit` given: animations whose name has the hit area's name as a
 ///    whole word (see [`has_word`]);
@@ -46,8 +48,11 @@ fn has_word(name: &str, phrase: &str) -> bool {
 /// a dedicated motion still gets a reaction. Candidates keep the order of
 /// `animations`.
 pub fn reaction_candidates<'a>(hit: Option<&str>, animations: &'a [AnimationInfo], standing: &str) -> Vec<&'a str> {
+    let start = |a: &'a AnimationInfo| a.then.as_ref().and_then(|t| t.starts_in.as_deref());
+    let any_fits = animations.iter().any(|a| start(a) == Some(standing));
+    let fits = |a: &'a AnimationInfo| !any_fits || start(a).is_none_or(|s| s == standing);
     let pick = |keep: &dyn Fn(&AnimationInfo) -> bool| -> Vec<&'a str> {
-        animations.iter().filter(|a| a.name != standing && keep(a)).map(|a| a.name.as_str()).collect()
+        animations.iter().filter(|a| a.name != standing && fits(a) && keep(a)).map(|a| a.name.as_str()).collect()
     };
     if let Some(h) = hit {
         let by_hit = pick(&|a| has_word(&a.name, h));
@@ -95,7 +100,7 @@ mod tests {
         AnimationInfo {
             name: name.into(),
             duration: 1.0,
-            then: Some(Handover { animation: "stand".into(), at: 0.8, mix: 0.2 }),
+            then: Some(Handover { animation: "stand".into(), at: 0.8, mix: 0.2, starts_in: None }),
         }
     }
 
@@ -111,6 +116,22 @@ mod tests {
         assert_eq!(reaction_candidates(None, &a, "Stand"), vec!["Hitaction_1", "Hitaction_2"]);
         // Such a rig's areas may be named for something else.
         assert_eq!(reaction_candidates(Some("head_audio"), &a, "Stand"), vec!["Hitaction_1", "Hitaction_2"]);
+    }
+
+    #[test]
+    fn an_animation_that_starts_in_another_resting_one_is_no_candidate() {
+        let way = |name: &str, from: &str, to: &str| {
+            let then = Handover { animation: to.into(), at: 1.0, mix: 0.2, starts_in: Some(from.into()) };
+            AnimationInfo { then: Some(then), ..plain(name) }
+        };
+        let a =
+            [plain("idle"), plain("idle1"), way("touch_idle1", "idle", "idle1"), way("touch_idle2", "idle1", "idle")];
+        assert_eq!(reaction_candidates(None, &a, "idle"), vec!["touch_idle1"]);
+        assert_eq!(reaction_candidates(None, &a, "idle1"), vec!["touch_idle2"]);
+        // The area clicked names one that does not fit here, so the next tier answers.
+        assert_eq!(reaction_candidates(Some("touch_idle1"), &a, "idle1"), vec!["touch_idle2"]);
+        // Nothing starts in this one: any reaction beats none.
+        assert_eq!(reaction_candidates(None, &a, "login"), vec!["touch_idle1", "touch_idle2"]);
     }
 
     #[test]

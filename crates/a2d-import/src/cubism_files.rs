@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use a2d_core::ir::cubism::{
-    CubismIr, HitArea, HitPrecision, LookAxis, LookBlend, LookParameter, LookRig, Motion, Physics,
+    CubismIr, HitArea, HitPrecision, LookAxis, LookBlend, LookParameter, LookRig, Motion, MotionHandover, Parameter,
+    Physics,
 };
-use a2d_core::{DecodeError, Degradation, LoadReport};
+use a2d_core::{DecodeError, Degradation, Handover, LoadReport};
 use a2d_cubism::model3::{Model3, MotionRef};
-use a2d_cubism::CubismEval;
+use a2d_cubism::{sample, CubismEval};
 use a2d_pack::manifest::TextureEntry;
 use a2d_pack::package::TextureFile;
 use a2d_pack::Package;
@@ -40,6 +41,16 @@ const LOOK: [(&str, LookAxis, f32); 6] = [
 ];
 /// Smoothing time of the look, in seconds: what every rig found in a Unity bundle states.
 const LOOK_DAMPING: f32 = 0.15;
+/// How the name of a drawable or a motion for a touch starts, in lower case.
+const TOUCH: [&str; 3] = ["touch", "tap", "click"];
+/// The share of parameters that may differ where a touch motion and a resting
+/// one meet. Over the 3,086 touch motions of 114 real models the median is under
+/// 1 % where one opens and 2.5 % where it closes; 98 % open and 89 % close
+/// within the limit. A numbered resting motion is typically 25 % apart from `idle`.
+const WAY_MISFIT: f32 = 0.2;
+/// Seconds a touch motion blends into the resting one that follows it. Our own
+/// choice: the files state no fade.
+const WAY_MIX: f32 = 0.25;
 
 /// What an import found.
 #[derive(Debug, Clone)]
@@ -270,6 +281,7 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     }
     model.look = standard_look(&model, report);
     let physics = listed.physics.as_deref().and_then(|file| physics(dir, file, report));
+    model.handovers = resting_ways(&model.motions, &model.parameters, physics.as_ref(), report);
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
     let name = match file_name.len().checked_sub(MODEL3_SUFFIX.len()) {
@@ -366,7 +378,7 @@ fn named_hit_areas(drawable_ids: &[String], motions: &[Motion], report: &mut Loa
     for (index, id) in drawable_ids.iter().enumerate() {
         let key = key(id);
         // The prefix keeps a visible mesh such as `Effect` from being the only clickable spot.
-        if !["touch", "tap", "click"].iter().any(|word| key.starts_with(word)) {
+        if !TOUCH.iter().any(|word| key.starts_with(word)) {
             continue;
         }
         let motion = names.get(id).or_else(|| names.get(&key)).copied();
@@ -541,6 +553,117 @@ fn motions(
     (motions, default)
 }
 
+/// The touch motions that lead from one resting motion to another.
+///
+/// Some models have several resting motions, `idle`, `idle1`, `idle2`, each a
+/// pose of its own, and touch motions that open on the pose of one and close on
+/// the pose of another. No file of a loose folder says which leads where: the
+/// source application knows it. So the ends of the curves are compared. A touch
+/// motion starts in the resting motion nearest to its opening pose, when at most
+/// [`WAY_MISFIT`] of the parameters both key are off by over a twentieth of what
+/// the motions make them cover, and leads to the one nearest to its closing pose
+/// by the same measure, or back where it started when none is near enough.
+/// Between equally near ones the first by name is taken. What physics moves is
+/// left out, since it does not follow the curves.
+fn resting_ways(
+    motions: &[Motion],
+    parameters: &[Parameter],
+    physics: Option<&Physics>,
+    report: &mut LoadReport,
+) -> Vec<MotionHandover> {
+    let numbered = |rest: &str| rest.bytes().all(|b| b.is_ascii_digit());
+    let rests: Vec<usize> = (0..motions.len())
+        .filter(|&i| motions[i].name.to_ascii_lowercase().strip_prefix("idle").is_some_and(numbered))
+        .collect();
+    if rests.len() < 2 {
+        return Vec::new();
+    }
+    let simulated: BTreeSet<&str> =
+        physics.iter().flat_map(|p| &p.groups).flat_map(|g| &g.outputs).map(|o| o.destination.as_str()).collect();
+    // The place of each parameter in the lists below, and the values the motions give it.
+    let mut covered: HashMap<&str, (usize, f32, f32)> = parameters
+        .iter()
+        .map(|p| p.id.as_str())
+        .filter(|id| !simulated.contains(id))
+        .enumerate()
+        .map(|(place, id)| (id, (place, f32::INFINITY, f32::NEG_INFINITY)))
+        .collect();
+    for curve in motions.iter().flat_map(|m| &m.curves) {
+        if let Some((_, low, high)) = covered.get_mut(curve.target.as_str()) {
+            for key in &curve.keys {
+                (*low, *high) = (low.min(key.value), high.max(key.value));
+            }
+        }
+    }
+    // Each motion's first and last values, as shares of those ranges.
+    type Ends = (f32, f32);
+    type Pick = fn(Ends) -> f32;
+    let ends: Vec<Vec<Option<Ends>>> = motions
+        .iter()
+        .map(|motion| {
+            let mut ends = vec![None; parameters.len()];
+            for curve in &motion.curves {
+                let Some(&(place, low, high)) = covered.get(curve.target.as_str()) else { continue };
+                if high - low > 1e-6 {
+                    let at = |time| Some(sample(&curve.keys, time)? / (high - low));
+                    ends[place] = at(0.0).zip(at(motion.duration));
+                }
+            }
+            ends
+        })
+        .collect();
+    let (first, last): (Pick, Pick) = (|e| e.0, |e| e.1);
+    // The share of the parameters both motions key that are apart between an end of each.
+    let misfit = |a: usize, end_a: Pick, b: usize, end_b: Pick| {
+        let (mut shared, mut apart) = (0u32, 0u32);
+        for (a, b) in ends[a].iter().zip(&ends[b]).filter_map(|(a, b)| a.zip(*b)) {
+            shared += 1;
+            apart += u32::from((end_a(a) - end_b(b)).abs() > 0.05);
+        }
+        if shared == 0 {
+            1.0
+        } else {
+            apart as f32 / shared as f32
+        }
+    };
+    let nearest = |misfit: &dyn Fn(usize) -> f32| {
+        let (fit, rest) = rests.iter().map(|&r| (misfit(r), r)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        (fit <= WAY_MISFIT).then_some(&motions[rest])
+    };
+    let touches: Vec<usize> = (0..motions.len())
+        .filter(|&i| TOUCH.iter().any(|word| motions[i].name.to_ascii_lowercase().starts_with(word)))
+        .collect();
+    let ways: Vec<MotionHandover> = touches
+        .iter()
+        .filter_map(|&touch| {
+            // A resting motion may start or end on the pose that leads out of it.
+            let start = nearest(&|rest| misfit(rest, first, touch, first).min(misfit(rest, last, touch, first)))?;
+            let end = nearest(&|rest| misfit(rest, first, touch, last)).unwrap_or(start);
+            let motion = &motions[touch];
+            Some(MotionHandover {
+                from: motion.name.clone(),
+                handover: Handover {
+                    animation: end.name.clone(),
+                    at: motion.duration,
+                    mix: WAY_MIX,
+                    starts_in: Some(start.name.clone()),
+                },
+            })
+        })
+        .collect();
+    if !ways.is_empty() {
+        let on = ways.iter().filter(|w| w.handover.starts_in.as_ref() != Some(&w.handover.animation)).count();
+        report.info(format!(
+            "{} of {} touch motions open on the pose of one of the {} resting motions and are taken to start there; \
+             {on} of them close on another's and are taken to lead there: no file of the folder says so",
+            ways.len(),
+            touches.len(),
+            rests.len()
+        ));
+    }
+    ways
+}
+
 /// Says that motions go by file name, when a group name is more than that.
 fn note_group_names(listed: &[MotionRef], report: &mut LoadReport) {
     let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -575,7 +698,9 @@ fn physics(dir: &Path, file: &str, report: &mut LoadReport) -> Option<Physics> {
 mod tests {
     use super::*;
     use crate::games::{guess_importer, Importer};
-    use a2d_core::ir::cubism::{Canvas, Drawable, KeyformBinding, Parameter, ParameterBinding};
+    use a2d_core::ir::cubism::{
+        Canvas, CurveKey, Drawable, KeyformBinding, MotionCurve, ParameterBinding, PhysicsGroup, PhysicsOutput,
+    };
     use a2d_core::AnimatedModel;
     use a2d_cubism::moc3::testing::Builder;
     use a2d_cubism::GenericCubismModel;
@@ -1065,6 +1190,116 @@ mod tests {
         let (areas, report) = infer(&["Effect", "TouchHead"], &["effect", "touch_head_2"]);
         assert!(areas.is_empty());
         assert!(!report.contains("hit areas inferred"), "{report}");
+    }
+
+    /// A motion over parameters `P0`, `P1`, ..., each from its first value to its last.
+    fn motion(name: &str, ends: &[(f32, f32)]) -> Motion {
+        let curves = ends.iter().enumerate().map(|(i, &(first, last))| MotionCurve {
+            target: format!("P{i}"),
+            keys: [(0.0, first), (2.0, last)]
+                .map(|(time, value)| CurveKey { time, value, ..Default::default() })
+                .into(),
+            ..Default::default()
+        });
+        Motion {
+            name: name.into(),
+            duration: 2.0,
+            loop_gap: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            curves: curves.collect(),
+            part_curves: vec![],
+        }
+    }
+
+    #[test]
+    fn a_touch_motion_leads_from_the_resting_motion_it_opens_on_to_the_one_it_closes_on() {
+        let still = |v: f32| (v, v);
+        let motions = [
+            motion("idle", &[still(0.0), still(0.0)]),
+            motion("idle1", &[still(10.0), still(0.0)]),
+            // Ends on another pose than it starts on: `touch_idle3` opens there.
+            motion("idle2", &[(10.0, 5.0), still(1.0)]),
+            motion("touch_drag1", &[still(10.2), still(0.0)]),
+            motion("touch_idle1", &[(0.0, 9.8), still(0.0)]),
+            motion("touch_idle2", &[(10.0, 10.0), (0.0, 1.0)]),
+            motion("touch_idle3", &[(5.0, 0.0), (1.0, 0.0)]),
+            // Opens on `idle` and closes on no resting pose.
+            motion("touch_head", &[(0.0, 0.0), (0.0, 0.5)]),
+            // Opens on none.
+            motion("touch_body", &[(5.0, 0.0), (0.0, 0.0)]),
+            motion("login", &[(0.0, 10.0), still(0.0)]),
+        ];
+        let ways = |motions: &[Motion], parameters: usize, physics: Option<&Physics>| -> Vec<String> {
+            let parameters: Vec<Parameter> = (0..parameters)
+                .map(|i| Parameter { id: format!("P{i}"), minimum: 0.0, maximum: 1.0, default: 0.0 })
+                .collect();
+            let ways = resting_ways(motions, &parameters, physics, &mut LoadReport::new());
+            assert!(ways.iter().all(|w| (w.handover.at, w.handover.mix) == (2.0, WAY_MIX)));
+            let way = |w: &MotionHandover| {
+                format!("{}: {} to {}", w.from, w.handover.starts_in.as_deref().unwrap(), w.handover.animation)
+            };
+            ways.iter().map(way).collect()
+        };
+        let expected = [
+            "touch_drag1: idle1 to idle1",
+            "touch_idle1: idle to idle1",
+            "touch_idle2: idle1 to idle2",
+            "touch_idle3: idle2 to idle",
+            "touch_head: idle to idle",
+        ];
+        assert_eq!(ways(&motions, 2, None), expected);
+
+        // What physics moves says nothing about the pose.
+        let outputs = vec![PhysicsOutput { destination: "P1".into(), ..Default::default() }];
+        let swayed = Physics { groups: vec![PhysicsGroup { outputs, ..Default::default() }], ..Default::default() };
+        assert!(ways(&motions, 2, Some(&swayed)).contains(&"touch_idle2: idle1 to idle1".to_string()));
+        // Nor does what the model does not have.
+        assert!(ways(&motions, 1, None).contains(&"touch_idle2: idle1 to idle1".to_string()));
+
+        // One resting motion has nowhere to lead.
+        let one: Vec<Motion> = motions.iter().filter(|m| !m.name.starts_with("idle1")).cloned().collect();
+        let none: Vec<Motion> = one.iter().filter(|m| m.name != "idle2").cloned().collect();
+        assert_eq!(ways(&none, 2, None), Vec::<String>::new());
+
+        // The nearest is taken, not the first one near enough: two or three of ten apart.
+        let apart = |n: usize| -> Vec<_> { (0..10).map(|i| still(if i < n { 1.0 } else { 0.0 })).collect() };
+        let motions = [
+            motion("idle", &apart(0)),
+            motion("idle1", &apart(2)),
+            motion("touch_a", &apart(2)),
+            motion("touch_b", &apart(5)),
+            motion("touch_c", &apart(4)),
+            motion("login", &apart(10)),
+        ];
+        assert_eq!(ways(&motions, 10, None), ["touch_a: idle1 to idle1", "touch_c: idle1 to idle1"]);
+    }
+
+    #[test]
+    fn a_folder_with_two_resting_motions_says_where_its_touch_motions_lead() {
+        let folder = Folder::complete("ways");
+        // The eye is what the physics rig moves.
+        let ends = |angle: &str, simulated: u8| {
+            format!(
+                r#"{{"Version":3,"Meta":{{"Duration":2}},"Curves":[
+                    {{"Target":"Parameter","Id":"ParamAngleX","Segments":[{angle}]}},
+                    {{"Target":"Parameter","Id":"ParamEyeLOpen","Segments":[0,{simulated},0,2,{simulated}]}}]}}"#
+            )
+        };
+        folder.write("idle.motion3.json", ends("0,0,0,2,0", 0));
+        folder.write("idle1.motion3.json", ends("0,10,0,2,10", 0));
+        // Its first segment holds the next key's value, so it opens on 0, not on 7.
+        folder.write("touch_1.motion3.json", ends("0,7,3,1,0,0,2,10", 1));
+        folder.write(
+            "hero.model3.json",
+            r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Physics":"m.physics3.json","Motions":{"":[
+                {"File":"idle.motion3.json"},{"File":"idle1.motion3.json"},{"File":"touch_1.motion3.json"}]}}}"#,
+        );
+        let (found, report) = folder.import();
+        let ir = found.package.model.as_cubism().expect("cubism");
+        let handover = Handover { animation: "idle1".into(), at: 2.0, mix: WAY_MIX, starts_in: Some("idle".into()) };
+        assert_eq!(ir.handovers, [MotionHandover { from: "touch_1".into(), handover }]);
+        assert!(report.contains("1 of 1 touch motions open on the pose of one of the 2 resting motions"), "{report}");
     }
 
     #[test]

@@ -104,6 +104,11 @@
 //!   layout is that of version 17. An older package cannot say whether its
 //!   source would have had such a tilt, so `validate` does not note it.
 //!
+//! * Version 19: appends `starts_in: opt str` per handover, in handover order,
+//!   so a version 18 body is a prefix of a version 19 one. It must name a motion
+//!   of the model. An older package cannot say whether its source would have had
+//!   such motions, so `validate` does not note it.
+//!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
@@ -228,6 +233,10 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     for d in &ir.warp_deformers {
         w.bool(d.split_cells);
     }
+    // Added in format version 19: one per handover, in handover order.
+    for h in &ir.handovers {
+        w.opt_str(h.handover.starts_in.as_deref());
+    }
     Ok(())
 }
 
@@ -304,7 +313,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         ir.handovers = r.seq("motion handover", 16, |r| {
             Ok(MotionHandover {
                 from: r.str()?,
-                handover: Handover { animation: r.str()?, at: r.f32()?, mix: r.f32()? },
+                handover: Handover { animation: r.str()?, at: r.f32()?, mix: r.f32()?, starts_in: None },
             })
         })?;
     }
@@ -355,6 +364,11 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     if version >= 17 {
         for d in &mut ir.warp_deformers {
             d.split_cells = read_flag(r, "warp split")?;
+        }
+    }
+    if version >= 19 {
+        for h in &mut ir.handovers {
+            h.handover.starts_in = r.opt_str()?;
         }
     }
     validate_references(&ir)?;
@@ -446,6 +460,12 @@ fn validate_handovers(ir: &CubismIr) -> Result<(), DecodeError> {
             return Err(DecodeError::corrupt(format!(
                 "handover from {:?} goes to {:?}, which names no motion in the model",
                 h.from, h.handover.animation
+            )));
+        }
+        if let Some(start) = h.handover.starts_in.as_ref().filter(|s| motion(s).is_none()) {
+            return Err(DecodeError::corrupt(format!(
+                "handover from {:?} starts in {start:?}, which names no motion in the model",
+                h.from
             )));
         }
         if ir.handovers[..i].iter().any(|earlier| earlier.from == h.from) {
@@ -2008,13 +2028,13 @@ mod tests {
     /// five empty sequences.
     const V16_TAIL: [u8; 20] = [0; 20];
 
-    /// What versions 16 and 17 add after a model with no blend shapes, no
-    /// colours and no split warps.
+    /// What versions 16, 17 and 19 add after a model with no blend shapes, no
+    /// colours, no split warps and no handover that says where it starts.
     fn after_v15(ir: &CubismIr) -> Vec<u8> {
-        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len()]].concat()
+        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len() + ir.handovers.len()]].concat()
     }
 
-    /// Removes the version 17 and 16 tails, then the version 15 tail of a model
+    /// Removes the version 19, 17 and 16 tails, then the version 15 tail of a model
     /// with no loop gaps.
     fn strip_v15(bytes: &mut Vec<u8>, ir: &CubismIr) {
         assert!(bytes.ends_with(&after_v15(ir)), "the later tails of a model with none");
@@ -3285,6 +3305,9 @@ mod tests {
                 for d in &ir.warp_deformers {
                     w.bool(d.split_cells);
                 }
+                for h in &ir.handovers {
+                    w.opt_str(h.handover.starts_in.as_deref());
+                }
                 w.into_bytes()
             };
             let mut bytes = encode(&good);
@@ -3314,6 +3337,46 @@ mod tests {
         assert!(!notes("something else", 15).contains("predates stored blend shapes"));
     }
 
+    // ---- Version 19: where a handover starts ----
+
+    #[test]
+    fn where_a_handover_starts_round_trips_and_a_version_18_model_reads_without_it() {
+        let mut ir = with_handovers();
+        ir.handovers[0].handover.starts_in = Some("Idle".into());
+        let first = encode(&ir);
+        let PackageModel::Cubism(back) = Package::decode_model(&first).expect("should decode") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, ir);
+        assert_eq!(encode(&back), first);
+
+        // A version 18 writer stopped before the marker of the one handover.
+        let mut old = encode(&with_handovers());
+        assert_eq!(old.pop(), Some(0));
+        old[4..8].copy_from_slice(&18u32.to_le_bytes());
+        let PackageModel::Cubism(back) = Package::decode_model(&old).expect("v18 must still load") else {
+            panic!("a Cubism package must decode as one")
+        };
+        assert_eq!(back, with_handovers());
+    }
+
+    #[test]
+    fn a_handover_that_starts_in_no_motion_is_refused_by_the_writer_and_the_reader_alike() {
+        let refused = |result: Result<(), DecodeError>| {
+            let err = result.expect_err("no motion of that name").to_string();
+            assert!(err.contains("starts in \"Runs\", which names no motion"), "{err}");
+        };
+        let mut ir = with_handovers();
+        ir.handovers[0].handover.starts_in = Some("Idle".into());
+        let mut bytes = encode(&ir);
+        let at = bytes.len() - 4;
+        assert_eq!(&bytes[at..], b"Idle");
+        bytes[at..].copy_from_slice(b"Runs");
+        refused(Package::decode_model(&bytes).map(|_| ()));
+        ir.handovers[0].handover.starts_in = Some("Runs".into());
+        refused(Package::from_cubism(ir, "test", "x").encode_model().map(|_| ()));
+    }
+
     // ---- Version 17: split warp cells ----
 
     #[test]
@@ -3325,8 +3388,8 @@ mod tests {
             panic!("a Cubism package must decode as one")
         };
         assert_eq!(ir, with_blend_shapes());
-        // The current writer adds only one flag per warp.
-        let flags = vec![0; ir.warp_deformers.len()];
+        // The current writer adds only one flag per warp and one marker per handover.
+        let flags = vec![0; ir.warp_deformers.len() + ir.handovers.len()];
         assert!(!flags.is_empty());
         assert_eq!(&encode(&ir)[8..], [&bytes[8..], &flags[..]].concat());
         let mut relabelled = bytes.to_vec();

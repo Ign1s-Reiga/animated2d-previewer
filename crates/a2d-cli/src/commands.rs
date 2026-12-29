@@ -1342,8 +1342,12 @@ fn print_default_and_handovers(
     for h in handovers {
         writeln!(
             out,
-            "    {} -> {}  at {:.3} s, mix {:.3} s",
-            h.from, h.handover.animation, h.handover.at, h.handover.mix
+            "    {} -> {}  at {:.3} s, mix {:.3} s{}",
+            h.from,
+            h.handover.animation,
+            h.handover.at,
+            h.handover.mix,
+            h.handover.starts_in.as_ref().map(|start| format!(", starts in {start}")).unwrap_or_default()
         )?;
     }
     Ok(())

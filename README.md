@@ -56,7 +56,8 @@ Spine と Cubism の両方をインポートし、同じ透過デスクトップ
 - Cubism: 表情、ポーズ、モデル単位のカーブ（不透明度・まばたき。リップシンクは
   `.model3.json` のフォルダでは反映し、AssetBundle では未対応）、作者が設定したモーションのフェード
   時間（クロスフェードはビューアの既定時間を使います。AnimatorController の遷移で既定
-  モーションへ戻る場合だけは元の時間を使います）。
+  モーションへ戻る場合だけは元の時間を使い、`.model3.json` のフォルダで待機ポーズの間を
+  つなぐタッチモーションは 0.25 秒でつなぎます）。
 
 いずれも黙って捨てず、読み込み時に報告します。
 
@@ -220,7 +221,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 18,
+  "formatVersion": 19,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

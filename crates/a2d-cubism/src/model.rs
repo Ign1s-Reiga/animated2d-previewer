@@ -953,7 +953,7 @@ mod tests {
         let mut ir = m.moc().clone();
         ir.handovers.push(a2d_core::ir::cubism::MotionHandover {
             from: "a".into(),
-            handover: a2d_core::Handover { animation: "b".into(), at: 1.0, mix: 0.25 },
+            handover: a2d_core::Handover { animation: "b".into(), at: 1.0, mix: 0.25, starts_in: None },
         });
         let m = GenericCubismModel::load(ir, "test");
         let mut report = a2d_core::LoadReport::new();
@@ -1299,7 +1299,7 @@ mod tests {
     fn handover(from: &str, to: &str, at: f32, mix: f32) -> a2d_core::ir::cubism::MotionHandover {
         a2d_core::ir::cubism::MotionHandover {
             from: from.into(),
-            handover: a2d_core::Handover { animation: to.into(), at, mix },
+            handover: a2d_core::Handover { animation: to.into(), at, mix, starts_in: None },
         }
     }
 
@@ -1401,7 +1401,7 @@ mod tests {
             vec![handover("A", "B", 0.75, 0.25)],
         );
         let a = &m.animations()[0];
-        assert_eq!(a.then, Some(a2d_core::Handover { animation: "B".into(), at: 0.75, mix: 0.25 }));
+        assert_eq!(a.then, Some(a2d_core::Handover { animation: "B".into(), at: 0.75, mix: 0.25, starts_in: None }));
         assert_eq!(m.animations()[1].then, None);
     }
 
