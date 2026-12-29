@@ -79,7 +79,8 @@ decoded and applied (format 16; import again to get them). Checked by loading 27
 on some, not against the official runtime; that parent and child colours multiply and screen is an assumption.
 A deformer or drawable shows only while every parameter it follows is within its own keys, and a hidden
 deformer hides what is below it. A crossfade blends a parameter except between separate states (something
-shows only at each end and nothing that changes shows somewhere on the way), where it changes over half way.
+shows only at each end and nothing that changes shows somewhere on the way), or where elements follow it but
+none in sight, where it changes over half way.
 The first rule comes from Live2D's editor manual and the models' structure, the second is this player's own.
 Warps use the older (3.2) conversion, each grid cell split into two flat triangles, in files without MOC3
 section 101 and where a warp's flag there is 0 (format 17; import again to get it). Points outside a warp's

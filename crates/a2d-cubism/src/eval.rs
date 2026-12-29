@@ -374,6 +374,75 @@ pub(crate) fn separate_states(stretches: &[(f32, f32)], a: f32, b: f32) -> bool 
     false
 }
 
+/// Per parameter, whether elements follow it but none that is in sight in any of
+/// `poses`, each given by its drawable opacities, so that nobody can see it
+/// change. What [`EvalInternals::read_drawables`] needs counts as in sight: also
+/// the masks and glue partners of what shows, and every hit area. So does
+/// whatever moves a physics chain or a part's draw order.
+pub(crate) fn unseen_parameters(ir: &CubismIr, poses: &[&[f32]]) -> Vec<bool> {
+    // Per slot: followed by nothing, by unseen elements only, or by a seen one.
+    fn mark(slots: &mut [Option<bool>], at: u32, seen: bool) {
+        if let Some(slot) = slots.get_mut(at as usize) {
+            *slot = Some(seen || *slot == Some(true));
+        }
+    }
+    let read: Vec<Vec<bool>> = poses.iter().map(|opacities| ir.read_drawables(opacities)).collect();
+    let read = |i: usize| read.iter().any(|read| read.get(i) != Some(&false));
+    let (mut warps, mut rotations) = (vec![false; ir.warp_deformers.len()], vec![false; ir.rotation_deformers.len()]);
+    for (_, d) in ir.drawables.iter().enumerate().filter(|(i, _)| read(*i)) {
+        let mut at = d.parent_deformer;
+        while let Some(deformer) = at.and_then(|i| ir.deformers.get(i as usize)) {
+            let slot = match deformer.kind {
+                DeformerKind::Warp(k) => warps.get_mut(k as usize),
+                DeformerKind::Rotation(k) => rotations.get_mut(k as usize),
+            };
+            // One already marked has its ancestors marked too.
+            let Some(slot) = slot.filter(|seen| !**seen) else { break };
+            *slot = true;
+            at = deformer.parent;
+        }
+    }
+
+    // Bindings first: many elements can share one with a great many axes.
+    let mut bindings = vec![None; ir.keyform_bindings.len()];
+    ir.drawables.iter().enumerate().for_each(|(i, d)| mark(&mut bindings, d.keyform_binding, read(i)));
+    ir.warp_deformers.iter().zip(&warps).for_each(|(w, seen)| mark(&mut bindings, w.keyform_binding, *seen));
+    ir.rotation_deformers.iter().zip(&rotations).for_each(|(r, seen)| mark(&mut bindings, r.keyform_binding, *seen));
+    ir.glues.iter().for_each(|g| mark(&mut bindings, g.keyform_binding, read(g.mesh_a as usize)));
+    for object in ir.draw_groups.iter().flat_map(|g| &g.objects) {
+        if let DrawOrderObject::Group { binding, .. } = object {
+            mark(&mut bindings, *binding, true);
+        }
+    }
+
+    let mut parameters = vec![None; ir.parameters.len()];
+    for (binding, seen) in ir.keyform_bindings.iter().zip(bindings) {
+        let Some(seen) = seen else { continue };
+        for axis in binding.axes.iter().filter_map(|a| ir.parameter_bindings.get(*a as usize)) {
+            mark(&mut parameters, axis.parameter, seen);
+        }
+    }
+    for shape in &ir.blend_shapes {
+        let seen = match shape.target {
+            BlendTarget::Warp(k) => warps.get(k as usize) == Some(&true),
+            BlendTarget::Rotation(k) => rotations.get(k as usize) == Some(&true),
+            BlendTarget::Drawable(k) => read(k as usize),
+            BlendTarget::Glue(k) => ir.glues.get(k as usize).is_some_and(|g| read(g.mesh_a as usize)),
+            BlendTarget::Group { .. } => true,
+        };
+        mark(&mut parameters, shape.parameter, seen);
+        for limit in shape.limits.iter().filter_map(|l| ir.blend_limits.get(*l as usize)) {
+            mark(&mut parameters, limit.parameter, seen);
+        }
+    }
+    for input in ir.physics.iter().flat_map(|p| &p.groups).flat_map(|g| &g.inputs) {
+        if let Some(at) = ir.parameters.iter().position(|p| p.id == input.source) {
+            mark(&mut parameters, at as u32, true);
+        }
+    }
+    parameters.iter().map(|p| *p == Some(false)).collect()
+}
+
 /// Where one parameter's value falls among a binding's keys.
 #[derive(Debug, Clone, Copy)]
 struct AxisPosition {
