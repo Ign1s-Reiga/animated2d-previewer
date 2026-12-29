@@ -3519,8 +3519,9 @@ mod pose_shown_tests {
     /// Eight triangles, three keyforms each that rise with `P`, all hidden but
     /// `VISIBLE` and (later in the sweep) `FADING`. `VISIBLE` is clipped by
     /// `MASK`, which is glued to `BY_MASK`, and glued to `NEAR`, itself first
-    /// glued to `FAR`. `AREA` is a hit area under a warp faded to nothing. Blend
-    /// shapes on `B` move `VISIBLE`, `MASK` and `UNUSED`.
+    /// glued to `FAR`. `AREA` is a hit area under a warp faded to nothing, itself
+    /// under one listed after it. Blend shapes on `B` move `VISIBLE`, `MASK` and
+    /// `UNUSED`.
     fn scene() -> CubismIr {
         let mut positions = Vec::new();
         let mut offsets = Vec::new();
@@ -3529,23 +3530,28 @@ mod pose_shown_tests {
             positions.extend(points.iter().flat_map(|(x, y)| [*x, *y]));
             at
         };
-        let grid = put(&[(40.0, 0.0), (50.0, 0.0), (40.0, 10.0), (50.0, 10.0)]);
+        let grid = put(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]);
+        let root = put(&[(40.0, 0.0), (50.0, 0.0), (40.0, 10.0), (50.0, 10.0)]);
+        let warp = |id: &str, keyform_begin| WarpDeformer {
+            id: id.into(),
+            divisions: (1, 1),
+            split_cells: false,
+            point_count: 4,
+            keyform_begin,
+            keyform_count: 1,
+            keyform_binding: 0,
+        };
         let parameter = |id: &str| Parameter { id: id.into(), minimum: 0.0, maximum: 1.0, default: 0.0 };
         let mut ir = CubismIr {
             parameters: vec![parameter("P"), parameter("B")],
             parameter_bindings: vec![ParameterBinding { parameter: 0, keys: vec![0.0, 0.5, 1.0] }],
             keyform_bindings: vec![KeyformBinding { axes: vec![] }, KeyformBinding { axes: vec![0] }],
-            warp_deformers: vec![WarpDeformer {
-                id: "warp".into(),
-                divisions: (1, 1),
-                split_cells: false,
-                point_count: 4,
-                keyform_begin: 0,
-                keyform_count: 1,
-                keyform_binding: 0,
-            }],
-            warp_keyform_opacities: vec![0.0],
-            deformers: vec![Deformer { id: "d".into(), parent: None, kind: DeformerKind::Warp(0) }],
+            warp_deformers: vec![warp("warp", 0), warp("root", 1)],
+            warp_keyform_opacities: vec![0.0, 1.0],
+            deformers: vec![
+                Deformer { id: "d".into(), parent: Some(1), kind: DeformerKind::Warp(0) },
+                Deformer { id: "r".into(), parent: None, kind: DeformerKind::Warp(1) },
+            ],
             ..CubismIr::default()
         };
         for i in 0..8 {
@@ -3604,7 +3610,7 @@ mod pose_shown_tests {
             ir.glue_intensities.push(1.0);
         }
         ir.hit_areas = vec![HitArea { name: "A".into(), drawable: AREA as u32, precision: HitPrecision::Triangles }];
-        ir.keyforms = Keyforms { positions, warp_offsets: vec![grid], drawable_offsets: offsets };
+        ir.keyforms = Keyforms { positions, warp_offsets: vec![grid, root], drawable_offsets: offsets };
         ir
     }
 

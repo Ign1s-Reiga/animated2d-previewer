@@ -386,20 +386,18 @@ pub(crate) fn unseen_parameters(ir: &CubismIr, poses: &[&[f32]]) -> Vec<bool> {
             *slot = Some(seen || *slot == Some(true));
         }
     }
-    let read: Vec<Vec<bool>> = poses.iter().map(|opacities| ir.read_drawables(opacities)).collect();
-    let read = |i: usize| read.iter().any(|read| read.get(i) != Some(&false));
+    let reads: Vec<Vec<bool>> = poses.iter().map(|opacities| ir.read_drawables(opacities)).collect();
+    let read = |i: usize| reads.iter().any(|read| read.get(i) != Some(&false));
+    let read_drawables: Vec<bool> = (0..ir.drawables.len()).map(read).collect();
+    let needed = ir.needed_deformers(&ir.parents_first(), &read_drawables);
     let (mut warps, mut rotations) = (vec![false; ir.warp_deformers.len()], vec![false; ir.rotation_deformers.len()]);
-    for (_, d) in ir.drawables.iter().enumerate().filter(|(i, _)| read(*i)) {
-        let mut at = d.parent_deformer;
-        while let Some(deformer) = at.and_then(|i| ir.deformers.get(i as usize)) {
-            let slot = match deformer.kind {
-                DeformerKind::Warp(k) => warps.get_mut(k as usize),
-                DeformerKind::Rotation(k) => rotations.get_mut(k as usize),
-            };
-            // One already marked has its ancestors marked too.
-            let Some(slot) = slot.filter(|seen| !**seen) else { break };
-            *slot = true;
-            at = deformer.parent;
+    for (d, needed) in ir.deformers.iter().zip(needed) {
+        let slot = match d.kind {
+            DeformerKind::Warp(k) => warps.get_mut(k as usize),
+            DeformerKind::Rotation(k) => rotations.get_mut(k as usize),
+        };
+        if let Some(slot) = slot {
+            *slot |= needed;
         }
     }
 
@@ -488,13 +486,15 @@ trait EvalInternals {
     fn part_opacities(&self, values: &[f32]) -> Vec<f32>;
     fn weights_for(&self, binding: u32, values: &[f32], out: &mut Vec<(usize, f32)>);
     fn within_keys(&self, binding: u32, values: &[f32]) -> bool;
-    fn resolve_deformers(
+    fn parents_first(&self) -> Vec<usize>;
+    fn shades(&self, order: &[usize], warps: &[Shade], rotations: &[Shade]) -> Vec<Shade>;
+    fn needed_deformers(&self, order: &[usize], read: &[bool]) -> Vec<bool>;
+    fn frames(
         &self,
+        order: &[usize],
+        needed: &[bool],
         warps: Vec<Vec<(f32, f32)>>,
-        warp_opacities: &[f32],
-        warp_colors: &[KeyformColor],
         rotations: &[RotationKeyform],
-        rotation_colors: &[KeyformColor],
     ) -> Vec<Resolved>;
     fn blends(&self, values: &[f32]) -> Vec<Blend<'_>>;
     fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32], blends: &[Blend<'_>]);
@@ -557,54 +557,38 @@ impl EvalInternals for CubismIr {
         // exist before it can move a child.
         let blends = self.blends(&resolved);
         let mut weights = Vec::new();
-        let mut warp_opacities = Vec::with_capacity(self.warp_deformers.len());
-        let mut warp_colors = Vec::with_capacity(self.warp_deformers.len());
-        let mut warps: Vec<Vec<(f32, f32)>> = self
+        let mut warp_shades: Vec<Shade> = self
             .warp_deformers
             .iter()
             .map(|w| {
                 self.weights_for(w.keyform_binding, &resolved, &mut weights);
-                let mut grid = vec![(0.0f32, 0.0f32); w.point_count as usize];
                 // No track at all means the source never faded a warp, which
                 // is fully opaque rather than fully transparent.
-                let mut opacity = if self.warp_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
-                let mut color = base_color(&self.warp_keyform_colors);
+                let opacity = if self.warp_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
+                let mut shade = Shade { opacity, color: base_color(&self.warp_keyform_colors) };
                 for (keyform, weight) in &weights {
                     let at = w.keyform_begin as usize + keyform;
                     if let Some(o) = self.warp_keyform_opacities.get(at) {
-                        opacity += o * weight;
+                        shade.opacity += o * weight;
                     }
-                    add_color(&mut color, &self.warp_keyform_colors, at, *weight);
-                    if let Some(source) = self.keyforms.warp(at, grid.len()) {
-                        add_points(&mut grid, source, *weight);
-                    }
+                    add_color(&mut shade.color, &self.warp_keyform_colors, at, *weight);
                 }
-                warp_opacities.push(opacity);
-                warp_colors.push(color);
-                grid
+                shade
             })
             .collect();
         for blend in &blends {
             let BlendTarget::Warp(i) = blend.shape.target else { continue };
-            let i = i as usize;
-            let (Some(grid), Some(opacity), Some(color)) =
-                (warps.get_mut(i), warp_opacities.get_mut(i), warp_colors.get_mut(i))
-            else {
-                continue;
-            };
+            let Some(shade) = warp_shades.get_mut(i as usize) else { continue };
             for (at, weight) in blend.keyforms() {
                 if let Some(o) = self.warp_keyform_opacities.get(at) {
-                    *opacity += o * weight;
+                    shade.opacity += o * weight;
                 }
-                add_color(color, &self.warp_keyform_colors, at, weight);
-                if let Some(source) = self.keyforms.warp(at, grid.len()) {
-                    add_points(grid, source, weight);
-                }
+                add_color(&mut shade.color, &self.warp_keyform_colors, at, weight);
             }
         }
-        for (opacity, w) in warp_opacities.iter_mut().zip(&self.warp_deformers) {
+        for (shade, w) in warp_shades.iter_mut().zip(&self.warp_deformers) {
             if !self.within_keys(w.keyform_binding, &resolved) {
-                *opacity = 0.0;
+                shade.opacity = 0.0;
             }
         }
 
@@ -667,8 +651,10 @@ impl EvalInternals for CubismIr {
             }
         }
 
-        let resolved_deformers =
-            self.resolve_deformers(warps, &warp_opacities, &warp_colors, &rotations, &rotation_colors);
+        let rotation_shades: Vec<Shade> =
+            rotations.iter().zip(rotation_colors).map(|(r, color)| Shade { opacity: r.opacity, color }).collect();
+        let order = self.parents_first();
+        let shades = self.shades(&order, &warp_shades, &rotation_shades);
         let part_opacities = self.part_opacities(values);
 
         let mut own_opacities = Vec::with_capacity(self.drawables.len());
@@ -731,7 +717,7 @@ impl EvalInternals for CubismIr {
         let mut colors = Vec::new();
         let mut opacities = Vec::with_capacity(self.drawables.len());
         for (d, (opacity, color)) in self.drawables.iter().zip(own_opacities.into_iter().zip(own_colors)) {
-            let parent = d.parent_deformer.and_then(|p| resolved_deformers.get(p as usize));
+            let parent = d.parent_deformer.and_then(|p| shades.get(p as usize));
             // What the artist hid by fading a deformer is hidden here too: the
             // drawable shows its own opacity times its parent's, which already
             // carries every ancestor's.
@@ -749,9 +735,35 @@ impl EvalInternals for CubismIr {
             }
         }
 
-        // Every number above is worked out for every drawable; the points only
-        // for those something reads. An empty one passes through what follows.
+        // Every number above is worked out for every element; the points only for
+        // the drawables something reads and the deformers they hang off. An empty
+        // one passes through what follows.
         let read = if all { vec![true; self.drawables.len()] } else { self.read_drawables(&opacities) };
+        let needed = self.needed_deformers(&order, &read);
+        let mut warps: Vec<Vec<(f32, f32)>> = vec![Vec::new(); self.warp_deformers.len()];
+        for (deformer, _) in self.deformers.iter().zip(&needed).filter(|(_, needed)| **needed) {
+            let DeformerKind::Warp(i) = deformer.kind else { continue };
+            let i = i as usize;
+            let (Some(grid), Some(w)) = (warps.get_mut(i), self.warp_deformers.get(i)) else { continue };
+            *grid = vec![(0.0f32, 0.0f32); w.point_count as usize];
+            self.weights_for(w.keyform_binding, &resolved, &mut weights);
+            for (keyform, weight) in &weights {
+                if let Some(source) = self.keyforms.warp(w.keyform_begin as usize + keyform, grid.len()) {
+                    add_points(grid, source, *weight);
+                }
+            }
+        }
+        for blend in &blends {
+            let BlendTarget::Warp(i) = blend.shape.target else { continue };
+            let Some(grid) = warps.get_mut(i as usize).filter(|grid| !grid.is_empty()) else { continue };
+            for (at, weight) in blend.keyforms() {
+                if let Some(source) = self.keyforms.warp(at, grid.len()) {
+                    add_points(grid, source, weight);
+                }
+            }
+        }
+        let frames = self.frames(&order, &needed, warps, &rotations);
+
         let mut drawables = Vec::with_capacity(self.drawables.len());
         for (d, read) in self.drawables.iter().zip(read) {
             let mut points = Vec::new();
@@ -780,14 +792,14 @@ impl EvalInternals for CubismIr {
         let mut unstable = Vec::new();
         let mut local = Vec::new();
         for (index, (d, points)) in self.drawables.iter().zip(&mut drawables).enumerate() {
-            let parent = d.parent_deformer.and_then(|p| resolved_deformers.get(p as usize));
+            let parent = d.parent_deformer.and_then(|p| frames.get(p as usize));
             // Keep the un-deformed coordinates: if the chain produces something
             // unusable they are what is reported, so a caller never receives a
             // non-finite vertex to hand to a renderer.
             local.clear();
             local.extend_from_slice(points);
             if let Some(parent) = parent {
-                points.iter_mut().for_each(|point| *point = parent.map(*point));
+                parent.carry(points);
             }
             if points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
                 points.clone_from(&local);
@@ -1071,63 +1083,102 @@ impl EvalInternals for CubismIr {
         }
     }
 
-    /// Resolves every deformer into canvas space, parents first.
-    ///
-    /// See the module doc for the rule. The result is indexed like
-    /// `self.deformers`. A deformer whose parent index points nowhere is
-    /// resolved as a root, the same as one with no parent.
-    fn resolve_deformers(
-        &self,
-        mut warps: Vec<Vec<(f32, f32)>>,
-        warp_opacities: &[f32],
-        warp_colors: &[KeyformColor],
-        rotations: &[RotationKeyform],
-        rotation_colors: &[KeyformColor],
-    ) -> Vec<Resolved> {
-        let count = self.deformers.len();
-        let mut done: Vec<Option<Resolved>> = (0..count).map(|_| None).collect();
-        for start in 0..count {
-            if done[start].is_some() {
-                continue;
-            }
-            // Walk up to the first resolved ancestor (or the root), then
-            // resolve back down. The tree is checked acyclic on parse; the
-            // length cap is belt and braces against that check going away.
-            let mut chain = Vec::new();
+    /// Every deformer once, each after its parent.
+    fn parents_first(&self) -> Vec<usize> {
+        let mut listed = vec![false; self.deformers.len()];
+        let mut order = Vec::with_capacity(self.deformers.len());
+        let mut chain = Vec::new();
+        for start in 0..self.deformers.len() {
+            // Up to a root or one already listed, then back down. The tree is
+            // checked acyclic on parse; a cycle would stop at its own mark.
             let mut at = Some(start);
-            while let Some(i) = at {
-                if i >= count || done[i].is_some() || chain.len() > count {
-                    break;
-                }
+            while let Some(i) = at.filter(|i| listed.get(*i) == Some(&false)) {
+                listed[i] = true;
                 chain.push(i);
                 at = self.deformers[i].parent.map(|p| p as usize);
             }
-            for &i in chain.iter().rev() {
-                let deformer = &self.deformers[i];
-                let parent = deformer.parent.and_then(|p| done.get(p as usize)).and_then(|p| p.as_ref());
-                let (mut resolved, own_color) = match deformer.kind {
-                    DeformerKind::Warp(w) => {
-                        let shape = self.warp_deformers.get(w as usize);
-                        // No other deformer names this grid (`Deformer::tree_problem`).
-                        let resolved = resolve_warp(
-                            warps.get_mut(w as usize).map(std::mem::take),
-                            warp_opacities.get(w as usize).copied().unwrap_or(1.0),
-                            shape,
-                            parent,
-                        );
-                        (resolved, warp_colors.get(w as usize))
-                    }
-                    DeformerKind::Rotation(r) => {
-                        (resolve_rotation(rotations.get(r as usize), parent), rotation_colors.get(r as usize))
-                    }
-                };
-                let inherited = parent.map_or(KeyformColor::NEUTRAL, |p| p.color);
-                resolved.color = under(inherited, own_color.copied().unwrap_or(KeyformColor::NEUTRAL));
-                done[i] = Some(resolved);
+            order.extend(chain.drain(..).rev());
+        }
+        order
+    }
+
+    /// What every deformer hands down of its opacity and colours, from those of
+    /// the warps and rotations themselves. Indexed like `self.deformers`.
+    fn shades(&self, order: &[usize], warps: &[Shade], rotations: &[Shade]) -> Vec<Shade> {
+        let mut out = vec![Shade::NEUTRAL; self.deformers.len()];
+        for &i in order {
+            let deformer = &self.deformers[i];
+            let parent = deformer.parent.and_then(|p| out.get(p as usize)).copied().unwrap_or(Shade::NEUTRAL);
+            let own = match deformer.kind {
+                DeformerKind::Warp(w) => warps.get(w as usize),
+                DeformerKind::Rotation(r) => rotations.get(r as usize),
+            };
+            let own = own.copied().unwrap_or(Shade::NEUTRAL);
+            out[i] =
+                Shade { opacity: parent.opacity * own.opacity.clamp(0.0, 1.0), color: under(parent.color, own.color) };
+        }
+        out
+    }
+
+    /// The deformers that move a drawable whose points are read.
+    fn needed_deformers(&self, order: &[usize], read: &[bool]) -> Vec<bool> {
+        let mut needed = vec![false; self.deformers.len()];
+        for (d, _) in self.drawables.iter().zip(read).filter(|(_, read)| **read) {
+            if let Some(slot) = d.parent_deformer.and_then(|p| needed.get_mut(p as usize)) {
+                *slot = true;
             }
         }
-        done.into_iter().map(|r| r.unwrap_or_else(Resolved::identity)).collect()
+        // Children first, so that each hands it on to its parent.
+        for &i in order.iter().rev() {
+            let on = needed[i];
+            if let Some(slot) = self.deformers[i].parent.and_then(|p| needed.get_mut(p as usize)) {
+                *slot |= on;
+            }
+        }
+        needed
     }
+
+    /// Resolves the needed deformers into canvas space.
+    ///
+    /// See the module doc for the rule. The result is indexed like
+    /// `self.deformers`; one that is not needed is left as the identity. A
+    /// deformer whose parent index points nowhere is resolved as a root, the same
+    /// as one with no parent.
+    fn frames(
+        &self,
+        order: &[usize],
+        needed: &[bool],
+        mut warps: Vec<Vec<(f32, f32)>>,
+        rotations: &[RotationKeyform],
+    ) -> Vec<Resolved> {
+        let mut out: Vec<Resolved> = (0..self.deformers.len()).map(|_| Resolved::identity()).collect();
+        for &i in order.iter().filter(|i| needed[**i]) {
+            let deformer = &self.deformers[i];
+            let parent = deformer.parent.and_then(|p| out.get(p as usize));
+            out[i] = match deformer.kind {
+                // No other deformer names this grid (`Deformer::tree_problem`).
+                DeformerKind::Warp(w) => resolve_warp(
+                    warps.get_mut(w as usize).map(std::mem::take).unwrap_or_default(),
+                    self.warp_deformers.get(w as usize),
+                    parent,
+                ),
+                DeformerKind::Rotation(r) => resolve_rotation(rotations.get(r as usize), parent),
+            };
+        }
+        out
+    }
+}
+
+/// An opacity and a colour: a deformer's own, or with those of every deformer
+/// from the root down to it.
+#[derive(Debug, Clone, Copy)]
+struct Shade {
+    opacity: f32,
+    color: KeyformColor,
+}
+
+impl Shade {
+    const NEUTRAL: Shade = Shade { opacity: 1.0, color: KeyformColor::NEUTRAL };
 }
 
 /// A deformer resolved into canvas space.
@@ -1137,12 +1188,6 @@ struct Resolved {
     /// The product of every rotation's scale from the root down to here. A warp
     /// adds none of its own: it passes its parent's through.
     total_scale: f32,
-    /// The product of every deformer's opacity from the root down to here,
-    /// this one included. `1.0` is fully opaque.
-    opacity: f32,
-    /// The colours of every deformer from the root down to here, this one
-    /// included.
-    color: KeyformColor,
 }
 
 /// What an element's colour starts from before its keyforms are added: nothing
@@ -1209,12 +1254,13 @@ fn limit_at(points: &[(f32, f32)], value: f32) -> f32 {
 #[derive(Debug, Clone)]
 enum Frame {
     /// A warp, with its grid already carried into canvas space.
-    Warp { grid: Vec<(f32, f32)>, columns: usize, rows: usize, split: bool },
+    Warp(Warp),
     /// A rotation, with its origin in canvas space and its angle in degrees,
     /// the sum of everything above it. `turn` is that angle's sine and cosine,
     /// worked out once rather than for every point.
     Rotation { origin: (f32, f32), angle: f32, turn: (f32, f32) },
-    /// Maps a point to itself: a deformer that could not be found.
+    /// Maps a point to itself: a deformer that could not be found or is not needed,
+    /// or a warp without a cell.
     Identity,
 }
 
@@ -1226,37 +1272,37 @@ impl Frame {
 
 impl Resolved {
     fn identity() -> Self {
-        Self { frame: Frame::Identity, total_scale: 1.0, opacity: 1.0, color: KeyformColor::NEUTRAL }
+        Self { frame: Frame::Identity, total_scale: 1.0 }
     }
 
-    /// Carries a point from this deformer's child space into canvas space.
-    fn map(&self, point: (f32, f32)) -> (f32, f32) {
+    /// Carries points from this deformer's child space into canvas space.
+    fn carry(&self, points: &mut [(f32, f32)]) {
         match &self.frame {
-            Frame::Warp { grid, columns, rows, split } => warp_point(grid, *columns, *rows, *split, point),
-            Frame::Rotation { origin, turn, .. } => rotate_point(*origin, *turn, self.total_scale, point),
-            Frame::Identity => point,
+            Frame::Warp(warp) => points.iter_mut().for_each(|p| *p = warp.at(*p)),
+            Frame::Rotation { origin, turn, .. } => {
+                points.iter_mut().for_each(|p| *p = rotate_point(*origin, *turn, self.total_scale, *p))
+            }
+            Frame::Identity => {}
         }
+    }
+
+    fn map(&self, point: (f32, f32)) -> (f32, f32) {
+        let mut one = [point];
+        self.carry(&mut one);
+        one[0]
     }
 }
 
-fn resolve_warp(
-    grid: Option<Vec<(f32, f32)>>,
-    opacity: f32,
-    shape: Option<&WarpDeformer>,
-    parent: Option<&Resolved>,
-) -> Resolved {
+fn resolve_warp(mut grid: Vec<(f32, f32)>, shape: Option<&WarpDeformer>, parent: Option<&Resolved>) -> Resolved {
+    if let Some(p) = parent {
+        p.carry(&mut grid);
+    }
     // The second division count is the one that runs along a stored row (see
     // `WarpDeformer::divisions`), so it is the number of columns.
     let (rows, columns) = shape.map_or((0, 0), |s| s.divisions);
-    let mut grid = grid.unwrap_or_default();
-    if let Some(p) = parent {
-        grid.iter_mut().for_each(|point| *point = p.map(*point));
-    }
-    let total_scale = parent.map_or(1.0, |p| p.total_scale);
-    let opacity = parent.map_or(1.0, |p| p.opacity) * opacity.clamp(0.0, 1.0);
     let split = shape.is_some_and(|s| s.split_cells);
-    let frame = Frame::Warp { grid, columns: columns as usize, rows: rows as usize, split };
-    Resolved { frame, total_scale, opacity, color: KeyformColor::NEUTRAL }
+    let warp = Warp::new(grid, columns as usize, rows as usize, split);
+    Resolved { frame: warp.map_or(Frame::Identity, Frame::Warp), total_scale: parent.map_or(1.0, |p| p.total_scale) }
 }
 
 /// How far along a warp's own up axis the probe that reads a rotation's turn
@@ -1266,16 +1312,11 @@ const TURN_PROBE: f32 = 0.1;
 fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) -> Resolved {
     let Some(key) = key else { return Resolved::identity() };
     let Some(p) = parent else {
-        return Resolved {
-            frame: Frame::rotation(key.origin, key.angle),
-            total_scale: key.scale,
-            opacity: key.opacity.clamp(0.0, 1.0),
-            color: KeyformColor::NEUTRAL,
-        };
+        return Resolved { frame: Frame::rotation(key.origin, key.angle), total_scale: key.scale };
     };
     let (origin, angle) = match &p.frame {
         Frame::Rotation { angle: parent_angle, .. } => (p.map(key.origin), key.angle + parent_angle),
-        Frame::Warp { .. } => {
+        Frame::Warp(_) => {
             let origin = p.map(key.origin);
             // Only the warp's position and orientation reach a rotation below
             // it, so the turn is read off a short probe along the warp's own
@@ -1309,12 +1350,7 @@ fn resolve_rotation(key: Option<&RotationKeyform>, parent: Option<&Resolved>) ->
         }
         Frame::Identity => (key.origin, key.angle),
     };
-    Resolved {
-        frame: Frame::rotation(origin, angle),
-        total_scale: p.total_scale * key.scale,
-        opacity: p.opacity * key.opacity.clamp(0.0, 1.0),
-        color: KeyformColor::NEUTRAL,
-    }
+    Resolved { frame: Frame::rotation(origin, angle), total_scale: p.total_scale * key.scale }
 }
 
 /// Where a value falls among a sorted key list.
@@ -1340,89 +1376,115 @@ fn locate(keys: &[f32], value: f32) -> AxisPosition {
     AxisPosition { lower, fraction }
 }
 
-/// Lookup in a warp grid: bilinear within a cell, or with `split` two flat
-/// triangles (see [`in_split_cell`]).
-///
-/// A child of a warp lives in the grid's unit square, so its coordinates are
-/// the lookup. Outside the square, see [`around_warp`].
-fn warp_point(
-    grid: &[(f32, f32)],
-    divisions_x: usize,
-    divisions_y: usize,
+/// A warp's grid of `columns` by `rows` cells, and what it does to its children.
+#[derive(Debug, Clone)]
+struct Warp {
+    grid: Vec<(f32, f32)>,
+    columns: usize,
+    rows: usize,
     split: bool,
-    point: (f32, f32),
-) -> (f32, f32) {
-    let (cols, rows) = (divisions_x + 1, divisions_y + 1);
-    if cols < 2 || rows < 2 || grid.len() < cols * rows {
-        return point;
-    }
-    if !((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)) {
-        return around_warp(grid, divisions_x, divisions_y, point);
-    }
-    let fx = point.0 * divisions_x as f32;
-    let fy = point.1 * divisions_y as f32;
-    let ix = (fx as usize).min(divisions_x - 1);
-    let iy = (fy as usize).min(divisions_y - 1);
-    let tx = fx - ix as f32;
-    let ty = fy - iy as f32;
+    /// The even frame the grid's four corners give: its middle, and its sides
+    /// along a row and down a column.
+    middle: (f32, f32),
+    right: (f32, f32),
+    down: (f32, f32),
+}
 
-    let corner = |cx: usize, cy: usize| grid[cy * cols + cx];
-    let (a, b, c, d) = (corner(ix, iy), corner(ix + 1, iy), corner(ix, iy + 1), corner(ix + 1, iy + 1));
-    if split {
-        return in_split_cell([a, b, c, d], tx, ty);
+impl Warp {
+    /// `None` when the grid has no cell, or holds fewer points than its cells need.
+    fn new(grid: Vec<(f32, f32)>, columns: usize, rows: usize, split: bool) -> Option<Warp> {
+        if columns == 0 || rows == 0 || grid.len() < (columns + 1) * (rows + 1) {
+            return None;
+        }
+        let last = rows * (columns + 1);
+        let corners = [grid[0], grid[columns], grid[last], grid[last + columns]];
+        let (x, y) = (corners.map(|p| p.0), corners.map(|p| p.1));
+        let middle = |[a, b, c, d]: [f32; 4]| (a + b + c + d) * 0.25;
+        let right = |[a, b, c, d]: [f32; 4]| (b - a + d - c) * 0.5;
+        let down = |[a, b, c, d]: [f32; 4]| (c - a + d - b) * 0.5;
+        Some(Warp {
+            columns,
+            rows,
+            split,
+            middle: (middle(x), middle(y)),
+            right: (right(x), right(y)),
+            down: (down(x), down(y)),
+            grid,
+        })
     }
-    let top = (a.0 + (b.0 - a.0) * tx, a.1 + (b.1 - a.1) * tx);
-    let bottom = (c.0 + (d.0 - c.0) * tx, c.1 + (d.1 - c.1) * tx);
-    (top.0 + (bottom.0 - top.0) * ty, top.1 + (bottom.1 - top.1) * ty)
+
+    /// Lookup in the grid: bilinear within a cell, or with `split` two flat
+    /// triangles (see [`in_split_cell`]).
+    ///
+    /// A child of a warp lives in the grid's unit square, so its coordinates are
+    /// the lookup. Outside the square, see [`Warp::around`].
+    fn at(&self, point: (f32, f32)) -> (f32, f32) {
+        if !((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)) {
+            return self.around(point);
+        }
+        let fx = point.0 * self.columns as f32;
+        let fy = point.1 * self.rows as f32;
+        let ix = (fx as usize).min(self.columns - 1);
+        let iy = (fy as usize).min(self.rows - 1);
+        let tx = fx - ix as f32;
+        let ty = fy - iy as f32;
+
+        let above = iy * (self.columns + 1) + ix;
+        let below = above + self.columns + 1;
+        let (a, b, c, d) = (self.grid[above], self.grid[above + 1], self.grid[below], self.grid[below + 1]);
+        if self.split {
+            return in_split_cell([a, b, c, d], tx, ty);
+        }
+        let top = (a.0 + (b.0 - a.0) * tx, a.1 + (b.1 - a.1) * tx);
+        let bottom = (c.0 + (d.0 - c.0) * tx, c.1 + (d.1 - c.1) * tx);
+        (top.0 + (bottom.0 - top.0) * ty, top.1 + (bottom.1 - top.1) * ty)
+    }
+
+    /// Where the even frame puts a point.
+    fn even(&self, u: f32, v: f32) -> (f32, f32) {
+        let along = |middle: f32, right: f32, down: f32| middle + right * (u - 0.5) + down * (v - 0.5);
+        (along(self.middle.0, self.right.0, self.down.0), along(self.middle.1, self.right.1, self.down.1))
+    }
+
+    /// Where the warp carries a point outside its unit square
+    /// (docs/cubism-moc3.md, section 4, for how this was measured).
+    ///
+    /// From [`RING`] on, only the grid's four corners count: they give an even
+    /// frame, and the point goes where that frame puts it. In between lies a ring of
+    /// cells, one for each border cell and one at each corner, from the grid's border
+    /// to that frame. Each is split in two flat triangles, from its top right to its
+    /// bottom left, whatever the warp does inside.
+    fn around(&self, (u, v): (f32, f32)) -> (f32, f32) {
+        let ring = -RING..=1.0 + RING;
+        if !(ring.contains(&u) && ring.contains(&v)) {
+            return self.even(u, v);
+        }
+        // Both ends of the cell a coordinate is in, each with its grid line if it is
+        // on one.
+        let cell = |x: f32, n: usize| {
+            if x < 0.0 {
+                [(-RING, None), (0.0, Some(0))]
+            } else if x > 1.0 {
+                [(1.0, Some(n)), (1.0 + RING, None)]
+            } else {
+                let i = ((x * n as f32) as usize).min(n - 1);
+                [i, i + 1].map(|i| (i as f32 / n as f32, Some(i)))
+            }
+        };
+        let (across, down) = (cell(u, self.columns), cell(v, self.rows));
+        let at = |x: usize, y: usize| match (across[x], down[y]) {
+            ((_, Some(column)), (_, Some(row))) => self.grid[row * (self.columns + 1) + column],
+            ((u, _), (v, _)) => self.even(u, v),
+        };
+        let s = (u - across[0].0) / (across[1].0 - across[0].0);
+        let t = (v - down[0].0) / (down[1].0 - down[0].0);
+        in_split_cell([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], s, t)
+    }
 }
 
 /// How far the ring around a warp's unit square reaches, in the square's own
 /// widths.
 const RING: f32 = 2.0;
-
-/// Where a warp carries a point outside its unit square
-/// (docs/cubism-moc3.md, section 4, for how this was measured).
-///
-/// From [`RING`] on, only the grid's four corners count: they give an even
-/// frame, and the point goes where that frame puts it. In between lies a ring of
-/// cells, one for each border cell and one at each corner, from the grid's border
-/// to that frame. Each is split in two flat triangles, from its top right to its
-/// bottom left, whatever the warp does inside.
-fn around_warp(grid: &[(f32, f32)], nx: usize, ny: usize, (u, v): (f32, f32)) -> (f32, f32) {
-    let cols = nx + 1;
-    let corners = [grid[0], grid[nx], grid[ny * cols], grid[ny * cols + nx]];
-    let frame = |u: f32, v: f32| {
-        let along = |[a, b, c, d]: [f32; 4]| {
-            let (right, down) = ((b - a + d - c) * 0.5, (c - a + d - b) * 0.5);
-            (a + b + c + d) * 0.25 + right * (u - 0.5) + down * (v - 0.5)
-        };
-        (along(corners.map(|p| p.0)), along(corners.map(|p| p.1)))
-    };
-    let ring = -RING..=1.0 + RING;
-    if !(ring.contains(&u) && ring.contains(&v)) {
-        return frame(u, v);
-    }
-    // Both ends of the cell a coordinate is in, each with its grid line if it is
-    // on one.
-    let cell = |x: f32, n: usize| {
-        if x < 0.0 {
-            [(-RING, None), (0.0, Some(0))]
-        } else if x > 1.0 {
-            [(1.0, Some(n)), (1.0 + RING, None)]
-        } else {
-            let i = ((x * n as f32) as usize).min(n - 1);
-            [i, i + 1].map(|i| (i as f32 / n as f32, Some(i)))
-        }
-    };
-    let (across, down) = (cell(u, nx), cell(v, ny));
-    let at = |x: usize, y: usize| match (across[x], down[y]) {
-        ((_, Some(column)), (_, Some(row))) => grid[row * cols + column],
-        ((u, _), (v, _)) => frame(u, v),
-    };
-    let s = (u - across[0].0) / (across[1].0 - across[0].0);
-    let t = (v - down[0].0) / (down[1].0 - down[0].0);
-    in_split_cell([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], s, t)
-}
 
 /// A point at `(s, t)` of a cell with corners top left, top right, bottom left
 /// and bottom right, split into two flat triangles from top right to bottom left.
@@ -1452,6 +1514,39 @@ mod tests {
     use super::*;
     use crate::moc3::testing::{Builder, Delta, Shape};
     use crate::{CubismEmit, Moc3};
+
+    fn warp_point(grid: &[(f32, f32)], columns: usize, rows: usize, split: bool, point: (f32, f32)) -> (f32, f32) {
+        Warp::new(grid.to_vec(), columns, rows, split).expect("the grid has cells").at(point)
+    }
+
+    #[test]
+    fn a_grid_without_a_cell_or_with_too_few_points_is_no_warp() {
+        for (columns, rows, points) in [(0, 1, 9), (1, 0, 9), (2, 2, 8)] {
+            assert!(Warp::new(vec![(1.0, 1.0); points], columns, rows, false).is_none(), "{columns} {rows} {points}");
+        }
+        assert!(Warp::new(vec![(1.0, 1.0); 9], 2, 2, false).is_some());
+    }
+
+    #[test]
+    fn only_deformers_above_a_read_drawable_are_needed_and_parents_come_first() {
+        let mut moc = hand_model(&[], None, &[(0.0, 0.0)]);
+        let kind = DeformerKind::Warp(0);
+        let parents = [Some(2), Some(2), Some(4), None, None];
+        moc.deformers = parents.map(|parent| Deformer { id: String::new(), parent, kind }).into();
+        let mut drawable = moc.drawables[0].clone();
+        moc.drawables = [Some(0), Some(1), Some(3), None]
+            .map(|parent| {
+                drawable.parent_deformer = parent;
+                drawable.clone()
+            })
+            .into();
+        let order = moc.parents_first();
+        assert_eq!(order, [4, 2, 0, 1, 3]);
+        let needed = |read: [bool; 4]| moc.needed_deformers(&order, &read);
+        assert_eq!(needed([true, false, false, true]), [true, false, true, false, true]);
+        assert_eq!(needed([false, false, true, true]), [false, false, false, true, false]);
+        assert_eq!(needed([false; 4]), [false; 5]);
+    }
 
     #[test]
     fn a_binding_wider_than_the_cap_neither_panics_nor_loses_weight() {
