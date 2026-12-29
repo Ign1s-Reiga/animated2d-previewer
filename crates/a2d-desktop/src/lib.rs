@@ -73,11 +73,13 @@ pub mod config;
 pub mod edge;
 pub mod pacing;
 pub mod state;
+mod switch;
 pub mod tray;
 pub mod viewer;
 
 pub use app::{run_with, RunOptions, RunSummary};
 pub use config::{Config, ModelConfig, Place, WindowConfig, CONFIG_DIR_ENV};
 pub use state::{Action, ModelEntry, ViewerState};
+pub use switch::OpenPackage;
 pub use tray::TrayCommand;
 pub use viewer::{LoadedModel, Viewer, ViewerError};

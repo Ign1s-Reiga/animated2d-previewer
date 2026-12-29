@@ -13,7 +13,8 @@ use std::time::Duration;
 use a2d_core::{Aabb, AnimatedModel, DecodeError, Handover, LoadReport, PlayOptions, RenderList, Rgba, Vec2};
 use a2d_pack::Package;
 use a2d_render::{
-    Camera, FrameSettings, FrameStats, GpuContext, RenderError, Renderer, Rgba8Image, SamplerConfig, Viewport,
+    Camera, FrameSettings, FrameStats, GpuContext, PreparedPage, RenderError, Renderer, Rgba8Image, SamplerConfig,
+    TextureUpload, Viewport,
 };
 use a2d_runtime::{pick_reaction, reaction_candidates, GenericSpineModel, IdleDirector, Rng};
 
@@ -46,7 +47,7 @@ pub struct LoadedModel {
     /// Any runtime family, behind the shared interface (spec §5). The viewer
     /// deliberately cannot name a concrete model type: knowing which family it
     /// is showing is exactly what it must not need.
-    pub model: Box<dyn AnimatedModel>,
+    pub model: Box<dyn AnimatedModel + Send>,
     /// Host inputs for the next update; see [`FrameInputs`].
     inputs: Option<FrameInputs>,
     /// The box the camera frames, worked out once when the model is loaded.
@@ -58,9 +59,11 @@ pub struct LoadedModel {
     /// is not what anyone wants, so the frame is taken from the opening
     /// animation and then held, and movement happens *within* it.
     framing: Aabb,
-    /// Texture pages as stored. Unless `kept`, a model gives up the pixels once
-    /// they are uploaded.
-    pages: Vec<(String, Option<Rgba8Image>, bool, SamplerConfig)>,
+    /// Texture pages, ready for the GPU. Unless `kept`, a model gives up the
+    /// pixels once they are uploaded.
+    pages: Vec<PreparedPage>,
+    /// The pages that have no image, by name. A placeholder has their slot.
+    missing: Vec<String>,
     idle: IdleDirector,
     follow: Follow,
     /// Chooses which reaction a click plays.
@@ -198,29 +201,8 @@ impl LoadedModel {
             pages.push((page.name.clone(), image, page.premultiplied_alpha, sampler));
         }
 
-        let model: Box<dyn AnimatedModel> = Box::new(GenericSpineModel::load(ir, &package.manifest.display_name));
-        model.absorb_degradations(report);
-        // Seeded from the package name so a character's idle rhythm is its own
-        // and is reproducible between runs.
-        let seed = package.manifest.display_name.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
-        let idle = IdleDirector::from_animations(model.animations(), seed);
-
-        let mut model = model;
-        let framing = frame_of(model.as_mut());
-        Ok(LoadedModel {
-            package_path: absolute_path(path),
-            model,
-            inputs: None,
-            framing,
-            pages,
-            idle,
-            follow: Follow::default(),
-            reaction_rng: Rng::new(reaction_seed(seed)),
-            last_reaction: None,
-            cyclic_pick: false,
-            reopenable: true,
-            kept: false,
-        })
+        let model = Box::new(GenericSpineModel::load(ir, &package.manifest.display_name));
+        Ok(LoadedModel::from_parts(path, model, pages, report).reopenable())
     }
 
     /// Builds a model the caller has already decoded.
@@ -230,11 +212,27 @@ impl LoadedModel {
     /// is assembled by the caller and handed over ready to show.
     pub fn from_parts(
         path: &Path,
-        model: Box<dyn AnimatedModel>,
+        model: Box<dyn AnimatedModel + Send>,
         pages: Vec<(String, Option<Rgba8Image>, bool, SamplerConfig)>,
         report: &mut LoadReport,
     ) -> LoadedModel {
+        // Several at once, and here rather than at the upload, so that a thread
+        // which only reads a model does this work too.
+        let prepared = a2d_core::parallel_map(&pages, |(name, image, premultiplied, sampler)| {
+            image.as_ref().map(|image| PreparedPage::new(name, image, *premultiplied, *sampler))
+        });
+        let mut missing = Vec::new();
+        let slots = pages.into_iter().zip(prepared).map(|((name, ..), prepared)| {
+            prepared.and_then(|page| page.map_err(|e| report.note(e.to_string())).ok()).unwrap_or_else(|| {
+                let page = PreparedPage::placeholder(&name);
+                missing.push(name);
+                page
+            })
+        });
+        let pages = slots.collect();
         model.absorb_degradations(report);
+        // Seeded from the name so a character's idle rhythm is its own and is
+        // reproducible between runs.
         let seed = model.display_name().bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
         let idle = IdleDirector::from_animations(model.animations(), seed);
         let mut model = model;
@@ -247,6 +245,7 @@ impl LoadedModel {
             inputs: None,
             framing,
             pages,
+            missing,
             idle,
             follow: Follow::default(),
             reaction_rng: Rng::new(reaction_seed(seed)),
@@ -430,13 +429,20 @@ impl LoadedModel {
         Ok(self.idle.update(dt.as_secs_f32()))
     }
 
+    /// Gives up the pixels of the pages once they are uploaded, unless `kept`.
+    fn release_pixels(&mut self) {
+        if !self.kept {
+            self.pages.iter_mut().for_each(PreparedPage::release);
+        }
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
     /// Pages that had no usable image. Non-empty means placeholders are shown.
     pub fn missing_pages(&self) -> Vec<&str> {
-        self.pages.iter().filter(|(_, image, _, _)| image.is_none()).map(|(name, ..)| name.as_str()).collect()
+        self.missing.iter().map(String::as_str).collect()
     }
 }
 
@@ -448,6 +454,18 @@ pub(crate) fn mark_kept(models: &mut [LoadedModel], listed: usize) {
     }
 }
 
+/// Holds on to a model that is not on show, if it was marked.
+pub(crate) fn keep(kept: &mut Vec<LoadedModel>, model: LoadedModel) {
+    if model.kept {
+        kept.push(model);
+    }
+}
+
+/// Takes the model of `package` out of `kept`, if it is held there.
+pub(crate) fn take_kept(kept: &mut Vec<LoadedModel>, package: &Path) -> Option<LoadedModel> {
+    kept.iter().position(|m| m.package_path == package).map(|at| kept.remove(at))
+}
+
 /// The model of `package`: the one held in `kept`, else opened by the host's
 /// opener, which makes it one that can be opened again.
 pub(crate) fn take_or_open(
@@ -456,29 +474,15 @@ pub(crate) fn take_or_open(
     open: &dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
     report: &mut LoadReport,
 ) -> Result<LoadedModel, ViewerError> {
-    match kept.iter().position(|m| m.package_path == package) {
-        Some(at) => Ok(kept.remove(at)),
+    match take_kept(kept, package) {
+        Some(model) => Ok(model),
         None => open(package, report).map(LoadedModel::reopenable),
     }
 }
 
-/// Puts the model's pages in place of those uploaded before. On an error those
-/// stay, and the model keeps its pixels.
-fn upload(renderer: &mut Renderer, gpu: &GpuContext, model: &mut LoadedModel) -> Result<(), ViewerError> {
-    let placeholder = Rgba8Image::solid(2, 2, [255, 0, 255, 255]);
-    let pages = model.pages.iter().map(|(name, image, premultiplied, sampler)| match image {
-        Some(image) => (name.as_str(), image, *premultiplied, *sampler),
-        // A visible magenta placeholder, in this page's own slot.
-        None => (name.as_str(), &placeholder, false, SamplerConfig::default()),
-    });
-    renderer.textures_mut().replace_all(gpu, &pages.collect::<Vec<_>>())?;
-    if !model.kept {
-        for (_, image, ..) in &mut model.pages {
-            image.iter_mut().for_each(|image| image.pixels = Vec::new());
-        }
-    }
-    Ok(())
-}
+/// How many bytes are uploaded between two frames: a fraction of a frame's time,
+/// and a page of 4096 pixels is through after 11 frames.
+const UPLOAD_PART: usize = 8 << 20;
 
 /// Draws one character at a time.
 ///
@@ -498,15 +502,33 @@ pub struct Viewer {
 impl Viewer {
     pub fn new(gpu: GpuContext, mut model: LoadedModel) -> Result<Viewer, ViewerError> {
         let mut renderer = Renderer::new(gpu.clone());
-        upload(&mut renderer, &gpu, &mut model)?;
+        renderer.textures_mut().replace_all(&gpu, &model.pages)?;
+        model.release_pixels();
         Ok(Viewer { gpu, renderer, model, list: RenderList::new() })
     }
 
-    /// Shows `model` in place of the one on show, which `model` holds
-    /// afterwards. Unless it is `kept` it has no pixels left, and is read again
-    /// to be shown again. On an error nothing changes.
-    pub fn show(&mut self, model: &mut LoadedModel) -> Result<(), ViewerError> {
-        upload(&mut self.renderer, &self.gpu, model)?;
+    /// Begins to upload the pages of `model`, to show it next. The one on show
+    /// can be drawn meanwhile.
+    pub fn begin_upload(&self, model: &LoadedModel) -> Result<TextureUpload, ViewerError> {
+        Ok(self.renderer.textures().begin_upload(&self.gpu, &model.pages)?)
+    }
+
+    /// Uploads the next part, small enough to fit between two frames. Returns
+    /// whether nothing is left, so that `model` can be shown.
+    pub fn go_on_uploading(&self, model: &LoadedModel, upload: &mut TextureUpload) -> bool {
+        let done = upload.go_on(&self.gpu, &model.pages, UPLOAD_PART);
+        // A minimized window draws nothing, and without a submission the queue
+        // would hold every part.
+        self.gpu.queue.submit([]);
+        done
+    }
+
+    /// Shows `model`, whose pages `upload` holds, in place of the one on show,
+    /// which `model` is afterwards. Unless that is `kept` it has no pixels left,
+    /// and is read again to be shown again. On an error nothing changes.
+    pub fn show(&mut self, model: &mut LoadedModel, upload: TextureUpload) -> Result<(), ViewerError> {
+        self.renderer.textures_mut().finish_upload(&self.gpu, upload)?;
+        model.release_pixels();
         std::mem::swap(&mut self.model, model);
         Ok(())
     }
@@ -917,10 +939,10 @@ mod tests {
     struct InputLog {
         calls: Vec<String>,
     }
-    struct Probe(Rc<RefCell<InputLog>>);
+    struct Probe(Arc<Mutex<InputLog>>);
     impl AnimatedModel for Probe {
         fn update(&mut self, _dt: Duration) -> Result<(), a2d_core::RuntimeError> {
-            self.0.borrow_mut().calls.push("update".into());
+            self.0.lock().unwrap().calls.push("update".into());
             Ok(())
         }
         fn emit(&self, _out: &mut RenderList) {}
@@ -948,14 +970,14 @@ mod tests {
             "probe"
         }
         fn set_scale(&mut self, scale: Vec2) {
-            self.0.borrow_mut().calls.push(format!("scale {} {}", scale.x, scale.y));
+            self.0.lock().unwrap().calls.push(format!("scale {} {}", scale.x, scale.y));
         }
         fn set_look_target(&mut self, target: Option<Vec2>) {
             let text = match target {
                 Some(t) => format!("look {:.3} {:.3}", t.x, t.y),
                 None => "look None".to_owned(),
             };
-            self.0.borrow_mut().calls.push(text);
+            self.0.lock().unwrap().calls.push(text);
         }
     }
 
@@ -1000,10 +1022,10 @@ mod tests {
     }
 
     fn run_step(i: FrameInputs) -> Vec<String> {
-        let log = Rc::new(RefCell::new(InputLog::default()));
-        let mut model = Probe(Rc::clone(&log));
+        let log = Arc::new(Mutex::new(InputLog::default()));
+        let mut model = Probe(Arc::clone(&log));
         step_model(&mut model, Some(&i), Duration::from_millis(16)).unwrap();
-        let calls = log.borrow().calls.clone();
+        let calls = log.lock().unwrap().calls.clone();
         calls
     }
 
@@ -1069,8 +1091,7 @@ mod tests {
 
     // ---- handovers: an emotion plays once, then hands back ----
 
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::Mutex;
 
     #[derive(Default)]
     struct Log {
@@ -1093,7 +1114,7 @@ mod tests {
     /// A model that records what it is told and reports the animation a test
     /// scripts, standing in for a takeover that happens during an update.
     struct Scripted {
-        log: Rc<RefCell<Log>>,
+        log: Arc<Mutex<Log>>,
         animations: Vec<a2d_core::AnimationInfo>,
         default: Option<String>,
         current: Option<String>,
@@ -1107,14 +1128,14 @@ mod tests {
         }
     }
 
-    fn scripted(animations: Vec<a2d_core::AnimationInfo>) -> (Scripted, Rc<RefCell<Log>>) {
-        let log = Rc::new(RefCell::new(Log::default()));
+    fn scripted(animations: Vec<a2d_core::AnimationInfo>) -> (Scripted, Arc<Mutex<Log>>) {
+        let log = Arc::new(Mutex::new(Log::default()));
         let default = animations.iter().find(|a| a.then.is_none()).map(|a| a.name.clone());
         (Scripted { log: log.clone(), animations, default, current: None }, log)
     }
 
     /// `idle` is the default; `smile` hands back to it; `bow` hands to `smile`.
-    fn emotions() -> (Scripted, Rc<RefCell<Log>>) {
+    fn emotions() -> (Scripted, Arc<Mutex<Log>>) {
         scripted(vec![
             info("idle", None),
             info("idle_b", None),
@@ -1125,14 +1146,14 @@ mod tests {
 
     impl AnimatedModel for Scripted {
         fn update(&mut self, _dt: Duration) -> Result<(), a2d_core::RuntimeError> {
-            if let Some(next) = self.log.borrow_mut().next.take() {
+            if let Some(next) = self.log.lock().unwrap().next.take() {
                 self.current = Some(next);
             }
             Ok(())
         }
         fn emit(&self, out: &mut RenderList) {
-            if self.log.borrow().body {
-                let (a, b) = if self.log.borrow().mirrored { (-10.0, 0.0) } else { (0.0, 10.0) };
+            if self.log.lock().unwrap().body {
+                let (a, b) = if self.log.lock().unwrap().mirrored { (-10.0, 0.0) } else { (0.0, 10.0) };
                 let v = vec![Vec2::new(a, 0.0), Vec2::new(b, 0.0), Vec2::new(b, 10.0), Vec2::new(a, 10.0)];
                 out.push_mesh(a2d_core::RenderMesh {
                     uvs: vec![Vec2::ZERO; 4],
@@ -1143,14 +1164,14 @@ mod tests {
             }
         }
         fn play_animation(&mut self, n: &str, o: PlayOptions) -> Result<(), a2d_core::RuntimeError> {
-            if self.log.borrow().fail.as_deref() == Some(n) {
+            if self.log.lock().unwrap().fail.as_deref() == Some(n) {
                 return Err(a2d_core::RuntimeError::UnknownAnimation(n.to_string()));
             }
             // Like a real model, a call that is not queued starts at once.
             if !o.queued {
                 self.current = Some(n.to_string());
             }
-            self.log.borrow_mut().played.push((n.to_string(), o));
+            self.log.lock().unwrap().played.push((n.to_string(), o));
             Ok(())
         }
         fn stop_animation(&mut self, _n: &str) {}
@@ -1167,13 +1188,13 @@ mod tests {
             Aabb::EMPTY
         }
         fn hit_test(&self, _x: f32, _y: f32) -> Option<a2d_core::HitAreaId> {
-            self.log.borrow().hit.clone().map(a2d_core::HitAreaId)
+            self.log.lock().unwrap().hit.clone().map(a2d_core::HitAreaId)
         }
         fn has_hit_areas(&self) -> bool {
-            self.log.borrow().areas
+            self.log.lock().unwrap().areas
         }
         fn set_scale(&mut self, scale: Vec2) {
-            self.log.borrow_mut().mirrored = scale.x < 0.0;
+            self.log.lock().unwrap().mirrored = scale.x < 0.0;
         }
         fn dispose(&mut self) {}
         fn display_name(&self) -> &str {
@@ -1198,7 +1219,7 @@ mod tests {
     fn picking_an_animation_with_a_handover_plays_it_once_and_queues_the_target() {
         let (mut model, log) = emotions();
         play_picked(&mut model, "smile", MIX).unwrap();
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         assert_eq!(played.len(), 2);
         assert_eq!(played[0], ("smile".to_string(), PlayOptions::once().with_mix(MIX)));
         assert_eq!(played[1].0, "idle");
@@ -1216,7 +1237,7 @@ mod tests {
         let (mut model, log) = emotions();
         let queued = play_picked(&mut model, "idle", MIX).unwrap();
         assert_eq!(queued, None);
-        assert_eq!(log.borrow().played, vec![("idle".to_string(), PlayOptions::looping().with_mix(MIX))]);
+        assert_eq!(log.lock().unwrap().played, vec![("idle".to_string(), PlayOptions::looping().with_mix(MIX))]);
     }
 
     #[test]
@@ -1224,14 +1245,14 @@ mod tests {
         for bad in [f32::NAN, -1.0, f32::INFINITY, f32::NEG_INFINITY] {
             let (mut model, log) = scripted(vec![info("idle", None), info("smile", Some(("idle", bad, bad)))]);
             play_picked(&mut model, "smile", MIX).unwrap();
-            let queued = log.borrow().played[1].1.clone();
+            let queued = log.lock().unwrap().played[1].1.clone();
             assert_eq!(queued, PlayOptions::looping().with_mix(Duration::ZERO).queued(), "{bad}");
             assert_eq!(queued.handover_at, None);
         }
         // A usable time with an unusable mix keeps the time.
         let (mut model, log) = scripted(vec![info("idle", None), info("smile", Some(("idle", 1.0, f32::NAN)))]);
         play_picked(&mut model, "smile", MIX).unwrap();
-        let queued = log.borrow().played[1].1.clone();
+        let queued = log.lock().unwrap().played[1].1.clone();
         assert_eq!(queued.mix_duration, Duration::ZERO);
         assert_eq!(queued.handover_at, Some(Duration::from_secs(1)));
     }
@@ -1241,7 +1262,7 @@ mod tests {
         // Never clamped: a zero time is a legitimate answer from the importer.
         let (mut model, log) = scripted(vec![info("idle", None), info("smile", Some(("idle", 0.0, 0.25)))]);
         play_picked(&mut model, "smile", MIX).unwrap();
-        assert_eq!(log.borrow().played[1].1.handover_at, Some(Duration::ZERO));
+        assert_eq!(log.lock().unwrap().played[1].1.handover_at, Some(Duration::ZERO));
     }
 
     #[test]
@@ -1249,7 +1270,7 @@ mod tests {
         let (mut model, log) = scripted(vec![info("idle", None), info("smile", Some(("gone", 1.0, 0.25)))]);
         let queued = play_picked(&mut model, "smile", MIX).unwrap();
         assert_eq!(queued, None);
-        assert_eq!(log.borrow().played, vec![("smile".to_string(), PlayOptions::looping().with_mix(MIX))]);
+        assert_eq!(log.lock().unwrap().played, vec![("smile".to_string(), PlayOptions::looping().with_mix(MIX))]);
     }
 
     #[test]
@@ -1259,7 +1280,7 @@ mod tests {
         // The middle link plays once so that its own handover can happen.
         assert_eq!(queued.as_deref(), Some("smile"));
         assert_eq!(
-            log.borrow().played[1].1,
+            log.lock().unwrap().played[1].1,
             PlayOptions::once()
                 .with_mix(Duration::from_secs_f32(0.5))
                 .with_handover_at(Duration::from_secs_f32(1.5))
@@ -1269,22 +1290,22 @@ mod tests {
             Follow { seen: Some("bow".into()), queued, standing: Some("idle".into()), held: false, reacting: false };
 
         assert!(!follow.observe(&mut model), "nothing changed yet");
-        assert_eq!(log.borrow().played.len(), 2);
+        assert_eq!(log.lock().unwrap().played.len(), 2);
 
-        log.borrow_mut().next = Some("smile".into());
+        log.lock().unwrap().next = Some("smile".into());
         model.update(FRAME).unwrap();
         assert!(follow.observe(&mut model));
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         assert_eq!(played.len(), 3);
         assert_eq!(played[2].0, "idle");
         assert_eq!(played[2].1.handover_at, Some(Duration::from_secs_f32(1.75)));
         assert!(played[2].1.looping && played[2].1.queued);
 
         // Arriving at the last link queues nothing more.
-        log.borrow_mut().next = Some("idle".into());
+        log.lock().unwrap().next = Some("idle".into());
         model.update(FRAME).unwrap();
         assert!(follow.observe(&mut model));
-        assert_eq!(log.borrow().played.len(), 3);
+        assert_eq!(log.lock().unwrap().played.len(), 3);
     }
 
     #[test]
@@ -1294,10 +1315,10 @@ mod tests {
         let mut follow =
             Follow { seen: Some("smile".into()), queued, standing: Some("idle".into()), held: false, reacting: false };
         // `bow` is not what was queued.
-        log.borrow_mut().next = Some("bow".into());
+        log.lock().unwrap().next = Some("bow".into());
         model.update(FRAME).unwrap();
         assert!(follow.observe(&mut model));
-        assert_eq!(log.borrow().played.len(), 2);
+        assert_eq!(log.lock().unwrap().played.len(), 2);
     }
 
     #[test]
@@ -1308,11 +1329,11 @@ mod tests {
         assert_eq!(m.shown_animation(), Some("smile"));
         m.update(FRAME, false).unwrap();
         assert_eq!(m.shown_animation(), Some("smile"));
-        log.borrow_mut().next = Some("idle".into());
+        log.lock().unwrap().next = Some("idle".into());
         m.update(FRAME, false).unwrap();
         assert_eq!(m.shown_animation(), Some("idle"));
         // Also while paused, which still looks at the model.
-        log.borrow_mut().next = Some("smile".into());
+        log.lock().unwrap().next = Some("smile".into());
         m.update(FRAME, true).unwrap();
         assert_eq!(m.shown_animation(), Some("smile"));
     }
@@ -1328,7 +1349,7 @@ mod tests {
             assert_eq!(m.update(Duration::from_millis(100), false).unwrap(), None, "5 s into the emotion");
         }
         // The handover returns to the default; the interval counts from here.
-        log.borrow_mut().next = Some("idle".into());
+        log.lock().unwrap().next = Some("idle".into());
         for _ in 0..4 {
             assert_eq!(m.update(Duration::from_millis(100), false).unwrap(), None);
         }
@@ -1344,10 +1365,10 @@ mod tests {
         let (model, log) = emotions();
         let mut m = loaded(model);
         m.play("smile", MIX).unwrap();
-        log.borrow_mut().next = Some("idle".into());
+        log.lock().unwrap().next = Some("idle".into());
         m.update(FRAME, false).unwrap();
         m.start_idle_variation("idle_b", Some("smile"), MIX).unwrap();
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         let back = played.last().unwrap();
         assert_eq!(back.0, "idle");
         assert_eq!(back.1, PlayOptions::looping().with_mix(MIX).queued());
@@ -1360,7 +1381,7 @@ mod tests {
         let mut m = loaded(model);
         m.play("idle_b", MIX).unwrap();
         m.start_idle_variation("idle", Some("idle_b"), MIX).unwrap();
-        assert_eq!(log.borrow().played.last().unwrap().0, "idle_b");
+        assert_eq!(log.lock().unwrap().played.last().unwrap().0, "idle_b");
     }
 
     // ---- self handovers and where a pick settles ----
@@ -1370,7 +1391,7 @@ mod tests {
         let (mut model, log) = scripted(vec![info("idle", None), info("a", Some(("a", 1.0, 0.25)))]);
         let queued = play_picked(&mut model, "a", MIX).unwrap();
         assert_eq!(queued, None);
-        assert_eq!(log.borrow().played, vec![("a".to_string(), PlayOptions::looping().with_mix(MIX))]);
+        assert_eq!(log.lock().unwrap().played, vec![("a".to_string(), PlayOptions::looping().with_mix(MIX))]);
     }
 
     #[test]
@@ -1379,13 +1400,13 @@ mod tests {
             scripted(vec![info("idle", None), info("a", Some(("b", 1.0, 0.25))), info("b", Some(("b", 1.0, 0.25)))]);
         let queued = play_picked(&mut model, "a", MIX).unwrap();
         assert_eq!(queued.as_deref(), Some("b"));
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         assert!(played[1].1.looping, "b has no usable handover, so it loops");
         let mut follow = Follow { seen: Some("a".into()), queued, standing: None, held: false, reacting: false };
-        log.borrow_mut().next = Some("b".into());
+        log.lock().unwrap().next = Some("b".into());
         model.update(FRAME).unwrap();
         assert!(follow.observe(&mut model));
-        assert_eq!(log.borrow().played.len(), 2, "nothing further is queued behind b");
+        assert_eq!(log.lock().unwrap().played.len(), 2, "nothing further is queued behind b");
     }
 
     #[test]
@@ -1399,7 +1420,7 @@ mod tests {
         let mut m = loaded(model);
         m.play("a", MIX).unwrap();
         assert_eq!(m.follow.standing.as_deref(), Some("c"));
-        log.borrow_mut().next = Some("c".into());
+        log.lock().unwrap().next = Some("c".into());
         m.update(FRAME, false).unwrap();
         assert!(m.follow.at_rest(), "variations can resume on c");
     }
@@ -1651,7 +1672,7 @@ mod tests {
         }
         let mut report = LoadReport::new();
         let model = LoadedModel::from_package(Path::new("m"), &package, &mut report).unwrap();
-        assert_eq!(model.pages.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(model.pages.iter().map(PreparedPage::label).collect::<Vec<_>>(), names);
         assert_eq!(model.missing_pages(), names[..2]);
         let notes: Vec<_> = report.warnings().iter().map(ToString::to_string).collect();
         assert_eq!(notes.len(), 2, "{notes:?}");
@@ -1714,35 +1735,40 @@ mod tests {
         }
     }
 
+    fn show(viewer: &mut Viewer, model: &mut LoadedModel) -> Result<(), ViewerError> {
+        let mut upload = viewer.begin_upload(model)?;
+        while !viewer.go_on_uploading(model, &mut upload) {}
+        viewer.show(model, upload)
+    }
+
     #[test]
     fn a_model_that_fails_to_upload_leaves_the_one_on_show() {
         let Some(gpu) = headless() else { return };
         let too_wide = gpu.device.limits().max_texture_dimension_2d + 1;
         let mut viewer = Viewer::new(gpu, paged(&[1])).unwrap();
         let textures = viewer.renderer.textures_mut().len();
-        let mut next = paged(&[1, 1, too_wide]);
-        assert!(viewer.show(&mut next).is_err());
+        let next = paged(&[1, 1, too_wide]);
+        assert!(viewer.begin_upload(&next).is_err());
         assert_eq!(viewer.renderer.textures_mut().len(), textures);
         assert_eq!(viewer.active().page_count(), 2);
         assert_eq!(next.page_count(), 4);
-        assert_eq!(next.pages[0].1.as_ref().unwrap().pixels.len(), 4, "not uploaded, so not released");
     }
 
     #[test]
     fn only_a_kept_model_holds_its_pixels_after_upload() {
         let Some(gpu) = headless() else { return };
-        let pixels = |m: &LoadedModel| m.pages[0].1.as_ref().unwrap().pixels.len();
         let mut kept = paged(&[2]);
         kept.kept = true;
         let mut viewer = Viewer::new(gpu, paged(&[2])).unwrap();
-        assert_eq!(pixels(viewer.active()), 0);
-        viewer.show(&mut kept).unwrap();
-        assert_eq!(pixels(viewer.active()), 8);
+        show(&mut viewer, &mut kept).unwrap();
         assert_eq!(viewer.active().missing_pages().len(), 1);
-        // A kept one still has them after another takes its place.
+        let mut first = kept;
+        assert!(show(&mut viewer, &mut first).is_err(), "its pixels are gone");
+        // The kept one still has them after another takes its place.
         let mut next = paged(&[2]);
-        viewer.show(&mut next).unwrap();
-        assert_eq!(pixels(&next), 8);
+        show(&mut viewer, &mut next).unwrap();
+        assert!(next.kept);
+        show(&mut viewer, &mut next).unwrap();
     }
 
     #[test]
@@ -1757,26 +1783,26 @@ mod tests {
     const OUTSIDE: Vec2 = Vec2::new(50.0, 50.0);
 
     /// A loaded model at rest on `idle`, with the given mock settings.
-    fn resting(model: Scripted, log: &Rc<RefCell<Log>>, areas: bool, hit: Option<&str>, body: bool) -> LoadedModel {
+    fn resting(model: Scripted, log: &Arc<Mutex<Log>>, areas: bool, hit: Option<&str>, body: bool) -> LoadedModel {
         {
-            let mut l = log.borrow_mut();
+            let mut l = log.lock().unwrap();
             l.areas = areas;
             l.hit = hit.map(str::to_string);
             l.body = body;
         }
         let mut lm = loaded(model);
         lm.play("idle", MIX).unwrap();
-        log.borrow_mut().played.clear();
+        log.lock().unwrap().played.clear();
         lm
     }
 
     /// The model reports `name` after its next update, as a takeover would.
-    fn take_over(lm: &mut LoadedModel, log: &Rc<RefCell<Log>>, name: &str) {
-        log.borrow_mut().next = Some(name.to_string());
+    fn take_over(lm: &mut LoadedModel, log: &Arc<Mutex<Log>>, name: &str) {
+        log.lock().unwrap().next = Some(name.to_string());
         lm.update(FRAME, false).unwrap();
     }
 
-    fn tappable() -> (Scripted, Rc<RefCell<Log>>) {
+    fn tappable() -> (Scripted, Arc<Mutex<Log>>) {
         scripted(vec![info("idle", None), info("tap_a", None), info("tap_b", None), info("tap_c", None)])
     }
 
@@ -1786,7 +1812,7 @@ mod tests {
         let mut lm = resting(model, &log, true, None, true);
         // On the body but on no hit area: nothing, even though a body is there.
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
-        assert!(log.borrow().played.is_empty());
+        assert!(log.lock().unwrap().played.is_empty());
 
         let (model, log) = emotions();
         let mut lm = resting(model, &log, true, Some("Head"), false);
@@ -1807,9 +1833,9 @@ mod tests {
         let (model, log) = tappable();
         let mut lm = resting(model, &log, false, None, true);
         assert_eq!(lm.react(OUTSIDE, MIX, false).unwrap(), None);
-        assert!(log.borrow().played.is_empty(), "off the character nothing starts");
+        assert!(log.lock().unwrap().played.is_empty(), "off the character nothing starts");
         assert!(lm.react(INSIDE, MIX, false).unwrap().is_some());
-        assert!(!log.borrow().played.is_empty());
+        assert!(!log.lock().unwrap().played.is_empty());
     }
 
     #[test]
@@ -1817,7 +1843,7 @@ mod tests {
         let (model, log) = scripted(vec![info("idle", None), info("idle_b", None)]);
         let mut lm = resting(model, &log, false, None, true);
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
-        assert!(log.borrow().played.is_empty());
+        assert!(log.lock().unwrap().played.is_empty());
         assert!(!lm.follow.reacting);
     }
 
@@ -1826,12 +1852,12 @@ mod tests {
         let (model, log) = tappable();
         let mut lm = resting(model, &log, false, None, true);
         assert!(lm.react(INSIDE, MIX, false).unwrap().is_some());
-        let started = log.borrow().played.len();
+        let started = log.lock().unwrap().played.len();
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
         // Still ignored while the reaction is on screen and updates go by.
         lm.update(FRAME, false).unwrap();
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
-        assert_eq!(log.borrow().played.len(), started);
+        assert_eq!(log.lock().unwrap().played.len(), started);
     }
 
     #[test]
@@ -1840,7 +1866,7 @@ mod tests {
         let mut lm = resting(model, &log, false, None, true).with_reaction_seed(7);
         // The user picked an emotion: it is still playing its pass.
         lm.play("smile", MIX).unwrap();
-        log.borrow_mut().played.clear();
+        log.lock().unwrap().played.clear();
         let reaction = lm.react(INSIDE, MIX, false).unwrap();
         assert!(reaction.is_some(), "a picked one-shot may be interrupted");
         // The resting animation is where the pick hands back to, unchanged.
@@ -1856,10 +1882,10 @@ mod tests {
         let mut lm = resting(model, &log, false, None, true).with_reaction_seed(7);
         lm.start_idle_variation("idle_b", Some("idle"), MIX).unwrap();
         assert_eq!(lm.shown_animation(), Some("idle_b"));
-        log.borrow_mut().played.clear();
+        log.lock().unwrap().played.clear();
 
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap().as_deref(), Some("tap"));
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         assert_eq!(played[0].0, "tap");
         assert!(!played[0].1.looping && !played[0].1.queued);
         assert_eq!(played[1].0, "idle");
@@ -1882,9 +1908,9 @@ mod tests {
         ]);
         let mut lm = resting(model, &log, false, None, true);
         lm.play("a", MIX).unwrap();
-        log.borrow_mut().played.clear();
+        log.lock().unwrap().played.clear();
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
-        assert!(log.borrow().played.is_empty(), "the cycle is not replaced");
+        assert!(log.lock().unwrap().played.is_empty(), "the cycle is not replaced");
         assert!(!lm.follow.reacting);
         // Picking something that settles makes clicks work again.
         lm.play("idle", MIX).unwrap();
@@ -1896,7 +1922,7 @@ mod tests {
         let (model, log) = tappable();
         let mut lm = resting(model, &log, false, None, true);
         assert_eq!(lm.react(INSIDE, MIX, true).unwrap(), None);
-        assert!(log.borrow().played.is_empty());
+        assert!(log.lock().unwrap().played.is_empty());
         assert!(!lm.follow.reacting);
         assert!(lm.react(INSIDE, MIX, false).unwrap().is_some(), "resumed, it reacts");
     }
@@ -1914,7 +1940,7 @@ mod tests {
     fn a_failing_reaction_leaves_the_follow_state_and_last_reaction_untouched() {
         let (model, log) = scripted(vec![info("idle", None), info("tap", None)]);
         let mut lm = resting(model, &log, false, None, true);
-        log.borrow_mut().fail = Some("tap".into());
+        log.lock().unwrap().fail = Some("tap".into());
         let before = format!("{:?}", lm.follow);
         assert!(lm.react(INSIDE, MIX, false).is_err());
         assert_eq!(format!("{:?}", lm.follow), before);
@@ -1928,7 +1954,7 @@ mod tests {
         let mut lm = resting(model, &log, false, None, true);
         let reaction = lm.react(INSIDE, MIX, false).unwrap().unwrap();
         {
-            let played = log.borrow().played.clone();
+            let played = log.lock().unwrap().played.clone();
             assert_eq!(played.len(), 2);
             assert_eq!(played[0].0, reaction);
             assert!(!played[0].1.looping && !played[0].1.queued);
@@ -1949,7 +1975,7 @@ mod tests {
         let (model, log) = emotions();
         let mut lm = resting(model, &log, true, Some("Bow"), false);
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap().as_deref(), Some("bow"));
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         assert_eq!(played[0].0, "bow");
         assert!(!played[0].1.looping);
         // The source's own hand-back: its time, its crossfade.
@@ -1969,7 +1995,7 @@ mod tests {
         let (model, log) = emotions();
         let mut lm = resting(model, &log, true, Some("Smile"), false);
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap().as_deref(), Some("smile"));
-        let played = log.borrow().played.clone();
+        let played = log.lock().unwrap().played.clone();
         assert_eq!(played[1].0, "idle");
         assert_eq!(played[1].1.handover_at, Some(Duration::from_secs_f32(1.75)));
         take_over(&mut lm, &log, "idle");

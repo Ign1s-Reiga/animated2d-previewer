@@ -8,7 +8,9 @@
 
 use a2d_core::ir::atlas::TextureFilter;
 use a2d_core::{BlendMode, MaskId, RenderList, RenderMesh, Rgb, Rgba, TextureId, Vec2};
-use a2d_render::{Camera, FrameSettings, GpuContext, OffscreenTarget, Renderer, Rgba8Image, SamplerConfig, Viewport};
+use a2d_render::{
+    Camera, FrameSettings, GpuContext, OffscreenTarget, PreparedPage, Renderer, Rgba8Image, SamplerConfig, Viewport,
+};
 
 const SIZE: u32 = 64;
 
@@ -347,8 +349,10 @@ fn replacing_the_pages_keeps_the_old_ones_when_one_will_not_upload() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, _) = setup(&gpu);
     let too_wide = gpu.device.limits().max_texture_dimension_2d + 1;
-    let images = [2, 4, too_wide].map(|width| Rgba8Image::solid(width, 1, [255; 4]));
-    let pages = images.each_ref().map(|image| ("page", image, false, SamplerConfig::default()));
+    let page = |width| {
+        PreparedPage::new("page", &Rgba8Image::solid(width, 1, [255; 4]), false, SamplerConfig::default()).unwrap()
+    };
+    let pages = [2, 4, too_wide].map(page);
     let textures = renderer.textures_mut();
 
     textures.replace_all(&gpu, &pages).expect_err("the last page is too wide");
@@ -360,18 +364,54 @@ fn replacing_the_pages_keeps_the_old_ones_when_one_will_not_upload() {
     assert_eq!(textures.fallback(), Some(TextureId(2)));
 }
 
-/// More pages than are prepared at once, the largest first, so that they are not
-/// ready in their order.
+/// A page sent in parts has to look like one sent whole, whatever the parts are,
+/// and the pages in use stay until the last part is there.
 #[test]
-fn pages_uploaded_together_keep_their_order() {
+fn pages_uploaded_in_parts_look_like_whole_ones() {
     let Some(gpu) = gpu() else { return };
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let mut list = RenderList::new();
+    for (id, x) in [(0, 0.0), (1, 24.0)] {
+        // One page at its full size and one drawn small, from its lower levels.
+        let mut mesh = quad(Vec2::new(x, 0.0), Vec2::new(x + 20.0, 20.0), Rgba::WHITE, BlendMode::Normal);
+        mesh.texture = TextureId(id);
+        list.push_mesh(mesh);
+    }
+    let speckled = |side: u32| Rgba8Image {
+        width: side,
+        height: side,
+        pixels: (0..side * side).flat_map(|i| [(i * 7) as u8, (i / side * 11) as u8, (i * 3) as u8, 255]).collect(),
+    };
+    let pages =
+        [20, 77].map(|side| PreparedPage::new("page", &speckled(side), false, SamplerConfig::default()).unwrap());
+
     let mut renderer = Renderer::new(gpu.clone());
-    let sides = [512, 64, 8, 4, 256, 2];
-    let images = sides.map(|side| Rgba8Image::solid(side, side, [255; 4]));
-    let pages: Vec<_> = images.iter().map(|image| ("page", image, false, SamplerConfig::default())).collect();
-    renderer.textures_mut().upload_all(&gpu, &pages).expect("the pages upload");
-    let widths: Vec<_> = (0..6).filter_map(|id| Some(renderer.textures_mut().get(TextureId(id))?.width)).collect();
-    assert_eq!(widths, sides);
+    renderer.textures_mut().replace_all(&gpu, &pages).expect("uploads");
+    let whole = render(&gpu, &mut renderer, &target, &list);
+    for bytes in [1, 1000, 77 * 4 * 30, usize::MAX] {
+        let mut renderer = Renderer::new(gpu.clone());
+        let mut upload = renderer.textures().begin_upload(&gpu, &pages).expect("begins");
+        let mut parts = 1;
+        while !upload.go_on(&gpu, &pages, bytes) {
+            assert!(renderer.textures().is_empty());
+            parts += 1;
+        }
+        renderer.textures_mut().finish_upload(&gpu, upload).expect("finishes");
+        assert_eq!(renderer.textures().len(), 3, "both pages and the placeholder");
+        assert_eq!(render(&gpu, &mut renderer, &target, &list), whole, "in {parts} parts");
+        // Every row of every level by itself, and never two pages in one.
+        assert!(parts >= 2);
+        assert!(bytes > 1 || parts == 20 + 10 + 5 + 2 + 1 + 77 + 38 + 19 + 9 + 4 + 2 + 1, "{parts} parts");
+    }
+}
+
+#[test]
+fn a_released_page_is_refused() {
+    let Some(gpu) = gpu() else { return };
+    let mut page = PreparedPage::placeholder("page");
+    page.release();
+    let mut renderer = Renderer::new(gpu.clone());
+    assert!(renderer.textures_mut().replace_all(&gpu, &[page]).is_err());
 }
 
 /// A straight page may store black where it is transparent. A white shape on it

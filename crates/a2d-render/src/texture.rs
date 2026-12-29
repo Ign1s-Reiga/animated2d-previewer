@@ -1,6 +1,5 @@
 //! Texture pages: decoding, upload, and the cache the renderer looks them up in.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -264,38 +263,67 @@ fn half_size(image: &Rgba8Image) -> Rgba8Image {
     Rgba8Image { width: width as u32, height: height as u32, pixels }
 }
 
-/// A page to upload: its label, its image, whether that is premultiplied, and
-/// how it is sampled.
-pub type Page<'a> = (&'a str, &'a Rgba8Image, bool, SamplerConfig);
-
 /// After this long, an upload of several pages no longer waits for the GPU.
 const UPLOAD_WAIT: Duration = Duration::from_secs(1);
 
-fn max_side(gpu: &GpuContext) -> u32 {
-    gpu.device.limits().max_texture_dimension_2d
+/// The colour of a page that is not there: obvious on sight, where a
+/// plausible-looking grey would blend in.
+const MISSING: [u8; 4] = [255, 0, 255, 255];
+
+/// A page as the GPU gets it: premultiplied, whichever way it came, followed by
+/// its smaller copies if its filter uses any. Making one takes most of the work
+/// of an upload and no GPU, so it can be done on any thread.
+#[derive(Debug)]
+pub struct PreparedPage {
+    label: String,
+    levels: Vec<Rgba8Image>,
+    sampler: SamplerConfig,
 }
 
-/// The page as the GPU gets it: premultiplied, whichever way it came, followed
-/// by its smaller copies if its filter uses any. Never empty.
-fn mip_levels<'a>(
-    &(label, image, premultiplied, sampler): &Page<'a>,
-    max_side: u32,
-) -> Result<Vec<Cow<'a, Rgba8Image>>, RenderError> {
-    image.validate(label)?;
-    // The device would panic instead of refusing.
-    if image.width.max(image.height) > max_side {
-        return Err(RenderError::Texture {
-            label: label.to_string(),
-            message: format!("{}x{} is larger than this GPU's {max_side} pixels a side", image.width, image.height),
-        });
-    }
-    let mut levels = vec![if premultiplied { Cow::Borrowed(image) } else { Cow::Owned(premultiply(image)) }];
-    if mip_filter(sampler.min_filter).is_some() {
-        while let Some(last) = levels.last().filter(|last| last.width.max(last.height) > 1) {
-            levels.push(Cow::Owned(half_size(last)));
+impl PreparedPage {
+    pub fn new(
+        label: &str,
+        image: &Rgba8Image,
+        premultiplied_alpha: bool,
+        sampler: SamplerConfig,
+    ) -> Result<PreparedPage, RenderError> {
+        image.validate(label)?;
+        let mut levels = vec![if premultiplied_alpha { image.clone() } else { premultiply(image) }];
+        if mip_filter(sampler.min_filter).is_some() {
+            while let Some(last) = levels.last().filter(|last| last.width.max(last.height) > 1) {
+                levels.push(half_size(last));
+            }
         }
+        Ok(PreparedPage { label: label.to_string(), levels, sampler })
     }
-    Ok(levels)
+
+    /// Takes the slot of a page that has no image.
+    pub fn placeholder(label: &str) -> PreparedPage {
+        let levels = vec![Rgba8Image::solid(2, 2, MISSING)];
+        PreparedPage { label: label.to_string(), levels, sampler: SamplerConfig::default() }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Gives up the pixels, after which the page cannot be uploaded again.
+    pub fn release(&mut self) {
+        self.levels = Vec::new();
+    }
+
+    /// Whether `gpu` takes the page. The device would panic instead of refusing.
+    fn check(&self, gpu: &GpuContext) -> Result<(), RenderError> {
+        let max_side = gpu.device.limits().max_texture_dimension_2d;
+        let message = match self.levels.first() {
+            None => "its pixels were released".to_string(),
+            Some(page) if page.width.max(page.height) > max_side => {
+                format!("{}x{} is larger than this GPU's {max_side} pixels a side", page.width, page.height)
+            }
+            Some(_) => return Ok(()),
+        };
+        Err(RenderError::Texture { label: self.label.clone(), message })
+    }
 }
 
 fn address_mode(wrap: TextureWrap) -> wgpu::AddressMode {
@@ -383,18 +411,41 @@ impl TextureCache {
 
     /// Puts `pages` and the placeholder in place of what is held. On an error
     /// the old textures stay.
-    pub fn replace_all(&mut self, gpu: &GpuContext, pages: &[Page<'_>]) -> Result<(), RenderError> {
-        let textures = std::mem::take(&mut self.textures);
-        let fallback = self.fallback.take();
+    pub fn replace_all(&mut self, gpu: &GpuContext, pages: &[PreparedPage]) -> Result<(), RenderError> {
+        let mut upload = self.begin_upload(gpu, pages)?;
+        // The queue holds a copy of each page until the GPU has read it. Waiting for
+        // that kept 220 MB less in use for three pages of 4096 pixels (Direct3D 12).
+        // Only memory depends on it, so a GPU that takes long is not waited for, and
+        // `PollType::Wait` could block for a minute.
+        let deadline = Instant::now() + UPLOAD_WAIT;
+        while !upload.go_on(gpu, pages, usize::MAX) {
+            gpu.queue.submit([]);
+            let read = || gpu.device.poll(wgpu::PollType::Poll).is_ok_and(|status| status.is_queue_empty());
+            while !read() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.finish_upload(gpu, upload)
+    }
+
+    /// Begins to upload `pages` beside the textures held, which stay in use
+    /// until [`TextureCache::finish_upload`].
+    pub fn begin_upload(&self, gpu: &GpuContext, pages: &[PreparedPage]) -> Result<TextureUpload, RenderError> {
+        pages.iter().try_for_each(|page| page.check(gpu))?;
+        let (layout, samplers) = (self.layout.clone(), self.samplers.clone());
+        let textures = TextureCache { layout, textures: Vec::new(), samplers, fallback: None };
+        Ok(TextureUpload { textures, page: PageUpload::default() })
+    }
+
+    /// Puts what was uploaded, and the placeholder, in place of what is held.
+    pub fn finish_upload(&mut self, gpu: &GpuContext, upload: TextureUpload) -> Result<(), RenderError> {
+        let mut textures = upload.textures;
         // The placeholder goes after the pages, so their slots stay put: a mesh
         // naming a page past the list is drawn like a missing one instead of
         // vanishing.
-        let done = self.upload_all(gpu, pages).and_then(|()| self.install_fallback(gpu).map(drop));
-        if done.is_err() {
-            self.textures = textures;
-            self.fallback = fallback;
-        }
-        done
+        textures.install_fallback(gpu)?;
+        *self = textures;
+        Ok(())
     }
 
     /// Uploads an image and returns the id assigned to it.
@@ -406,84 +457,84 @@ impl TextureCache {
         premultiplied_alpha: bool,
         sampler: SamplerConfig,
     ) -> Result<TextureId, RenderError> {
-        let levels = mip_levels(&(label, image, premultiplied_alpha, sampler), max_side(gpu))?;
-        Ok(self.upload_levels(gpu, label, &levels, sampler))
+        self.upload_page(gpu, &PreparedPage::new(label, image, premultiplied_alpha, sampler)?)
     }
 
-    /// Uploads several pages, which get their ids in the order of `pages`.
-    /// Quicker than one [`TextureCache::upload`] after another.
-    pub fn upload_all(&mut self, gpu: &GpuContext, pages: &[Page<'_>]) -> Result<(), RenderError> {
-        let max_side = max_side(gpu);
-        let levels = a2d_core::parallel_map(pages, |page| mip_levels(page, max_side));
-        // The queue holds a copy of each page until the GPU has read it. Waiting for
-        // that kept 220 MB less in use for three pages of 4096 pixels (Direct3D 12).
-        // Only memory depends on it, so a GPU that takes long is not waited for, and
-        // `PollType::Wait` could block for a minute.
-        let deadline = Instant::now() + UPLOAD_WAIT;
-        for ((label, _, _, sampler), levels) in pages.iter().zip(levels) {
-            self.upload_levels(gpu, label, &levels?, *sampler);
-            gpu.queue.submit([]);
-            let read = || gpu.device.poll(wgpu::PollType::Poll).is_ok_and(|status| status.is_queue_empty());
-            while !read() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        Ok(())
+    fn upload_page(&mut self, gpu: &GpuContext, page: &PreparedPage) -> Result<TextureId, RenderError> {
+        page.check(gpu)?;
+        let id = TextureId(self.textures.len() as u32);
+        let mut begun = PageUpload::default();
+        while !self.upload_part(gpu, page, &mut begun, usize::MAX) {}
+        Ok(id)
     }
 
-    fn upload_levels(
-        &mut self,
-        gpu: &GpuContext,
-        label: &str,
-        levels: &[Cow<'_, Rgba8Image>],
-        sampler: SamplerConfig,
-    ) -> TextureId {
-        let size = |of: &Rgba8Image| wgpu::Extent3d { width: of.width, height: of.height, depth_or_array_layers: 1 };
-        let image = &levels[0];
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: size(image),
-            mip_level_count: levels.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // Not Srgb: the shader must see the stored values. See shader.wgsl.
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+    /// Uploads the next rows of `page`, worth `bytes` but one at least. The last
+    /// ones make it the next texture, and `begun` is then ready for another page.
+    /// Returns whether they were the last.
+    fn upload_part(&mut self, gpu: &GpuContext, page: &PreparedPage, begun: &mut PageUpload, bytes: usize) -> bool {
+        let Some(image) = page.levels.first() else { return true };
+        let size = |width, height| wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = begun.texture.get_or_insert_with(|| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&page.label),
+                size: size(image.width, image.height),
+                mip_level_count: page.levels.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // Not Srgb: the shader must see the stored values. See shader.wgsl.
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                // Nothing is ever drawn into a page. But wgpu clears one that is sent
+                // in parts, and only on a render target does it do so without
+                // copying zeros all over it, which held up a frame for 0.3 s.
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
         });
 
-        for (mip_level, level) in (0..).zip(levels) {
+        let mut left = bytes;
+        while let Some(level) = page.levels.get(begun.level) {
+            if left == 0 {
+                return false;
+            }
+            let row_bytes = level.width as usize * 4;
+            let rows = (left / row_bytes).clamp(1, level.height as usize - begun.row);
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level,
-                    origin: wgpu::Origin3d::ZERO,
+                    texture,
+                    mip_level: begun.level as u32,
+                    origin: wgpu::Origin3d { x: 0, y: begun.row as u32, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &level.pixels,
+                &level.pixels[begun.row * row_bytes..][..rows * row_bytes],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(level.width * 4),
-                    rows_per_image: Some(level.height),
+                    bytes_per_row: Some(row_bytes as u32),
+                    rows_per_image: Some(rows as u32),
                 },
-                size(level),
+                size(level.width, rows as u32),
             );
+            left = left.saturating_sub(rows * row_bytes);
+            begun.row += rows;
+            if begun.row == level.height as usize {
+                (begun.level, begun.row) = (begun.level + 1, 0);
+            }
         }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.sampler(gpu, sampler);
+        let sampler = self.sampler(gpu, page.sampler);
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
+            label: Some(&page.label),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-
-        let id = TextureId(self.textures.len() as u32);
         self.textures.push(GpuTexture { width: image.width, height: image.height, bind_group });
-        id
+        *begun = PageUpload::default();
+        true
     }
 
     /// Uploads a page from encoded PNG bytes.
@@ -500,12 +551,8 @@ impl TextureCache {
     }
 
     /// Installs a placeholder used for any page that could not be uploaded.
-    ///
-    /// Magenta, because a missing texture should be obvious on sight rather
-    /// than blending in as a plausible-looking grey.
     pub fn install_fallback(&mut self, gpu: &GpuContext) -> Result<TextureId, RenderError> {
-        let image = Rgba8Image::solid(2, 2, [255, 0, 255, 255]);
-        let id = self.upload(gpu, "missing texture placeholder", &image, false, SamplerConfig::default())?;
+        let id = self.upload_page(gpu, &PreparedPage::placeholder("missing texture placeholder"))?;
         self.fallback = Some(id);
         Ok(id)
     }
@@ -541,6 +588,33 @@ impl TextureCache {
                 })
             })
             .clone()
+    }
+}
+
+/// How far the upload of one page has come.
+#[derive(Debug, Default)]
+struct PageUpload {
+    texture: Option<wgpu::Texture>,
+    level: usize,
+    row: usize,
+}
+
+/// Pages on their way to the GPU, a part at a time, so that frames can be drawn
+/// in between.
+#[derive(Debug)]
+pub struct TextureUpload {
+    textures: TextureCache,
+    page: PageUpload,
+}
+
+impl TextureUpload {
+    /// Uploads the next part of `pages`, which are the ones it began with: about
+    /// `bytes`, and never of two pages. Returns whether nothing is left.
+    pub fn go_on(&mut self, gpu: &GpuContext, pages: &[PreparedPage], bytes: usize) -> bool {
+        if let Some(page) = pages.get(self.textures.len()) {
+            self.textures.upload_part(gpu, page, &mut self.page, bytes);
+        }
+        self.textures.len() >= pages.len()
     }
 }
 
@@ -803,15 +877,13 @@ mod tests {
         let image = Rgba8Image::solid(5, 2, [200, 100, 0, 128]);
         let levels = |premultiplied, min_filter| {
             let sampler = SamplerConfig { min_filter, ..Default::default() };
-            mip_levels(&("page", &image, premultiplied, sampler), 5).unwrap()
+            PreparedPage::new("page", &image, premultiplied, sampler).unwrap().levels
         };
-        let sizes = |levels: &[Cow<'_, Rgba8Image>]| levels.iter().map(|l| (l.width, l.height)).collect::<Vec<_>>();
+        let sizes = |levels: &[Rgba8Image]| levels.iter().map(|l| (l.width, l.height)).collect::<Vec<_>>();
         let all = levels(false, TextureFilter::Linear);
         assert_eq!(sizes(&all), [(5, 2), (2, 1), (1, 1)]);
         assert!(all.iter().all(|l| l.pixels[..4] == [100, 50, 0, 128]));
-        assert_eq!(sizes(&levels(true, TextureFilter::Nearest)), [(5, 2)]);
-        assert_eq!(*levels(true, TextureFilter::Nearest)[0], image);
-        assert!(mip_levels(&("page", &image, true, SamplerConfig::default()), 4).is_err());
+        assert_eq!(levels(true, TextureFilter::Nearest), std::slice::from_ref(&image));
     }
 
     #[test]
