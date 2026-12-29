@@ -32,6 +32,18 @@ pub struct ModelEntry {
     /// cannot read (a raw bundle): remembering it would only produce a load
     /// failure on every later start.
     pub reopenable: bool,
+    /// Whether the last try to open it, or a window opened for it, failed.
+    pub failed: bool,
+}
+
+impl ModelEntry {
+    /// What the tray menu calls it. One that failed can still be picked.
+    pub fn label(&self) -> String {
+        match self.failed {
+            true => format!("{} (could not be opened)", self.display_name),
+            false => self.display_name.clone(),
+        }
+    }
 }
 
 /// A drag in progress.
@@ -178,6 +190,13 @@ impl ViewerState {
         state.apply_settings();
         state.dirty = false;
         state
+    }
+
+    /// Has no effect on the active model, which can be seen to be open.
+    pub(crate) fn set_failed(&mut self, index: usize, failed: bool) {
+        if let Some(model) = self.models.get_mut(index) {
+            model.failed = failed && index != self.active;
+        }
     }
 
     /// Replaces the active model's entry once it has been opened, which is when
@@ -625,7 +644,22 @@ mod tests {
             animations: animations.iter().map(|a| a.to_string()).collect(),
             default_animation: None,
             reopenable: true,
+            failed: false,
         }
+    }
+
+    #[test]
+    fn a_model_that_failed_says_so_until_it_is_on_show() {
+        let mut s = state();
+        s.set_failed(1, true);
+        assert_eq!(s.models()[1].label(), "villain (could not be opened)");
+        assert_eq!(s.models()[0].label(), "hero");
+        s.select_model(1);
+        s.set_active_entry(entry("villain", &["idle"]));
+        assert_eq!(s.models()[1].label(), "villain");
+        s.set_failed(1, true);
+        assert_eq!(s.models()[1].label(), "villain", "it is on show");
+        s.set_failed(9, true); // no such model
     }
 
     /// What the next-model key does when the model opens.

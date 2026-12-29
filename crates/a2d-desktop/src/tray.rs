@@ -9,7 +9,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::config::SPEEDS;
-use crate::state::ViewerState;
+use crate::state::{ModelEntry, ViewerState};
 
 /// Why the tray could not be created.
 ///
@@ -123,6 +123,8 @@ pub struct Tray {
     speeds: Vec<CheckMenuItem>,
     /// One per model, or none when there is no choice to make.
     models: Vec<CheckMenuItem>,
+    /// Those that can be opened in a new window, by model index.
+    opens: Vec<(usize, MenuItem)>,
     /// One per animation of the model the tray was built for, so the check mark
     /// can follow what is showing rather than only what was picked.
     animations: Vec<CheckMenuItem>,
@@ -145,20 +147,23 @@ impl Tray {
 
         // Models, when there is a choice to make.
         let mut model_items = Vec::new();
+        let mut open_items = Vec::new();
         if state.models().len() > 1 {
             let models = Submenu::new("Model", true);
             let open = Submenu::new("Open in new window", true);
             for (i, entry) in state.models().iter().enumerate() {
                 let active = i == state.active_index();
-                let item = CheckMenuItem::with_id(model_id(i), &entry.display_name, true, active, None);
+                let item = CheckMenuItem::with_id(model_id(i), entry.label(), true, active, None);
                 models.append(&item)?;
                 model_items.push(item);
                 if entry.reopenable && !active {
-                    open.append(&MenuItem::with_id(open_id(i), &entry.display_name, true, None))?;
+                    let item = MenuItem::with_id(open_id(i), entry.label(), true, None);
+                    open.append(&item)?;
+                    open_items.push((i, item));
                 }
             }
             menu.append(&models)?;
-            if !open.items().is_empty() {
+            if !open_items.is_empty() {
                 menu.append(&open)?;
             }
         }
@@ -219,6 +224,7 @@ impl Tray {
             half_rate,
             speeds,
             models: model_items,
+            opens: open_items,
             animations: animation_items,
         })
     }
@@ -247,11 +253,13 @@ impl Tray {
         check_only(&self.animations, state.shown_index());
     }
 
-    /// Says at model `index`, called `name`, that it could not be opened. It can
-    /// still be picked, and the menu built after the next switch lists it as before.
-    pub fn mark_unopened(&self, index: usize, name: &str) {
+    /// Writes the label of model `index` anew.
+    pub fn relabel(&self, index: usize, model: &ModelEntry) {
         if let Some(item) = self.models.get(index) {
-            item.set_text(format!("{name} (could not be opened)"));
+            item.set_text(model.label());
+        }
+        if let Some((_, item)) = self.opens.iter().find(|(i, _)| *i == index) {
+            item.set_text(model.label());
         }
     }
 }

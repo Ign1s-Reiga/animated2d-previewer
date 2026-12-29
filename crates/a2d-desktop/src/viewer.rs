@@ -271,6 +271,7 @@ impl LoadedModel {
             animations: self.model.animations().iter().map(|a| a.name.clone()).collect(),
             default_animation: self.model.default_animation().map(str::to_string),
             reopenable: self.reopenable,
+            failed: false,
         }
     }
 
