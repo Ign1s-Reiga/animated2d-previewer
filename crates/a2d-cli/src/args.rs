@@ -100,7 +100,7 @@ where
             let reopen = split.positional.is_empty() && split.output.is_none() && split.game.is_none();
             // `-o` names a directory to write the rendered frames into.
             Ok(Command::Preview {
-                package: if reopen { None } else { Some(one_path(split.positional, "preview <package>")?) },
+                package: if reopen { None } else { Some(one_path(split.positional, "preview <input>")?) },
                 out: split.output,
                 exit_after: split.exit_after,
                 hidden: split.hidden,
@@ -227,8 +227,8 @@ COMMANDS:
     inspect  <input>                        identify assets and report what would load
     import   <input> -o <out.a2dpack>       reconstruct a normalized package
     validate <package.a2dpack>              check a package for missing or unsupported data
-    preview  <package.a2dpack> [-o <dir>]   open the viewer, or render frames to <dir>
-                                            (--game applies to a Unity bundle)
+    preview  <input> [-o <dir>]             open the viewer, or render frames to <dir>;
+                                            takes a package or whatever import does
     preview                                 reopen the character the viewer last showed
     help                                    show this text
     version                                 show the version

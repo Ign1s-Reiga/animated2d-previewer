@@ -245,6 +245,26 @@ fn packages_of_both_families_are_remembered_and_reopened() {
 }
 
 #[test]
+fn a_folder_that_is_no_package_opens_but_is_not_remembered() {
+    let (dir, package, config_dir) = prepare("folder");
+    let Some(_) = run_or_skip(&package, &config_dir) else { return };
+    std::fs::remove_file(dir.path().join("hero.png")).expect("the page should go");
+
+    let Some(stdout) = run_or_skip(dir.path(), &config_dir) else { return };
+    assert!(presented_frames(&stdout) > 0, "{stdout}");
+    assert_eq!(stdout.matches("missing texture page: hero.png").count(), 1, "the import's own note:\n{stdout}");
+    assert!(!stdout.contains("recorded at import"), "{stdout}");
+    let (config, _) = Config::load_from(&config_dir.join("config.json"));
+    let remembered: Vec<_> = config.models.iter().map(|m| &m.package).collect();
+    assert_eq!(remembered, [&package]);
+    assert_eq!(config.active_model().map(|m| &m.package), Some(&package), "the one to reopen");
+
+    let output = run_viewer(Some(&dir.path().join("config")), &config_dir, true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("no Spine skeleton found"), "{stderr}");
+}
+
+#[test]
 fn a_second_run_restores_what_the_first_one_saved() {
     // Persistence is only worth anything if it survives a restart, which needs
     // two real processes sharing one config directory.
@@ -398,7 +418,7 @@ fn reopening_with_nothing_remembered_says_how_to_open_a_character() {
     let output = run_viewer(None, &dir.path().join("config"), true);
     assert!(!output.status.success(), "there is nothing to reopen");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("animated2d preview <package>"), "{stdout}");
+    assert!(stdout.contains("animated2d preview <input>"), "{stdout}");
 }
 
 #[test]

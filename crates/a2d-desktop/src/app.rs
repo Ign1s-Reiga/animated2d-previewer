@@ -244,14 +244,7 @@ pub fn run_with(
     let mut entries: Vec<_> = preloaded.iter().map(LoadedModel::entry).collect();
     for path in paths {
         match Manifest::read_from(&path) {
-            Ok(manifest) => entries.push(ModelEntry {
-                package: path,
-                display_name: manifest.display_name,
-                animations: Vec::new(),
-                default_animation: None,
-                reopenable: true,
-                failed: false,
-            }),
+            Ok(manifest) => entries.push(ModelEntry::unopened(path, manifest.display_name, true)),
             Err(e) => report.note(format!("{} could not be loaded: {e}", path.display())),
         }
     }
@@ -1189,6 +1182,29 @@ impl App {
         }
     }
 
+    /// Shows what was dropped onto the window, and lists it for the rest of the run.
+    fn open_dropped(&mut self, path: &Path) {
+        let path = absolute_path(path);
+        let name = match Manifest::read_from(&path) {
+            Ok(manifest) => manifest.display_name,
+            Err(_) => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+        };
+        let index = self.state.list(ModelEntry::unopened(path, name, false));
+        self.switch.want([index]);
+        self.rebuild_tray();
+    }
+
+    /// Makes the tray menu anew. Its items belong to the models and the active
+    /// model's animations it was made for.
+    fn rebuild_tray(&mut self) {
+        if let Some(old) = self.tray.take() {
+            match Tray::new(&self.state, Some(old)) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(e) => self.report.note(format!("tray could not be rebuilt: {e}")),
+            }
+        }
+    }
+
     fn change_animation(&mut self, change: impl FnOnce(&mut ViewerState) -> bool) {
         if !change(&mut self.state) {
             return;
@@ -1229,14 +1245,7 @@ impl App {
             let _ = active.viewer.play(name, Duration::ZERO);
         }
         active.viewer.reset_idle();
-        // The tray's animation items belong to the model it was built for, so
-        // build the menu again for the new one.
-        if let Some(old) = self.tray.take() {
-            match Tray::new(&self.state, Some(old)) {
-                Ok(tray) => self.tray = Some(tray),
-                Err(e) => self.report.note(format!("tray could not be rebuilt: {e}")),
-            }
-        }
+        self.rebuild_tray();
     }
 
     fn save_config(&mut self, report: &mut LoadReport) {
@@ -1405,6 +1414,9 @@ impl ApplicationHandler<MenuFrame> for App {
                     self.state.zoom_by(1.1f32.powf(steps));
                 }
             }
+
+            // One for each file or folder. The last one is shown.
+            WindowEvent::DroppedFile(path) => self.open_dropped(&path),
 
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let command = match event.logical_key.as_ref() {
