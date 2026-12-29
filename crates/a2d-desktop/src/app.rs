@@ -936,7 +936,7 @@ impl App {
 
         match active.viewer.update(dt, paused) {
             Ok(Some(variation)) => {
-                // Play the variation once, then queue the standing idle back.
+                // Play the variation; the viewer knows what follows it.
                 if let Err(e) = active.viewer.start_idle_variation(&variation, selected.as_deref(), IDLE_MIX) {
                     self.report.note(format!("idle variation {variation:?} could not start: {e}"));
                 }

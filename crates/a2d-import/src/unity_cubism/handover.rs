@@ -361,7 +361,7 @@ fn handover_of<'a>(
     if !(mix.is_finite() && mix >= 0.0) {
         return Err(format!("has a mix of {mix}s"));
     }
-    Ok(Some(Handover { animation: target.name.clone(), at, mix }))
+    Ok(Some(Handover { animation: target.name.clone(), at, mix, starts_in: None }))
 }
 
 /// Anything on a state that changes how fast or from where its clip plays. The

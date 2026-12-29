@@ -291,9 +291,10 @@ impl LoadedModel {
         self.follow = Follow {
             seen: self.model.current_animation().map(str::to_string),
             queued,
+            home: standing.clone(),
             standing,
             held: false,
-            reacting: false,
+            reacting: start_of(self.model.as_ref(), name).is_some(),
         };
         Ok(())
     }
@@ -313,13 +314,28 @@ impl LoadedModel {
     ///
     /// While a variation plays, the shown animation (and the tray check) is the
     /// variation, so choosing the pick again then replays it.
-    /// Fails without touching playback when either name is unknown.
+    ///
+    /// One that leads from here to another resting animation leaves the character
+    /// there, and the animation the pick left it in, given while it is away, takes
+    /// it home. Neither comes back, so neither looks at `selected`.
+    /// Fails without touching playback when a name it needs is unknown.
     pub fn start_idle_variation(
         &mut self,
         variation: &str,
         selected: Option<&str>,
         mix: Duration,
     ) -> Result<(), ViewerError> {
+        let home = self.follow.home.as_deref() == Some(variation) && self.follow.standing != self.follow.home;
+        // One that starts elsewhere is an ordinary variation: it comes back here.
+        let start = start_of(self.model.as_ref(), variation);
+        if home || (start.is_some() && start == self.follow.standing) {
+            self.follow.queued = play_picked(self.model.as_mut(), variation, mix)?;
+            self.follow.standing = resting_place(self.model.as_ref(), variation);
+            self.follow.seen = self.model.current_animation().map(str::to_string);
+            // On its way, so a click finds no pose its animation could open on.
+            self.follow.reacting = true;
+            return Ok(());
+        }
         let back = self.follow.standing.clone().or_else(|| selected.map(str::to_string));
         start_idle_variation(self.model.as_mut(), variation, back.as_deref(), mix)?;
         self.follow.seen = self.model.current_animation().map(str::to_string);
@@ -342,14 +358,16 @@ impl LoadedModel {
     /// followed by the resting animation. An animation that hands back to the
     /// resting one by the source's own word goes through that hand-back (its
     /// time and crossfade); any other plays once and has the resting animation
-    /// queued behind it, like an idle variation. The user's pick is untouched.
+    /// queued behind it, like an idle variation. One that leads from the
+    /// resting animation to another leaves the character there. The user's pick is untouched.
     ///
     /// A click while a reaction is still playing is ignored, and so is one
     /// while `paused` (a reaction could not advance, and would play on resume).
     /// A reaction may interrupt an idle variation or a picked one-shot: the
     /// user's pick and the resting animation stay as they were, and the
-    /// character returns to the resting one afterwards. Returns the reaction
-    /// started, or `None` when nothing was.
+    /// character returns to the resting one afterwards. It does not interrupt
+    /// a variation that leads to another resting animation. Returns the
+    /// reaction started, or `None` when nothing was.
     /// Fails without touching playback when an animation cannot be started.
     pub fn react(&mut self, point: Vec2, mix: Duration, paused: bool) -> Result<Option<String>, ViewerError> {
         // A cyclic pick never settles, so a reaction could not hand back to
@@ -380,6 +398,10 @@ impl LoadedModel {
             return Ok(None);
         };
 
+        // One that starts here leads on; one that starts elsewhere, played for
+        // want of a better, comes back here like any other.
+        let here = start_of(self.model.as_ref(), &pick).as_ref() == Some(&standing);
+        let standing = if here { resting_place(self.model.as_ref(), &pick).unwrap_or(standing) } else { standing };
         // The source's hand-back is used when it ends where the character
         // rests; one that ends elsewhere would leave it there instead.
         let hands_back = resting_place(self.model.as_ref(), &pick).as_deref() == Some(standing.as_str())
@@ -427,7 +449,7 @@ impl LoadedModel {
             self.follow.held = false;
             self.idle.reset();
         }
-        Ok(self.idle.update(dt.as_secs_f32()))
+        Ok(self.idle.update(dt.as_secs_f32(), self.follow.standing.as_deref(), self.follow.home.as_deref()))
     }
 
     /// Gives up the pixels of the pages once they are uploaded, unless `kept`.
@@ -566,16 +588,8 @@ impl Viewer {
         self.model.shown_animation()
     }
 
-    /// Plays an idle variation once on the active model, then returns to
-    /// where the character rests, looping.
-    ///
-    /// That is `selected` (the animation the user chose), unless the choice
-    /// hands back to another animation: then it is the one the character
-    /// returned to, so a variation never replays an emotion.
-    ///
-    /// While a variation plays, the shown animation (and the tray check) is the
-    /// variation, so choosing the pick again then replays it.
-    /// Fails without touching playback when either name is unknown.
+    /// Plays an idle variation on the active model; see
+    /// [`LoadedModel::start_idle_variation`].
     pub fn start_idle_variation(
         &mut self,
         variation: &str,
@@ -757,6 +771,12 @@ fn handover_of(model: &dyn AnimatedModel, name: &str) -> Option<Handover> {
     (then.animation != name && model.animations().iter().any(|a| a.name == then.animation)).then_some(then)
 }
 
+/// The resting animation `name` starts in, when it is one that leads from there
+/// to another, or back.
+fn start_of(model: &dyn AnimatedModel, name: &str) -> Option<String> {
+    handover_of(model, name)?.starts_in
+}
+
 /// Where a character ends up after `name`: follows the usable handovers until
 /// an animation has none. `None` on a cycle, which never settles.
 fn resting_place(model: &dyn AnimatedModel, name: &str) -> Option<String> {
@@ -815,10 +835,13 @@ struct Follow {
     /// The animation the character rests in after the user's pick: the pick
     /// itself, or, for a pick that hands back, where it hands back to.
     standing: Option<String>,
+    /// Where the user's pick left the character. `standing` moves away from it
+    /// when an animation leads to another resting one.
+    home: Option<String>,
     /// Whether the idle timer is held because something else is playing.
     held: bool,
-    /// Whether a click's reaction is still playing, from the click until the
-    /// character is back on `standing`.
+    /// Whether a click's reaction, or an animation that leads to another resting
+    /// one, is still playing: until the character is on `standing`.
     reacting: bool,
 }
 
@@ -1125,7 +1148,7 @@ mod tests {
         a2d_core::AnimationInfo {
             name: name.into(),
             duration: 2.0,
-            then: then.map(|(animation, at, mix)| Handover { animation: animation.into(), at, mix }),
+            then: then.map(|(animation, at, mix)| Handover { animation: animation.into(), at, mix, starts_in: None }),
         }
     }
 
@@ -1288,7 +1311,7 @@ mod tests {
                 .queued()
         );
         let mut follow =
-            Follow { seen: Some("bow".into()), queued, standing: Some("idle".into()), held: false, reacting: false };
+            Follow { seen: Some("bow".into()), queued, standing: Some("idle".into()), ..Follow::default() };
 
         assert!(!follow.observe(&mut model), "nothing changed yet");
         assert_eq!(log.lock().unwrap().played.len(), 2);
@@ -1314,7 +1337,7 @@ mod tests {
         let (mut model, log) = emotions();
         let queued = play_picked(&mut model, "smile", MIX).unwrap();
         let mut follow =
-            Follow { seen: Some("smile".into()), queued, standing: Some("idle".into()), held: false, reacting: false };
+            Follow { seen: Some("smile".into()), queued, standing: Some("idle".into()), ..Follow::default() };
         // `bow` is not what was queued.
         log.lock().unwrap().next = Some("bow".into());
         model.update(FRAME).unwrap();
@@ -1381,8 +1404,11 @@ mod tests {
         let (model, log) = emotions();
         let mut m = loaded(model);
         m.play("idle_b", MIX).unwrap();
-        m.start_idle_variation("idle", Some("idle_b"), MIX).unwrap();
-        assert_eq!(log.lock().unwrap().played.last().unwrap().0, "idle_b");
+        for variation in ["idle", "idle_b"] {
+            m.start_idle_variation(variation, Some("idle_b"), MIX).unwrap();
+            assert_eq!(log.lock().unwrap().played.last().unwrap().0, "idle_b");
+            assert!(log.lock().unwrap().played.last().unwrap().1.queued, "played once, then back");
+        }
     }
 
     // ---- self handovers and where a pick settles ----
@@ -1403,7 +1429,7 @@ mod tests {
         assert_eq!(queued.as_deref(), Some("b"));
         let played = log.lock().unwrap().played.clone();
         assert!(played[1].1.looping, "b has no usable handover, so it loops");
-        let mut follow = Follow { seen: Some("a".into()), queued, standing: None, held: false, reacting: false };
+        let mut follow = Follow { seen: Some("a".into()), queued, standing: None, ..Follow::default() };
         log.lock().unwrap().next = Some("b".into());
         model.update(FRAME).unwrap();
         assert!(follow.observe(&mut model));
@@ -1801,6 +1827,103 @@ mod tests {
     fn take_over(lm: &mut LoadedModel, log: &Arc<Mutex<Log>>, name: &str) {
         log.lock().unwrap().next = Some(name.to_string());
         lm.update(FRAME, false).unwrap();
+    }
+
+    /// `touch_1` leads from `idle` to `idle1`, `touch_2` back; nothing leads out of `idle2`.
+    fn rooms() -> (Scripted, Arc<Mutex<Log>>) {
+        let way = |name: &str, from: &str, to: &str| {
+            let mut info = info(name, Some((to, 2.0, 0.25)));
+            info.then.as_mut().unwrap().starts_in = Some(from.into());
+            info
+        };
+        scripted(vec![
+            info("idle", None),
+            info("idle1", None),
+            info("idle2", None),
+            way("touch_1", "idle", "idle1"),
+            way("touch_2", "idle1", "idle"),
+            way("touch_3", "idle1", "idle2"),
+        ])
+    }
+
+    /// Updates past the idle interval and starts what is due, as the host does.
+    fn vary(m: &mut LoadedModel) -> Option<String> {
+        m.idle.interval = (0.5, 0.5);
+        m.idle.reset();
+        let due = (0..60).find_map(|_| m.update(Duration::from_millis(10), false).unwrap())?;
+        m.start_idle_variation(&due, Some("idle"), MIX).unwrap();
+        Some(due)
+    }
+
+    #[test]
+    fn a_click_leads_on_to_the_next_resting_animation_and_the_idle_timer_leads_home() {
+        let (model, log) = rooms();
+        let mut m = resting(model, &log, false, None, true);
+        assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().as_deref(), Some("touch_1"));
+        assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap(), None, "still on its way");
+        take_over(&mut m, &log, "idle1");
+        // No `touch_1` from here: only what starts in `idle1` fits. The timer leads home.
+        assert_eq!(vary(&mut m).as_deref(), Some("touch_2"));
+        assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap(), None, "still on its way");
+        take_over(&mut m, &log, "idle");
+        let played: Vec<_> =
+            log.lock().unwrap().played.iter().map(|(n, o)| (n.clone(), o.looping, o.queued, o.handover_at)).collect();
+        let end = Some(Duration::from_secs(2));
+        assert_eq!(
+            played,
+            [
+                ("touch_1".to_string(), false, false, None),
+                ("idle1".to_string(), true, true, end),
+                ("touch_2".to_string(), false, false, None),
+                ("idle".to_string(), true, true, end),
+            ]
+        );
+        assert!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().is_some(), "home again");
+    }
+
+    #[test]
+    fn a_resting_animation_nothing_leads_out_of_crossfades_home_but_a_picked_one_stays() {
+        let (model, log) = rooms();
+        let mut m = resting(model, &log, false, None, true);
+        m.start_idle_variation("touch_1", Some("idle"), MIX).unwrap();
+        take_over(&mut m, &log, "idle1");
+        m.start_idle_variation("touch_3", Some("idle"), MIX).unwrap();
+        take_over(&mut m, &log, "idle2");
+        assert_eq!(vary(&mut m).as_deref(), Some("idle"));
+        assert_eq!(log.lock().unwrap().played.last().unwrap(), &("idle".into(), PlayOptions::looping().with_mix(MIX)));
+        assert_eq!(vary(&mut m).as_deref(), Some("touch_1"), "home, so it goes out again");
+        m.play("idle2", MIX).unwrap();
+        assert_eq!(vary(&mut m), None, "the user's own pick");
+        m.play("touch_1", MIX).unwrap();
+        assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap(), None, "still on its way");
+    }
+
+    #[test]
+    fn a_reaction_that_starts_in_another_resting_animation_comes_back_to_the_pick() {
+        let mut touch = info("touch_head", Some(("idle", 2.0, 0.25)));
+        touch.then.as_mut().unwrap().starts_in = Some("idle".into());
+        let (model, log) = scripted(vec![info("idle", None), info("idle1", None), info("login", None), touch]);
+        let mut m = resting(model, &log, false, None, true);
+        m.play("login", MIX).unwrap();
+        assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().as_deref(), Some("touch_head"));
+        assert_eq!(
+            log.lock().unwrap().played.last().unwrap(),
+            &("login".into(), PlayOptions::looping().with_mix(MIX).queued())
+        );
+        take_over(&mut m, &log, "login");
+        assert!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().is_some(), "at rest again");
+        // The idle timer may give it too, by its name, where nothing leads anywhere.
+        take_over(&mut m, &log, "login");
+        m.start_idle_variation("touch_head", Some("login"), MIX).unwrap();
+        assert_eq!(log.lock().unwrap().played.last().unwrap().0, "login");
+    }
+
+    #[test]
+    fn a_reaction_that_hands_on_elsewhere_without_a_start_comes_back_to_rest() {
+        let (model, log) = scripted(vec![info("idle", None), info("nap", None), info("yawn", Some(("nap", 1.0, 0.2)))]);
+        let mut m = resting(model, &log, false, None, true);
+        assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().as_deref(), Some("yawn"));
+        assert_eq!(log.lock().unwrap().played.last().unwrap().0, "idle");
     }
 
     fn tappable() -> (Scripted, Arc<Mutex<Log>>) {

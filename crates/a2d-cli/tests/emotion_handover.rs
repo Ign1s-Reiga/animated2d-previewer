@@ -21,8 +21,10 @@ fn model() -> LoadedModel {
     }
     ir.default_motion = Some("idle".into());
     for (from, to, at) in [("wave", "idle", 0.75), ("bow", "wave", 0.5)] {
-        ir.handovers
-            .push(MotionHandover { from: from.into(), handover: Handover { animation: to.into(), at, mix: 0.25 } });
+        ir.handovers.push(MotionHandover {
+            from: from.into(),
+            handover: Handover { animation: to.into(), at, mix: 0.25, starts_in: None },
+        });
     }
     let cubism = a2d_cubism::GenericCubismModel::load(ir.clone(), "emotions");
     LoadedModel::from_parts(

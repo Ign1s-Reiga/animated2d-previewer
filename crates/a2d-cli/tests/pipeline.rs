@@ -95,7 +95,7 @@ fn the_manifest_matches_its_committed_golden() {
     let actual = std::fs::read_to_string(package_dir.join("manifest.json")).unwrap();
     let expected = "\
 {
-  \"formatVersion\": 18,
+  \"formatVersion\": 19,
   \"modelType\": \"spine\",
   \"sourceGame\": \"generic\",
   \"sourceFormat\": \"spine-3.8\",
@@ -234,7 +234,12 @@ fn validate_prints_the_default_motion_and_the_handovers_of_a_cubism_package() {
     ir.default_motion = Some("idle".into());
     ir.handovers.push(MotionHandover {
         from: "wave".into(),
-        handover: a2d_core::Handover { animation: "idle".into(), at: 2.75, mix: 0.25 },
+        handover: a2d_core::Handover { animation: "idle".into(), at: 2.75, mix: 0.25, starts_in: None },
+    });
+    ir.motions.push(Motion { name: "touch".into(), duration: 1.0, ..Motion::default() });
+    ir.handovers.push(MotionHandover {
+        from: "touch".into(),
+        handover: a2d_core::Handover { animation: "wave".into(), at: 1.0, mix: 0.25, starts_in: Some("idle".into()) },
     });
     let dir = temp_dir("validate-handovers");
     let package_dir = dir.path().join("model.a2dpack");
@@ -242,7 +247,8 @@ fn validate_prints_the_default_motion_and_the_handovers_of_a_cubism_package() {
 
     let text = capture(|out| a2d_cli::validate(out, &package_dir).map(|_| ()).map_err(|e| e.to_string()));
     assert!(text.contains("default motion: idle"), "{text}");
-    assert!(text.contains("wave -> idle  at 2.750 s, mix 0.250 s"), "{text}");
+    assert!(text.contains("wave -> idle  at 2.750 s, mix 0.250 s\n"), "{text}");
+    assert!(text.contains("touch -> wave  at 1.000 s, mix 0.250 s, starts in idle\n"), "{text}");
     assert!(
         !text.contains("does not apply them yet"),
         "handovers are applied now, so validate must not say otherwise: {text}"

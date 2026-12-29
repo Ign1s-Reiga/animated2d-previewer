@@ -231,7 +231,7 @@ pub fn with_physics() -> CubismIr {
 }
 
 pub fn handover(from: &str, to: &str, at: f32, mix: f32) -> MotionHandover {
-    MotionHandover { from: from.into(), handover: Handover { animation: to.into(), at, mix } }
+    MotionHandover { from: from.into(), handover: Handover { animation: to.into(), at, mix, starts_in: None } }
 }
 
 /// `with_motions()` plus a default and one handover back to it.

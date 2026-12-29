@@ -55,4 +55,5 @@ pub use moc3::{
     RotationKeyform, WarpDeformer,
 };
 pub use model::GenericCubismModel;
+pub use motion::sample;
 pub use physics::PhysicsState;

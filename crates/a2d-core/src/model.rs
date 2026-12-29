@@ -114,7 +114,8 @@ pub struct AnimationInfo {
     /// Authored length in seconds. A looping pass may run slightly longer, to
     /// close back to its start.
     pub duration: f32,
-    /// What the source says follows this animation, if it says anything.
+    /// What follows this animation, where the source says so or the importer
+    /// could tell.
     pub then: Option<Handover>,
 }
 
@@ -122,8 +123,9 @@ pub struct AnimationInfo {
 ///
 /// After the animation this belongs to, play `animation`. The crossfade into it
 /// starts when the outgoing animation's playhead reaches `at` seconds into its
-/// pass, and lasts `mix` seconds. The source decides all three; nothing here
-/// says where it came from, so either runtime can carry one.
+/// pass, and lasts `mix` seconds. The importer sets these, from what the source
+/// states or from what its data implies; nothing here says which, so either
+/// runtime can carry one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Handover {
     /// The animation to play next.
@@ -132,6 +134,10 @@ pub struct Handover {
     pub at: f32,
     /// Seconds the crossfade lasts.
     pub mix: f32,
+    /// The resting animation whose pose this one opens on, when it leads from
+    /// one resting animation to another (or back to the same). Such an
+    /// animation fits only from there, and the character stays where it ends.
+    pub starts_in: Option<String>,
 }
 
 /// What the viewer needs to list an expression.

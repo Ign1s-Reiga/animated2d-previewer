@@ -525,7 +525,7 @@ pub struct CubismIr {
     /// stored is read. When set it names a motion in [`CubismIr::motions`].
     pub default_motion: Option<String>,
     /// Scripted returns between motions, at most one per `from`. Empty when the
-    /// source carried none or a package written before this was stored is read.
+    /// importer found none or a package written before this was stored is read.
     pub handovers: Vec<MotionHandover>,
     /// A rig that points the model at a look position (a cursor, a touch).
     /// `None` when the source carried none or a package written before this was
