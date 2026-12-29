@@ -28,6 +28,7 @@ use crate::config::{
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
 use crate::state::{Action, ModelEntry, ViewerState};
+use crate::switch::{OpenPackage, Step, Switch};
 use crate::tray::{self, Tray, TrayCommand};
 use crate::viewer::{mark_kept, take_or_open, LoadedModel, Viewer, ViewerError};
 
@@ -199,12 +200,13 @@ impl RunSummary {
 /// The config supplies the remembered window placement and selection. The
 /// decoders and importers sit above this crate in the dependency order (spec
 /// §3), so the caller supplies `open`, which loads the package to be shown, at
-/// start and on every switch, and may hand over `preloaded` models it built
-/// itself. The viewer never learns where a model came from.
+/// start and, on another thread, for every switch. It may also hand over
+/// `preloaded` models it built itself. The viewer never learns where a model
+/// came from.
 pub fn run_with(
     options: RunOptions,
     preloaded: Vec<LoadedModel>,
-    open: &dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
+    open: OpenPackage,
     report: &mut LoadReport,
 ) -> Result<RunSummary, ViewerError> {
     let (mut config, config_report) = Config::load();
@@ -270,7 +272,7 @@ pub fn run_with(
             .or_else(|| config.active_model().map(|m| m.package.clone()).filter(listed))
             .or_else(|| entries.first().map(|m| m.package.clone()))
             .ok_or(ViewerError::NoModels)?;
-        match take_or_open(&mut kept, &wanted, open, report) {
+        match take_or_open(&mut kept, &wanted, &open, report) {
             Ok(model) => {
                 if let Some(entry) = entries.iter_mut().find(|m| m.package == wanted) {
                     *entry = model.entry();
@@ -312,8 +314,7 @@ pub fn run_with(
     let started = Instant::now();
     let mut app = App {
         first: Some(shown),
-        kept,
-        open,
+        switch: Switch::new(open, kept),
         state,
         config,
         active: None,
@@ -563,13 +564,10 @@ fn cursor_icon(zone: EdgeZone) -> CursorIcon {
     }
 }
 
-struct App<'a> {
+struct App {
     /// The model to show, moved into the viewer once a device exists.
     first: Option<LoadedModel>,
-    /// Models held in memory and not on show; see [`LoadedModel`]'s `kept`.
-    kept: Vec<LoadedModel>,
-    /// Loads a package, for a switch.
-    open: &'a dyn Fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>,
+    switch: Switch,
     state: ViewerState,
     config: Config,
     active: Option<Active>,
@@ -637,7 +635,7 @@ struct App<'a> {
     failure: Option<ViewerError>,
 }
 
-impl App<'_> {
+impl App {
     /// Re-reads the refresh period of the monitor the window is on.
     ///
     /// Smoothing is off for hidden runs: they draw from `about_to_wait` with no
@@ -1138,13 +1136,13 @@ impl App<'_> {
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
             TrayCommand::NextModel => {
-                // One that cannot be opened is stepped over, or the key would
-                // stay in front of it.
-                let _ = self.state.others().into_iter().any(|index| self.change_model(index));
+                // From the one being opened, if any, or a second press would do
+                // nothing. One that cannot be opened is stepped over, or the key
+                // would stay in front of it.
+                let from = self.switch.wanted().unwrap_or(self.state.active_index());
+                self.switch.want(self.state.others(from));
             }
-            TrayCommand::SelectModel(index) => {
-                self.change_model(index);
-            }
+            TrayCommand::SelectModel(index) => self.switch.want([index]),
             TrayCommand::OpenModel(index) => self.open_model(index),
             TrayCommand::ResetPlacement => {
                 self.state.set_scale(1.0);
@@ -1190,45 +1188,20 @@ impl App<'_> {
         })
     }
 
-    /// Opens and shows a model. When that fails, the one on show stays and the tray says so.
-    /// Returns whether it is on show now and was not before.
-    fn change_model(&mut self, index: usize) -> bool {
-        let mut next = self.state.clone();
-        if !next.select_model(index) {
-            return false;
-        }
-        let Some(entry) = next.active_model() else { return false };
-        let (path, name) = (entry.package.clone(), entry.display_name.clone());
-        let Some(active) = &mut self.active else { return false };
-
-        // shortcut: the package is read on the UI thread, so the window stands
-        // still meanwhile; load on a thread when that is too long.
-        let mut own = LoadReport::new();
-        let opened = take_or_open(&mut self.kept, &path, self.open, &mut own);
-        for note in own.warnings() {
-            self.report.note(format!("{}: {note}", path.display()));
-        }
-        let shown = opened.and_then(|mut model| {
-            next.set_active_entry(model.entry());
-            let shown = active.viewer.show(&mut model);
-            // The one shown before, or on an error the one just taken.
-            if model.kept {
-                self.kept.push(model);
+    /// Goes on with showing the wanted character, if there is one.
+    fn show_wanted(&mut self) {
+        let Some(active) = &mut self.active else { return };
+        match self.switch.step(&mut self.state, &mut active.viewer, &mut self.report) {
+            None => return,
+            Some(Step::Shown) => {}
+            Some(Step::Failed(index)) => {
+                // The report is read after the viewer has closed, if at all.
+                if let (Some(tray), Some(entry)) = (&self.tray, self.state.models().get(index)) {
+                    tray.mark_unopened(index, &entry.display_name);
+                }
+                return;
             }
-            shown
-        });
-        // The time spent loading is not time the new character has moved.
-        self.last_frame = Instant::now();
-        if let Err(e) = shown {
-            self.report.note(format!("could not switch to {name}: {e}"));
-            // The report is read after the viewer has closed, if at all.
-            if let Some(tray) = &self.tray {
-                tray.mark_unopened(index, &name);
-            }
-            return false;
         }
-
-        self.state = next;
         self.drawn = None;
         active.window.set_title(&self.state.title());
         if let Some(name) = self.state.animation_name() {
@@ -1243,7 +1216,6 @@ impl App<'_> {
                 Err(e) => self.report.note(format!("tray could not be rebuilt: {e}")),
             }
         }
-        true
     }
 
     fn save_config(&mut self, report: &mut LoadReport) {
@@ -1269,7 +1241,7 @@ impl App<'_> {
     }
 }
 
-impl ApplicationHandler<MenuFrame> for App<'_> {
+impl ApplicationHandler<MenuFrame> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.active.is_some() {
             return;
@@ -1451,14 +1423,16 @@ impl ApplicationHandler<MenuFrame> for App<'_> {
             self.handle_command(TrayCommand::Quit, event_loop);
             return;
         }
+        self.show_wanted();
         self.update_hover();
         let minimized = self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true));
-        let still = self.drawn.is_some() && self.drawn == self.picture();
+        // With a character on its way there is something to come back for.
+        let still = self.drawn.is_some() && self.drawn == self.picture() && self.switch.wanted().is_none();
         // Nobody can see a minimized window, and Windows still paints it
         // whenever we ask; a paused character needs no second frame. Sleep
         // instead, waking often enough for the tray, the exit deadline and the
         // restore; input wakes the loop at once.
-        let wake = idle_wake(minimized, self.hidden, still, Instant::now());
+        let wake = idle_wake(minimized && !self.switch.is_uploading(), self.hidden, still, Instant::now());
         if wake.is_some() || event_loop.control_flow() != ControlFlow::Poll {
             // Resetting the frame and present times, on the way out of the sleep
             // too, means the first frame afterwards sees a normal delta and no

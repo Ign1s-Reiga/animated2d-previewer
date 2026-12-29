@@ -427,10 +427,10 @@ impl ViewerState {
         true
     }
 
-    /// The models that are not active, in the order the next-model key goes.
-    pub(crate) fn others(&self) -> Vec<usize> {
+    /// The models beside `index`, in the order the next-model key goes from there.
+    pub(crate) fn others(&self, index: usize) -> impl Iterator<Item = usize> + use<> {
         let count = self.models.len();
-        (1..count).map(|step| (self.active + step) % count).collect()
+        (1..count).map(move |step| (index + step) % count)
     }
 
     pub fn select_animation(&mut self, index: usize) -> bool {
@@ -630,7 +630,7 @@ mod tests {
 
     /// What the next-model key does when the model opens.
     fn next_model(s: &mut ViewerState) -> bool {
-        s.others().first().is_some_and(|&index| s.select_model(index))
+        s.others(s.active_index()).next().is_some_and(|index| s.select_model(index))
     }
 
     fn state() -> ViewerState {
@@ -664,10 +664,9 @@ mod tests {
     #[test]
     fn the_other_models_come_in_order_and_wrap() {
         let mut s = ViewerState::default();
-        assert!(s.others().is_empty());
+        assert_eq!(s.others(0).count(), 0);
         s.models = ["a", "b", "c", "d"].map(|name| entry(name, &[])).into();
-        s.select_model(1);
-        assert_eq!(s.others(), [2, 3, 0]);
+        assert_eq!(s.others(1).collect::<Vec<_>>(), [2, 3, 0]);
     }
 
     #[test]

@@ -502,7 +502,7 @@ Opening {} in the desktop viewer.",
     writeln!(out)?;
 
     let options = run_options(None, flags);
-    let result = a2d_desktop::run_with(options, vec![loaded], &open_package, &mut report);
+    let result = a2d_desktop::run_with(options, vec![loaded], open_package, &mut report);
     print_report(out, &report)?;
 
     let summary = result?;
@@ -683,7 +683,7 @@ Opening {} in the desktop viewer.",
     writeln!(out)?;
 
     let options = run_options(None, flags);
-    let result = a2d_desktop::run_with(options, vec![loaded], &open_package, &mut report);
+    let result = a2d_desktop::run_with(options, vec![loaded], open_package, &mut report);
     print_report(out, &report)?;
 
     let summary = result?;
@@ -909,7 +909,7 @@ pub fn open_viewer(
 
     let mut report = LoadReport::new();
     let options = run_options(package_dir, flags);
-    let result = a2d_desktop::run_with(options, Vec::new(), &open_package, &mut report);
+    let result = a2d_desktop::run_with(options, Vec::new(), open_package, &mut report);
     if package_dir.is_none() && report.is_empty() && matches!(result, Err(ViewerError::NoModels)) {
         writeln!(out, "No character is remembered yet. Open one with: animated2d preview <package>")?;
     } else {

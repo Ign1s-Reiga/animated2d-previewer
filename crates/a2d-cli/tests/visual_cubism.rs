@@ -538,7 +538,10 @@ fn switching_models_replaces_the_pages_and_the_placeholder() {
     let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO);
     for (model, a, b) in [(0, GREEN, YELLOW), (1, BLUE, MAGENTA), (0, GREEN, YELLOW)] {
         // Read anew, as the viewer does: a model gives up its pixels once shown.
-        viewer.show(&mut loaded(packages[model].clone())).expect("switch");
+        let mut next = loaded(packages[model].clone());
+        let mut upload = viewer.begin_upload(&next).expect("the upload begins");
+        while !viewer.go_on_uploading(&next, &mut upload) {}
+        viewer.show(&mut next, upload).expect("switch");
         viewer.pose_at("idle", 0.0).expect("idle should exist");
         let stats = viewer.render(target.view(), target.format(), viewport, camera, false).expect("render");
         assert_eq!(stats.triangles, 4, "nothing of the frame before is drawn again");
