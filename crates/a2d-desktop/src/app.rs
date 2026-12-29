@@ -7,7 +7,7 @@
 //! with no display.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -250,6 +250,7 @@ pub fn run_with(
                 animations: Vec::new(),
                 default_animation: None,
                 reopenable: true,
+                failed: false,
             }),
             Err(e) => report.note(format!("{} could not be loaded: {e}", path.display())),
         }
@@ -348,14 +349,7 @@ pub fn run_with(
         failure: None,
     };
     let result = event_loop.run_app(&mut app);
-    // Their own output goes nowhere, so a failure is told here.
-    for (name, viewer) in &mut app.opened {
-        if let Ok(Some(status)) = viewer.try_wait() {
-            if !status.success() {
-                app.report.note(format!("the new window for {name} failed ({status})"));
-            }
-        }
-    }
+    app.check_opened();
     *report = std::mem::take(&mut app.report);
     // A run that ended without passing through a quit path — a platform error,
     // say — still gets its settings written.
@@ -377,6 +371,19 @@ pub fn run_with(
         late_frames: app.stats.late_frames,
         worst_interval: app.stats.worst_interval,
     })
+}
+
+/// Takes out the viewers that have ended, and returns those that failed.
+fn take_failed(opened: &mut Vec<(usize, Child)>) -> Vec<(usize, ExitStatus)> {
+    let mut failed = Vec::new();
+    opened.retain_mut(|(index, viewer)| {
+        let Ok(Some(status)) = viewer.try_wait() else { return true };
+        if !status.success() {
+            failed.push((*index, status));
+        }
+        false
+    });
+    failed
 }
 
 /// Asks for one frame while the tray menu is open. Dropping it says the frame is
@@ -615,8 +622,8 @@ struct App {
     /// This program, asked for at the start: Linux loses the path once a newer
     /// build replaces the file.
     program: PathBuf,
-    /// The viewers opened from the tray, by the character's name.
-    opened: Vec<(String, Child)>,
+    /// The viewers opened from the tray, by the character's index.
+    opened: Vec<(usize, Child)>,
     /// The instant that deadline falls due, once there is a window.
     deadline: Option<Instant>,
     /// When the window came up, so the reported frame rate measures drawing
@@ -1156,9 +1163,29 @@ impl App {
 
     fn open_model(&mut self, index: usize) {
         let Some(model) = self.state.models().get(index) else { return };
-        match another_viewer(&self.program, &self.relaunch, &model.package).spawn() {
-            Ok(viewer) => self.opened.push((model.display_name.clone(), viewer)),
-            Err(e) => self.report.note(format!("{} could not be opened in a new window: {e}", model.display_name)),
+        let opened = another_viewer(&self.program, &self.relaunch, &model.package).spawn();
+        if let Err(e) = &opened {
+            self.report.note(format!("{} could not be opened in a new window: {e}", model.display_name));
+        }
+        self.mark_failed(index, opened.is_err());
+        self.opened.extend(opened.ok().map(|viewer| (index, viewer)));
+    }
+
+    /// Tells of the viewers that failed since. Their own output goes nowhere.
+    fn check_opened(&mut self) {
+        for (index, status) in take_failed(&mut self.opened) {
+            self.mark_failed(index, true);
+            let name = self.state.models().get(index).map_or("", |model| &model.display_name);
+            self.report.note(format!("the new window for {name} failed ({status})"));
+        }
+    }
+
+    /// Says in the tray menu whether the last try to open a model failed. The
+    /// report is read after the viewer has closed, if at all.
+    fn mark_failed(&mut self, index: usize, failed: bool) {
+        self.state.set_failed(index, failed);
+        if let (Some(tray), Some(model)) = (&self.tray, self.state.models().get(index)) {
+            tray.relabel(index, model);
         }
     }
 
@@ -1194,13 +1221,7 @@ impl App {
         match self.switch.step(&mut self.state, &mut active.viewer, &mut self.report) {
             None => return,
             Some(Step::Shown) => {}
-            Some(Step::Failed(index)) => {
-                // The report is read after the viewer has closed, if at all.
-                if let (Some(tray), Some(entry)) = (&self.tray, self.state.models().get(index)) {
-                    tray.mark_unopened(index, &entry.display_name);
-                }
-                return;
-            }
+            Some(Step::Failed(index)) => return self.mark_failed(index, true),
         }
         self.drawn = None;
         active.window.set_title(&self.state.title());
@@ -1424,6 +1445,7 @@ impl ApplicationHandler<MenuFrame> for App {
             return;
         }
         self.show_wanted();
+        self.check_opened();
         self.update_hover();
         let minimized = self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true));
         // With a character on its way there is something to come back for.
@@ -1613,6 +1635,21 @@ mod tests {
         for (zone, icon) in pairs {
             assert_eq!(cursor_icon(zone), icon, "{zone:?}");
         }
+    }
+
+    #[test]
+    fn a_viewer_that_ended_is_let_go_and_told_of_if_it_failed() {
+        // This test program again: it lists its tests, or stumbles over the option.
+        let program = std::env::current_exe().unwrap();
+        let start = |index, option| (index, another_viewer(&program, &[], Path::new(option)).spawn().unwrap());
+        let mut opened = vec![start(3, "--list"), start(5, "--no-such-option")];
+        let (mut failed, started) = (Vec::new(), Instant::now());
+        while !opened.is_empty() {
+            failed.extend(take_failed(&mut opened).into_iter().map(|(index, _)| index));
+            assert!(started.elapsed() < Duration::from_secs(20), "still held: {opened:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(failed, [5]);
     }
 
     #[test]
