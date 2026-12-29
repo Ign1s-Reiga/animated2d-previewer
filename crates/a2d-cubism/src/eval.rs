@@ -261,6 +261,7 @@
 //! glue that has a gap at rest.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use a2d_core::ir::cubism::MAX_BLEND_AXES;
 use a2d_core::Rgb;
@@ -484,8 +485,8 @@ trait EvalInternals {
     fn read_drawables(&self, opacities: &[f32]) -> Vec<bool>;
     fn resolve_values(&self, values: &[f32]) -> Vec<f32>;
     fn part_opacities(&self, values: &[f32]) -> Vec<f32>;
-    fn weights_for(&self, binding: u32, values: &[f32], out: &mut Vec<(usize, f32)>);
-    fn within_keys(&self, binding: u32, values: &[f32]) -> bool;
+    fn weights(&self, values: &[f32]) -> Weights;
+    fn within_keys(&self, axes: &[u32], values: &[f32]) -> bool;
     fn parents_first(&self) -> Vec<usize>;
     fn shades(&self, order: &[usize], warps: &[Shade], rotations: &[Shade]) -> Vec<Shade>;
     fn needed_deformers(&self, order: &[usize], read: &[bool]) -> Vec<bool>;
@@ -497,7 +498,59 @@ trait EvalInternals {
         rotations: &[RotationKeyform],
     ) -> Vec<Resolved>;
     fn blends(&self, values: &[f32]) -> Vec<Blend<'_>>;
-    fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32], blends: &[Blend<'_>]);
+    fn apply_glue(
+        &self,
+        drawables: &mut [Vec<(f32, f32)>],
+        unstable: &[usize],
+        weights: &Weights,
+        blends: &[Blend<'_>],
+    );
+}
+
+/// What every keyform binding blends at one set of values. Worked out once, since
+/// several elements usually share a binding.
+struct Weights {
+    bindings: Vec<Corners>,
+    /// The axes that lie between two keys: how far towards the upper one, and how
+    /// many keyforms further that one is.
+    between: Vec<(f32, usize)>,
+}
+
+/// One binding's keyforms: the first, and the axes that add more to it.
+struct Corners {
+    base: usize,
+    between: Range<usize>,
+    /// Whether every value is within its keys.
+    within: bool,
+}
+
+impl Weights {
+    /// Keyforms, counted from an element's first, and the weight of each. Every
+    /// axis between two keys doubles them, so they are not stored.
+    fn of(&self, binding: u32) -> impl Iterator<Item = (usize, f32)> + '_ {
+        let corners = self.bindings.get(binding as usize);
+        let base = corners.map_or(0, |c| c.base);
+        let between = corners.map_or(&[][..], |c| &self.between[c.between.clone()]);
+        (0..1usize << between.len()).filter_map(move |corner| {
+            let mut index = base;
+            let mut weight = 1.0f32;
+            for (axis, (fraction, stride)) in between.iter().enumerate() {
+                if corner >> axis & 1 == 1 {
+                    weight *= fraction;
+                    index = index.saturating_add(*stride);
+                } else {
+                    weight *= 1.0 - fraction;
+                }
+            }
+            // Keyform counts are 32-bit, so this stays past every table
+            // without overflowing what is added to it.
+            (weight > 0.0).then_some((index.min(u32::MAX as usize), weight))
+        })
+    }
+
+    fn within_keys(&self, binding: u32) -> bool {
+        self.bindings.get(binding as usize).is_none_or(|c| c.within)
+    }
 }
 
 /// A blend shape at the current values: the difference keyforms either side of
@@ -556,22 +609,21 @@ impl EvalInternals for CubismIr {
         // added, then the tree is walked, because a deformer's own shape has to
         // exist before it can move a child.
         let blends = self.blends(&resolved);
-        let mut weights = Vec::new();
+        let weights = self.weights(&resolved);
         let mut warp_shades: Vec<Shade> = self
             .warp_deformers
             .iter()
             .map(|w| {
-                self.weights_for(w.keyform_binding, &resolved, &mut weights);
                 // No track at all means the source never faded a warp, which
                 // is fully opaque rather than fully transparent.
                 let opacity = if self.warp_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
                 let mut shade = Shade { opacity, color: base_color(&self.warp_keyform_colors) };
-                for (keyform, weight) in &weights {
+                for (keyform, weight) in weights.of(w.keyform_binding) {
                     let at = w.keyform_begin as usize + keyform;
                     if let Some(o) = self.warp_keyform_opacities.get(at) {
                         shade.opacity += o * weight;
                     }
-                    add_color(&mut shade.color, &self.warp_keyform_colors, at, *weight);
+                    add_color(&mut shade.color, &self.warp_keyform_colors, at, weight);
                 }
                 shade
             })
@@ -587,7 +639,7 @@ impl EvalInternals for CubismIr {
             }
         }
         for (shade, w) in warp_shades.iter_mut().zip(&self.warp_deformers) {
-            if !self.within_keys(w.keyform_binding, &resolved) {
+            if !weights.within_keys(w.keyform_binding) {
                 shade.opacity = 0.0;
             }
         }
@@ -597,14 +649,13 @@ impl EvalInternals for CubismIr {
             .rotation_deformers
             .iter()
             .map(|r| {
-                self.weights_for(r.keyform_binding, &resolved, &mut weights);
                 let mut out = RotationKeyform::default();
                 let mut color = base_color(&self.rotation_keyform_colors);
-                for (keyform, weight) in &weights {
+                for (keyform, weight) in weights.of(r.keyform_binding) {
                     let at = r.keyform_begin as usize + keyform;
-                    add_color(&mut color, &self.rotation_keyform_colors, at, *weight);
+                    add_color(&mut color, &self.rotation_keyform_colors, at, weight);
                     if let Some(k) = self.rotation_keyforms.get(at) {
-                        add_rotation(&mut out, k, *weight);
+                        add_rotation(&mut out, k, weight);
                     }
                 }
                 rotation_colors.push(color);
@@ -646,7 +697,7 @@ impl EvalInternals for CubismIr {
         // deformer, not of a keyform, so it is added once rather than blended.
         for (out, r) in rotations.iter_mut().zip(&self.rotation_deformers) {
             out.angle += r.base_angle;
-            if !self.within_keys(r.keyform_binding, &resolved) {
+            if !weights.within_keys(r.keyform_binding) {
                 out.opacity = 0.0;
             }
         }
@@ -661,13 +712,12 @@ impl EvalInternals for CubismIr {
         let mut draw_orders = Vec::with_capacity(self.drawables.len());
         let mut own_colors = Vec::with_capacity(self.drawables.len());
         for d in &self.drawables {
-            self.weights_for(d.keyform_binding, &resolved, &mut weights);
             let mut opacity = if self.drawable_keyform_opacities.is_empty() { 1.0 } else { 0.0 };
             // The artist's animated value, which rests at 500 where a model
             // carries no track for it.
             let mut order = if self.drawable_keyform_draw_orders.is_empty() { 500.0 } else { 0.0 };
             let mut color = base_color(&self.drawable_keyform_colors);
-            for (keyform, weight) in &weights {
+            for (keyform, weight) in weights.of(d.keyform_binding) {
                 let at = d.keyform_begin as usize + keyform;
                 if let Some(o) = self.drawable_keyform_opacities.get(at) {
                     opacity += o * weight;
@@ -675,7 +725,7 @@ impl EvalInternals for CubismIr {
                 if let Some(o) = self.drawable_keyform_draw_orders.get(at) {
                     order += o * weight;
                 }
-                add_color(&mut color, &self.drawable_keyform_colors, at, *weight);
+                add_color(&mut color, &self.drawable_keyform_colors, at, weight);
             }
             own_opacities.push(opacity);
             draw_orders.push(order);
@@ -706,7 +756,7 @@ impl EvalInternals for CubismIr {
             }
         }
         for (opacity, d) in own_opacities.iter_mut().zip(&self.drawables) {
-            if !self.within_keys(d.keyform_binding, &resolved) {
+            if !weights.within_keys(d.keyform_binding) {
                 *opacity = 0.0;
             }
         }
@@ -746,10 +796,9 @@ impl EvalInternals for CubismIr {
             let i = i as usize;
             let (Some(grid), Some(w)) = (warps.get_mut(i), self.warp_deformers.get(i)) else { continue };
             *grid = vec![(0.0f32, 0.0f32); w.point_count as usize];
-            self.weights_for(w.keyform_binding, &resolved, &mut weights);
-            for (keyform, weight) in &weights {
+            for (keyform, weight) in weights.of(w.keyform_binding) {
                 if let Some(source) = self.keyforms.warp(w.keyform_begin as usize + keyform, grid.len()) {
-                    add_points(grid, source, *weight);
+                    add_points(grid, source, weight);
                 }
             }
         }
@@ -769,11 +818,10 @@ impl EvalInternals for CubismIr {
             let mut points = Vec::new();
             if read {
                 points.resize(d.vertex_count(), (0.0f32, 0.0f32));
-                self.weights_for(d.keyform_binding, &resolved, &mut weights);
-                for (keyform, weight) in &weights {
+                for (keyform, weight) in weights.of(d.keyform_binding) {
                     let at = d.keyform_begin as usize + keyform;
                     if let Some(source) = self.keyforms.drawable(at, points.len()) {
-                        add_points(&mut points, source, *weight);
+                        add_points(&mut points, source, weight);
                     }
                 }
             }
@@ -810,7 +858,7 @@ impl EvalInternals for CubismIr {
         // Glue runs last of everything that moves a vertex: it joins positions
         // that only exist once every drawable has been carried up its own
         // chain, and it is what closes the seams those chains open.
-        self.apply_glue(&mut drawables, &unstable, &resolved, &blends);
+        self.apply_glue(&mut drawables, &unstable, &weights, &blends);
 
         // A MOC3 stores y running down the canvas, the way an image's rows
         // do; everything downstream of `formats/` takes y as running up.
@@ -831,8 +879,7 @@ impl EvalInternals for CubismIr {
             if keyed.is_empty() {
                 continue;
             }
-            self.weights_for(*binding, &resolved, &mut weights);
-            *slot = weights.iter().filter_map(|(keyform, weight)| keyed.get(*keyform).map(|o| o * weight)).sum();
+            *slot = weights.of(*binding).filter_map(|(keyform, weight)| keyed.get(keyform).map(|o| o * weight)).sum();
         }
         for blend in &blends {
             let BlendTarget::Group { group, draw_orders: keyed } = &blend.shape.target else { continue };
@@ -914,71 +961,57 @@ impl EvalInternals for CubismIr {
         out
     }
 
-    /// Blend weights over one element's keyform grid.
+    /// Where the values fall in every binding's keyform grid.
     ///
     /// The grid has one axis per parameter binding, so a value between two keys
     /// on every axis lands between `2^axes` keyforms, weighted multilinearly —
     /// the same rule as bilinear interpolation, in as many dimensions as there
     /// are parameters.
-    fn weights_for(&self, binding: u32, values: &[f32], out: &mut Vec<(usize, f32)>) {
-        out.clear();
-        let Some(KeyformBinding { axes }) = self.keyform_bindings.get(binding as usize) else {
-            return out.push((0, 1.0));
-        };
-        if axes.is_empty() {
-            return out.push((0, 1.0));
-        }
-
-        // Only an axis between two keys doubles the corners; one on a key just
-        // moves the base. `between` holds each such (fraction, stride).
-        let mut between = [(0.0f32, 0usize); MAX_BLEND_AXES];
-        let (mut active, mut base, mut stride) = (0, 0usize, 1usize);
-        for axis in axes {
-            let Some(pb) = self.parameter_bindings.get(*axis as usize) else { return out.push((0, 1.0)) };
-            let value = pb.parameter.try_into().ok().and_then(|i: usize| values.get(i).copied()).unwrap_or(0.0);
-            let AxisPosition { lower, fraction } = locate(&pb.keys, value);
-            let mut key = lower;
-            if fraction != 0.0 && fraction != 1.0 && active < MAX_BLEND_AXES {
-                between[active] = (fraction, stride);
-                active += 1;
-            } else if fraction >= 0.5 {
-                // On the upper key, or past the cap and snapped to the nearer.
-                key += 1;
-            }
-            // The first axis varies fastest. Saturating: a hand-edited binding
-            // can name more axes than an index holds.
-            base = base.saturating_add(key.saturating_mul(stride));
-            stride = stride.saturating_mul(pb.keys.len());
-        }
-
-        let corners = 1usize << active;
-        for corner in 0..corners {
-            let mut index = base;
-            let mut weight = 1.0f32;
-            for (axis, (fraction, stride)) in between[..active].iter().enumerate() {
-                if corner >> axis & 1 == 1 {
-                    weight *= fraction;
-                    index = index.saturating_add(*stride);
-                } else {
-                    weight *= 1.0 - fraction;
+    fn weights(&self, values: &[f32]) -> Weights {
+        let mut between = Vec::new();
+        let mut corners = |axes: &[u32]| {
+            let start = between.len();
+            // Only an axis between two keys doubles the corners; one on a key just
+            // moves the base.
+            let (mut base, mut stride) = (0usize, 1usize);
+            for axis in axes {
+                let pb = self.parameter_bindings.get(*axis as usize)?;
+                let value = pb.parameter.try_into().ok().and_then(|i: usize| values.get(i).copied()).unwrap_or(0.0);
+                let AxisPosition { lower, fraction } = locate(&pb.keys, value);
+                let mut key = lower;
+                if fraction != 0.0 && fraction != 1.0 && between.len() - start < MAX_BLEND_AXES {
+                    if fraction.is_nan() {
+                        return None;
+                    }
+                    between.push((fraction, stride));
+                } else if fraction >= 0.5 {
+                    // On the upper key, or past the cap and snapped to the nearer.
+                    key += 1;
                 }
+                // The first axis varies fastest. Saturating: a hand-edited binding
+                // can name more axes than an index holds.
+                base = base.saturating_add(key.saturating_mul(stride));
+                stride = stride.saturating_mul(pb.keys.len());
             }
-            if weight > 0.0 {
-                // Keyform counts are 32-bit, so this stays past every table
-                // without overflowing what is added to it.
-                out.push((index.min(u32::MAX as usize), weight));
-            }
-        }
-        if out.is_empty() {
-            out.push((0, 1.0));
-        }
+            Some((base, start..between.len()))
+        };
+        let bindings = self
+            .keyform_bindings
+            .iter()
+            .map(|KeyformBinding { axes }| {
+                // One with an axis that names no parameter binding, or a value that is
+                // not a number, rests on the first keyform.
+                let (base, between) = corners(axes).unwrap_or_default();
+                Corners { base, between, within: self.within_keys(axes, values) }
+            })
+            .collect();
+        Weights { bindings, between }
     }
 
     /// Whether every parameter an element follows is within the element's own
     /// keys. A deformer or a drawable that is not is fully transparent
     /// (docs/cubism-moc3.md, "Parameters to keyforms", for why).
-    fn within_keys(&self, binding: u32, values: &[f32]) -> bool {
-        let Some(KeyformBinding { axes }) = self.keyform_bindings.get(binding as usize) else { return true };
+    fn within_keys(&self, axes: &[u32], values: &[f32]) -> bool {
         axes.iter().filter_map(|axis| self.parameter_bindings.get(*axis as usize)).all(|pb| {
             let (Some(first), Some(last)) = (pb.keys.first(), pb.keys.last()) else { return true };
             let value = values.get(pb.parameter as usize).copied().unwrap_or(0.0);
@@ -1025,7 +1058,13 @@ impl EvalInternals for CubismIr {
     ///
     /// A glue is skipped when either mesh is unstable: such a mesh holds its
     /// own un-deformed coordinates, which are in the wrong space to join to.
-    fn apply_glue(&self, drawables: &mut [Vec<(f32, f32)>], unstable: &[usize], values: &[f32], blends: &[Blend<'_>]) {
+    fn apply_glue(
+        &self,
+        drawables: &mut [Vec<(f32, f32)>],
+        unstable: &[usize],
+        weights: &Weights,
+        blends: &[Blend<'_>],
+    ) {
         // What the blend shapes add to each glue's intensity, where any does.
         let mut added: Vec<Option<f32>> = vec![None; self.glues.len()];
         for blend in blends {
@@ -1036,15 +1075,13 @@ impl EvalInternals for CubismIr {
                 *sum += self.glue_intensities.get(at).map_or(0.0, |i| i * weight);
             }
         }
-        let mut weights = Vec::new();
         for (glue, added) in self.glues.iter().zip(added) {
             let (a, b) = (glue.mesh_a as usize, glue.mesh_b as usize);
             if unstable.contains(&a) || unstable.contains(&b) {
                 continue;
             }
             let mut intensity = 0.0f32;
-            self.weights_for(glue.keyform_binding, values, &mut weights);
-            for (keyform, weight) in &weights {
+            for (keyform, weight) in weights.of(glue.keyform_binding) {
                 if let Some(i) = self.glue_intensities.get(glue.keyform_begin as usize + keyform) {
                     intensity += i * weight;
                 }
@@ -1549,6 +1586,32 @@ mod tests {
     }
 
     #[test]
+    fn each_binding_has_its_own_weights_and_an_unusable_one_rests_on_the_first_keyform() {
+        use crate::moc3::ParameterBinding;
+        let keyed = |parameter, keys: &[f32]| ParameterBinding { parameter, keys: keys.to_vec() };
+        let ir = CubismIr {
+            parameter_bindings: vec![keyed(0, &[0.0, 1.0]), keyed(1, &[0.0, 1.0, 2.0]), keyed(2, &[0.0, 1.0])],
+            keyform_bindings: [&[0][..], &[1, 0], &[], &[0, 2], &[0, 9]]
+                .map(|axes| KeyformBinding { axes: axes.to_vec() })
+                .into(),
+            ..CubismIr::default()
+        };
+        let weights = ir.weights(&[0.25, 1.5, f32::NAN]);
+        let of = |binding| weights.of(binding).collect::<Vec<_>>();
+        assert_eq!(of(0), [(0, 0.75), (1, 0.25)]);
+        assert_eq!(of(1), [(1, 0.375), (2, 0.375), (4, 0.125), (5, 0.125)]);
+        for unusable in [2, 3, 4, 5] {
+            assert_eq!(of(unusable), [(0, 1.0)], "binding {unusable}");
+        }
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|b| weights.within_keys(b)), [true, true, true, false, true, true]);
+
+        // The cap on axes between keys is each binding's own.
+        let one = KeyformBinding { axes: vec![0] };
+        let many = CubismIr { keyform_bindings: vec![one; MAX_BLEND_AXES + 1], ..ir };
+        assert_eq!(many.weights(&[0.25]).of(MAX_BLEND_AXES as u32).collect::<Vec<_>>(), [(0, 0.75), (1, 0.25)]);
+    }
+
+    #[test]
     fn a_binding_wider_than_the_cap_neither_panics_nor_loses_weight() {
         use crate::moc3::{CubismIr, ParameterBinding};
         let ir = |keys: Vec<f32>, axes: usize| CubismIr {
@@ -1556,11 +1619,7 @@ mod tests {
             keyform_bindings: vec![KeyformBinding { axes: vec![0; axes] }],
             ..CubismIr::default()
         };
-        let weights_at = |ir: &CubismIr, value: f32| {
-            let mut weights = vec![(9, 9.0)];
-            ir.weights_for(0, &[value], &mut weights);
-            weights
-        };
+        let weights_at = |ir: &CubismIr, value: f32| ir.weights(&[value]).of(0).collect::<Vec<_>>();
         // 65 one-key axes used to overflow the corner shift.
         let narrow = ir(vec![0.0], 65);
         assert_eq!(weights_at(&narrow, 0.0), [(0, 1.0)]);
@@ -1844,6 +1903,12 @@ mod tests {
             assert!(f.0.abs() + f.1.abs() > 0.01, "the premise is a glue that moves something");
             assert!(close((h.0 * 2.0, h.1 * 2.0), f), "mesh {mesh} vertex {vertex}: {h:?} vs {f:?}");
         }
+        // A glue on a binding of its own, here one that stays on the first keyform.
+        let mut own = half_moc.clone();
+        own.glues[0].keyform_binding = own.keyform_bindings.len() as u32;
+        own.keyform_bindings.push(KeyformBinding { axes: Vec::new() });
+        assert_eq!(own.pose(&[30.0]).drawables, full.drawables);
+
         // The two meshes no longer coincide at half intensity.
         assert!(!close(half.drawables[0][1], half.drawables[1][1]));
 
@@ -1995,10 +2060,10 @@ mod tests {
         let moc = glued_pair(&[1.0; 3]);
         let start = vec![vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], vec![(5.0, 5.0), (6.0, 5.0), (5.0, 6.0)]];
         let mut stable = start.clone();
-        moc.apply_glue(&mut stable, &[], &[0.0], &[]);
+        moc.apply_glue(&mut stable, &[], &moc.weights(&[0.0]), &[]);
         assert_ne!(stable, start, "the premise is that this glue moves these");
         let mut skipped = start.clone();
-        moc.apply_glue(&mut skipped, &[1], &[0.0], &[]);
+        moc.apply_glue(&mut skipped, &[1], &moc.weights(&[0.0]), &[]);
         assert_eq!(skipped, start);
     }
 
@@ -2836,6 +2901,24 @@ mod tests {
             .drawable_colors(&[color([1.0, 0.0, 0.0], [0.0; 3]), color([0.5, 1.0, 1.0], [0.2, 0.0, 0.0])])
             .warp_colors(&[warp; 3])
             .rotation_colors(&[rotation; 3])
+    }
+
+    #[test]
+    fn every_element_blends_by_its_own_binding() {
+        let model = coloured(5).warp_opacities(&[0.2, 0.4, 0.6]).rotation_angles(&[-30.0, 0.0, 30.0]);
+        let mut moc = Moc3::parse(&model.build()).expect("fixture");
+        let model = &mut moc.model;
+        // No two keyforms alike.
+        model.keyforms.positions.iter_mut().enumerate().for_each(|(i, p)| *p += i as f32 * 0.01);
+        let expected = model.pose(&[10.0]);
+        // The same grid under another number, and one without axes under the old.
+        let grid = std::mem::take(&mut model.keyform_bindings[0]);
+        model.keyform_bindings.push(grid);
+        let at = model.keyform_bindings.len() as u32 - 1;
+        model.warp_deformers.iter_mut().for_each(|w| w.keyform_binding = at);
+        model.rotation_deformers.iter_mut().for_each(|r| r.keyform_binding = at);
+        model.drawables.iter_mut().for_each(|d| d.keyform_binding = at);
+        assert_eq!(model.pose(&[10.0]), expected);
     }
 
     #[test]
