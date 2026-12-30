@@ -20,7 +20,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId, WindowLevel};
 
 use crate::config::{
@@ -169,8 +169,13 @@ fn next_try(last: Option<Try>, now: Instant) -> Try {
     }
 }
 
-/// What a key does. Letters come as capitals while Caps Lock or Shift is on.
-fn shortcut(key: Key<&str>) -> Option<TrayCommand> {
+/// What a key does. Letters come as capitals while Caps Lock or Shift is on. With
+/// any other of the `held` keys it means something else: Ctrl+C is not C, and
+/// Ctrl+Shift+Esc opens the Task Manager.
+fn shortcut(key: Key<&str>, held: ModifiersState) -> Option<TrayCommand> {
+    if !(held - ModifiersState::SHIFT).is_empty() {
+        return None;
+    }
     Some(match key {
         Key::Named(NamedKey::Escape) => TrayCommand::Quit,
         Key::Named(NamedKey::Space) => TrayCommand::TogglePause,
@@ -405,6 +410,7 @@ pub fn run_with(
         idle: Duration::ZERO,
         refresh_period: None,
         cursor: None,
+        held_keys: ModifiersState::empty(),
         hovered: false,
         edge_cursor: None,
         resizing: false,
@@ -727,6 +733,8 @@ struct App {
     /// Cursor position in physical pixels. Tracked because a drag needs it and
     /// button events do not carry it.
     cursor: Option<Vec2>,
+    /// Which of Shift, Ctrl, Alt and the Windows key are down.
+    held_keys: ModifiersState,
     /// Whether the pointer is over the window, for the hover tint.
     hovered: bool,
     /// The resize cursor currently set, so it is only changed on a transition.
@@ -1668,6 +1676,8 @@ impl ApplicationHandler<MenuFrame> for App {
             // One for each file or folder. The last one is shown.
             WindowEvent::DroppedFile(path) => self.open_dropped(&path),
 
+            WindowEvent::ModifiersChanged(held) => self.held_keys = held.state(),
+
             // A synthetic press is a key that was already down when the window got
             // the focus, such as the Esc that closed another program's dialog.
             // shortcut: on X11 winit does not mark the next repeat of such a key, so
@@ -1675,7 +1685,7 @@ impl ApplicationHandler<MenuFrame> for App {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
-                if let Some(command) = shortcut(event.logical_key.as_ref()) {
+                if let Some(command) = shortcut(event.logical_key.as_ref(), self.held_keys) {
                     self.handle_command(command, event_loop);
                 }
             }
@@ -1935,7 +1945,8 @@ mod tests {
     }
 
     #[test]
-    fn a_letter_does_the_same_as_a_capital() {
+    fn a_letter_does_the_same_as_a_capital_and_nothing_with_ctrl_or_alt() {
+        let none = ModifiersState::empty();
         let letters = [
             ("m", TrayCommand::NextModel),
             ("t", TrayCommand::ToggleAlwaysOnTop),
@@ -1945,13 +1956,18 @@ mod tests {
             ("f", TrayCommand::ToggleFlip),
         ];
         for (letter, command) in letters {
-            assert_eq!(shortcut(Key::Character(letter)), Some(command), "{letter}");
-            assert_eq!(shortcut(Key::Character(&letter.to_uppercase())), Some(command), "capital {letter}");
+            assert_eq!(shortcut(Key::Character(letter), none), Some(command), "{letter}");
+            assert_eq!(shortcut(Key::Character(&letter.to_uppercase()), none), Some(command), "capital {letter}");
         }
-        assert_eq!(shortcut(Key::Named(NamedKey::Escape)), Some(TrayCommand::Quit));
-        assert_eq!(shortcut(Key::Named(NamedKey::Space)), Some(TrayCommand::TogglePause));
-        assert_eq!(shortcut(Key::Named(NamedKey::Tab)), Some(TrayCommand::NextAnimation));
-        assert_eq!(shortcut(Key::Character("x")), None);
+        assert_eq!(shortcut(Key::Named(NamedKey::Escape), none), Some(TrayCommand::Quit));
+        assert_eq!(shortcut(Key::Named(NamedKey::Space), none), Some(TrayCommand::TogglePause));
+        assert_eq!(shortcut(Key::Named(NamedKey::Tab), none), Some(TrayCommand::NextAnimation));
+        assert_eq!(shortcut(Key::Character("x"), none), None);
+        assert_eq!(shortcut(Key::Character("C"), ModifiersState::SHIFT), Some(TrayCommand::ToggleClickThrough));
+        for held in [ModifiersState::CONTROL, ModifiersState::ALT, ModifiersState::SUPER] {
+            assert_eq!(shortcut(Key::Character("c"), held), None);
+            assert_eq!(shortcut(Key::Named(NamedKey::Escape), held | ModifiersState::SHIFT), None);
+        }
     }
 
     #[test]
