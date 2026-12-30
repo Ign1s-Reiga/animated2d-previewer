@@ -1,8 +1,8 @@
 //! Idle behaviour: picking which animation a resting character plays next.
 //!
 //! Spec §12 asks for a default idle and random idle selection. Randomness here
-//! is a seeded xorshift rather than the system RNG so that a recorded seed
-//! replays exactly — visual regression tests and bug reports both need that.
+//! is a seeded xorshift rather than the system RNG so that a given seed replays
+//! exactly, which the tests need.
 
 use a2d_core::AnimationInfo;
 

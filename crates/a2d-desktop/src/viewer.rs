@@ -79,10 +79,10 @@ pub struct LoadedModel {
     pub(crate) kept: bool,
 }
 
-/// The seed for the reaction choice: the name's hash mixed with the clock, so
-/// each launch plays a different order. Tests set theirs with
-/// [`LoadedModel::with_reaction_seed`].
-fn reaction_seed(name_seed: u64) -> u64 {
+/// The seed for the reaction choice and the idle timer: the name's hash mixed
+/// with the clock, so each launch plays a different order. Tests set the one for
+/// reactions with [`LoadedModel::with_reaction_seed`].
+fn launch_seed(name_seed: u64) -> u64 {
     let nanos =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     name_seed ^ nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(std::process::id()).rotate_left(32)
@@ -232,10 +232,9 @@ impl LoadedModel {
         });
         let pages = slots.collect();
         model.absorb_degradations(report);
-        // Seeded from the name so a character's idle rhythm is its own and is
-        // reproducible between runs.
         let seed = model.display_name().bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
-        let idle = IdleDirector::from_animations(model.animations(), model.default_animation(), seed);
+        let mut rng = Rng::new(launch_seed(seed));
+        let idle = IdleDirector::from_animations(model.animations(), model.default_animation(), rng.next_u64());
         let mut model = model;
         let framing = frame_of(model.as_mut());
         // Not remembered unless the caller says it read a package (see
@@ -249,7 +248,7 @@ impl LoadedModel {
             missing,
             idle,
             follow: Follow::default(),
-            reaction_rng: Rng::new(reaction_seed(seed)),
+            reaction_rng: rng,
             last_reaction: None,
             cyclic_pick: false,
             reopenable: false,
@@ -1432,6 +1431,17 @@ mod tests {
             fired = fired.or(m.update(Duration::from_millis(100), false).unwrap());
         }
         assert_eq!(fired.as_deref(), Some("idle_b"));
+    }
+
+    #[test]
+    fn a_character_does_not_move_at_the_same_moments_after_every_launch() {
+        // In tenths of a second, between 8 and 20 s.
+        let first_due = |_| {
+            let mut m = loaded(emotions().0);
+            (0..=200).find(|_| m.update(Duration::from_millis(100), false).unwrap().is_some()).expect("due by 20 s")
+        };
+        let due: std::collections::HashSet<_> = (0..8).map(first_due).collect();
+        assert!(due.len() > 1, "always after {due:?} tenths");
     }
 
     #[test]
