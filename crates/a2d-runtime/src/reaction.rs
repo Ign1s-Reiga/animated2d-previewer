@@ -44,7 +44,9 @@ pub(crate) fn has_word(name: &str, phrase: &str) -> bool {
 /// 4. animations that hand back by themselves (`AnimationInfo::then`), the
 ///    shape of an emotion. They come after the names, because in some models a
 ///    greeting or a farewell hands back too;
-/// 5. otherwise nothing: the character does not react.
+/// 5. where `standing` has no length, the others without one: 347 real Spine
+///    rigs are a still picture whose other animations are faces for it;
+/// 6. otherwise nothing: the character does not react.
 ///
 /// A hit that matches nothing falls through to tier 2, so a hit area without
 /// a dedicated motion still gets a reaction. Candidates keep the order of
@@ -70,7 +72,13 @@ pub fn reaction_candidates<'a>(hit: Option<&str>, animations: &'a [AnimationInfo
     if !named.is_empty() {
         return named;
     }
-    pick(&|a| a.then.is_some())
+    let hands_back = pick(&|a| a.then.is_some());
+    if !hands_back.is_empty() {
+        return hands_back;
+    }
+    let still = |a: &AnimationInfo| a.duration <= 0.0;
+    let stands_still = animations.iter().any(|a| a.name == standing && still(a));
+    pick(&|a| stands_still && still(a))
 }
 
 /// Picks one of `candidates` uniformly, never `last` while another exists.
@@ -164,6 +172,20 @@ mod tests {
     fn tap_touch_and_click_are_reactions_by_name() {
         let a = [plain("stand"), plain("run"), plain("Tap_01"), plain("touch"), plain("on-click")];
         assert_eq!(reaction_candidates(None, &a, "stand"), vec!["Tap_01", "touch", "on-click"]);
+    }
+
+    #[test]
+    fn a_still_picture_shows_another_still_face() {
+        let still = |name: &str| AnimationInfo { duration: 0.0, ..plain(name) };
+        let a = [still("E_calm"), still("E_happy"), still("E_shy"), plain("turn")];
+        assert_eq!(reaction_candidates(None, &a, "E_calm"), vec!["E_happy", "E_shy"]);
+        assert_eq!(reaction_candidates(None, &a, "E_shy"), vec!["E_calm", "E_happy"]);
+        // One that moves has no use for a still pose.
+        assert!(reaction_candidates(None, &a, "turn").is_empty());
+        // What is made for a click comes first.
+        let a = [still("E_calm"), still("E_happy"), plain("tap")];
+        assert_eq!(reaction_candidates(None, &a, "E_calm"), vec!["tap"]);
+        assert_eq!(reaction_candidates(None, &[still("E_calm"), back("wave"), still("E_shy")], "E_calm"), vec!["wave"]);
     }
 
     #[test]

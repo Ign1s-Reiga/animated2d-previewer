@@ -895,10 +895,16 @@ impl Follow {
     }
 }
 
+/// How long another face of a still picture shows.
+const FACE: Duration = Duration::from_secs(3);
+
 /// Plays `variation` once, then queues `selected` back, looping.
 ///
 /// A variation with a handover of its own, which would lead elsewhere, still
-/// ends when and how the source says; any other plays to its end.
+/// ends when and how the source says; any other plays to its end. Where neither
+/// has a length, the variation is another face of a still picture. It shows for
+/// [`FACE`] (Spine only), without a crossfade: some pictures change the whole head,
+/// which would be seen through half way.
 ///
 /// The variation must not loop: a looping one would only hand back at its next
 /// wrap, replaying the variation for a pass before the idle returns. Both names are checked
@@ -914,11 +920,15 @@ fn start_idle_variation(
             return Err(a2d_core::RuntimeError::UnknownAnimation(name.to_string()));
         }
     }
+    let still = |name: &str| model.animations().iter().any(|a| a.name == name && a.duration <= 0.0);
+    let face = still(variation) && selected.is_some_and(still);
+    let mix = if face { Duration::ZERO } else { mix };
     model.play_animation(variation, PlayOptions::once().with_mix(mix))?;
     if let Some(name) = selected {
         let back = PlayOptions::looping();
         let back = match handover_of(model, variation) {
             Some(own) => queued_by(&own, back),
+            None if face => back.with_mix(mix).queued().with_handover_at(FACE),
             None => back.with_mix(mix).queued(),
         };
         model.play_animation(name, back)?;
@@ -1114,6 +1124,23 @@ mod tests {
         assert_eq!(model.played[0].1, PlayOptions::once().with_mix(mix));
         assert_eq!(model.played[1].0, "Stand");
         assert_eq!(model.played[1].1, PlayOptions::looping().with_mix(mix).queued());
+    }
+
+    #[test]
+    fn another_face_of_a_still_picture_shows_for_a_while() {
+        let back = || PlayOptions::looping().queued();
+        // The lengths of the variation and of the resting animation.
+        for (variation, resting, mix, back) in [
+            (0.0, 0.0, Duration::ZERO, back().with_handover_at(FACE)),
+            (0.0, 1.0, MIX, back()),
+            (1.0, 0.0, MIX, back()),
+        ] {
+            let mut model = recorder();
+            (model.animations[0].duration, model.animations[1].duration) = (variation, resting);
+            start_idle_variation(&mut model, "Fidget", Some("Stand"), MIX).unwrap();
+            assert_eq!(model.played[0], ("Fidget".to_string(), PlayOptions::once().with_mix(mix)));
+            assert_eq!(model.played[1], ("Stand".to_string(), back.with_mix(mix)));
+        }
     }
 
     #[test]

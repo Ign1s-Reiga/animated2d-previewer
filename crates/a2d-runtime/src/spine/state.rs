@@ -82,17 +82,21 @@ impl TrackEntry {
     /// The end of the pass is direction-aware: forwards it is `duration` (a
     /// one-shot finishing, a loop wrapping); backwards it is time 0, where a
     /// one-shot finishes and a loop wraps. A speed of zero never ends a pass, so
-    /// nothing queued behind it takes over. A zero-length animation hands over
-    /// at once, carrying the whole step.
+    /// nothing queued behind it takes over. A zero-length animation is held
+    /// until `handover_at`; without one it hands over at once, carrying the
+    /// whole step.
     ///
     /// If the takeover happens while the track is still crossfading out an
     /// older entry, the new crossfade fades out of the pose last shown, held
     /// still, as Cubism does (see `Track::begin_fade`).
     fn takeover(&self, before: f32, duration: f32, handover_at: Option<f32>) -> Option<(f32, f32)> {
         if duration.is_nan() || duration <= 0.0 {
-            // Nothing to play out: hand over at once rather than stall the queue.
-            let over = if self.speed > 0.0 { (self.time - before).max(0.0) / self.speed } else { 0.0 };
-            return Some((0.0, over));
+            // Nothing to play out: hold it as long as asked, but never stall the queue.
+            if self.speed.is_nan() || self.speed <= 0.0 {
+                return Some((0.0, 0.0));
+            }
+            let from = handover_at.filter(|at| at.is_finite()).map_or(before, |at| at.max(before));
+            return (self.time >= from).then_some((0.0, (self.time - from) / self.speed));
         }
         if self.speed.is_nan() || self.speed == 0.0 {
             return None;
@@ -1403,6 +1407,35 @@ mod tests {
         state.add_animation_at(0, b, true, 1.0, 0.0, 0.0, Some(0.0));
         state.update(&ir, 0.1);
         assert_eq!(playing(&state), Some(b));
+    }
+
+    #[test]
+    fn a_still_pose_is_held_until_the_handover_and_no_longer() {
+        let ir = ir_with(vec![Animation::new("face"), rotate_anim("b", 1.0, 45.0)]);
+        let (face, b) = (index_of(&ir, "face"), index_of(&ir, "b"));
+        for looping in [false, true] {
+            let mut state = AnimationState::new();
+            state.set_animation(0, face, looping, 2.0, 0.0, 0.0);
+            state.add_animation_at(0, b, true, 1.0, 0.0, 0.0, Some(3.0));
+            state.update(&ir, 1.0);
+            assert_eq!(playing(&state), Some(face), "2 s in at twice the speed");
+            state.update(&ir, 0.75);
+            assert_eq!(playing(&state), Some(b));
+            let time = state.track(0).unwrap().current().unwrap().time;
+            assert!((time - 0.25).abs() < 1e-5, "what is left of the step, got {time}");
+        }
+        // Nothing stalls the queue: a time already past, one that is none, or a
+        // playhead that never gets there.
+        for (at, speed) in [(1.0, 1.0), (f32::NAN, 1.0), (f32::INFINITY, 1.0), (3.0, 0.0), (3.0, -1.0)] {
+            let mut state = AnimationState::new();
+            state.set_animation(0, face, true, speed, 0.0, 0.0);
+            state.update(&ir, 2.0);
+            state.add_animation_at(0, b, true, 1.0, 0.0, 0.0, Some(at));
+            state.update(&ir, 0.1);
+            assert_eq!(playing(&state), Some(b), "{at} at speed {speed}");
+            let time = state.track(0).unwrap().current().unwrap().time;
+            assert!(time <= 0.1 + 1e-5, "no more than the step is carried, got {time}");
+        }
     }
 
     #[test]
