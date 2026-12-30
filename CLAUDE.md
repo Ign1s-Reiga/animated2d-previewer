@@ -230,6 +230,7 @@ pub trait AnimatedModel {
     fn expressions(&self) -> &[ExpressionInfo];
     fn bounds(&self) -> Aabb;
     fn bounds_follow_pose(&self) -> bool { true }   // false when bounds is the same in every pose
+    fn is_still(&self) -> bool { false }   // true when time alone does not change the pose
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAreaId>;
     fn has_hit_areas(&self) -> bool { false }   // true when hit_test can return named areas
     fn dispose(&mut self);

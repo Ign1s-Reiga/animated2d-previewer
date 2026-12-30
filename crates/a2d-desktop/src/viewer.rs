@@ -592,6 +592,11 @@ impl Viewer {
         self.model.shown_animation()
     }
 
+    /// See [`AnimatedModel::is_still`].
+    pub(crate) fn is_still(&self) -> bool {
+        self.model.model.is_still()
+    }
+
     /// Plays an idle variation on the active model; see
     /// [`LoadedModel::start_idle_variation`].
     pub fn start_idle_variation(

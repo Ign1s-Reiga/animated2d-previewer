@@ -204,6 +204,10 @@ impl AnimatedModel for GenericSpineModel {
         self.ir.animations.get(entry.animation).map(|a| a.name.as_str())
     }
 
+    fn is_still(&self) -> bool {
+        self.state.is_still(&self.ir)
+    }
+
     fn set_expression(&mut self, name: &str) -> Result<(), RuntimeError> {
         let skin = self.ir.skin_by_name(name).ok_or_else(|| RuntimeError::UnknownExpression(name.to_string()))?;
         self.pose.set_skin(skin);
@@ -404,6 +408,15 @@ mod tests {
         assert_eq!(m.animations()[0].duration, 1.0);
         assert!(m.has_animation("idle"));
         assert!(!m.has_animation("run"));
+    }
+
+    #[test]
+    fn a_model_is_still_while_it_shows_an_animation_without_length() {
+        let mut m = model();
+        for (name, still) in [("idle", false), ("wave", true)] {
+            m.play_animation(name, PlayOptions::looping()).unwrap();
+            assert_eq!(m.is_still(), still, "{name}");
+        }
     }
 
     #[test]
