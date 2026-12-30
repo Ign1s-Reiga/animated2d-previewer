@@ -52,6 +52,18 @@ fn frame_dt(clock: &mut FrameClock, measured: Duration, speed: f32) -> Duration 
     clock.step(measured, MAX_FRAME_STEP).min(MAX_FRAME_STEP).mul_f32(speed)
 }
 
+/// The animation step for the first frame after a wait. That time says nothing
+/// about the display, so the clock must not learn from it. A `still` character
+/// takes it in full; anything else was started or resumed during the wait, or is
+/// the first of the run, and goes on from now.
+fn dt_after_wait(still: bool, measured: Duration, speed: f32) -> Duration {
+    if still {
+        frame_dt(&mut FrameClock::default(), measured, speed)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// How frames are handed to the display: the present mode, and how many may wait.
 ///
 /// At full rate two may wait, kept after measuring three on a 60 Hz DX12
@@ -99,11 +111,22 @@ const REFRESH_CHECK: u64 = 128;
 const IDLE_WAKE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 50 } else { 250 });
 
 /// When to wake next if the viewer should sleep instead of drawing: while the
-/// window is minimized, or the picture on show is `still` the right one. A
-/// hidden (scripted) run counts as visible; it draws straight from
+/// window is minimized, or the picture of a paused character is `still` the
+/// right one. A hidden (scripted) run counts as visible; it draws straight from
 /// `about_to_wait`.
 fn idle_wake(minimized: bool, hidden: bool, still: bool, now: Instant) -> Option<Instant> {
     (still || (minimized && !hidden)).then(|| now + IDLE_WAKE)
+}
+
+/// The time between two steps of a character that is a still picture for now.
+/// Its timers go on, so it cannot sleep, but it need not follow the display.
+/// Short enough for the tray on Linux ([`IDLE_WAKE`]), and below [`MAX_FRAME_STEP`]
+/// even where the wake is late, so that no time is lost.
+const STILL_STEP: Duration = Duration::from_millis(50);
+
+/// When to take the next step, if a `still` character need not take it yet.
+fn still_wake(still: bool, last_frame: Instant, now: Instant) -> Option<Instant> {
+    still.then(|| last_frame + STILL_STEP).filter(|at| *at > now)
 }
 
 /// How to run the viewer.
@@ -320,6 +343,7 @@ pub fn run_with(
         last_present: None,
         half_rate_drawn: None,
         drawn: None,
+        asleep: false,
         idle: Duration::ZERO,
         refresh_period: None,
         cursor: None,
@@ -579,12 +603,15 @@ struct App {
     /// Smooths the measured frame delta against the display refresh period.
     clock: FrameClock,
     stats: PacingStats,
-    /// When the previous frame was presented, for the late-frame statistics.
+    /// When the last frame was presented, for the late-frame statistics. `None`
+    /// after a wait, when the next animation step is [`dt_after_wait`].
     last_present: Option<Instant>,
     /// When the last frame at half rate was meant to be drawn.
     half_rate_drawn: Option<Instant>,
-    /// What the last frame was drawn from, if paused; see [`App::picture`].
+    /// What the last frame was drawn from, if nothing moves; see [`App::picture`].
     drawn: Option<(ViewerState, Viewport, bool)>,
+    /// Whether the event loop is waiting without the character's time going on.
+    asleep: bool,
     /// Time spent asleep, left out of the run's frame rate.
     idle: Duration,
     /// Refresh period of the monitor the window is on, when known.
@@ -892,10 +919,12 @@ impl App {
         self.cursor
     }
 
-    /// All that decides what is drawn while paused, when nothing moves by
-    /// itself, not even toward the pointer. `None` while the character plays.
+    /// All that decides what is drawn while nothing moves by itself, not even
+    /// toward the pointer: the viewer is paused, or the character is a still
+    /// picture. `None` while the character plays.
     fn picture(&self) -> Option<(ViewerState, Viewport, bool)> {
-        self.state.is_paused().then(|| (self.state.clone(), self.viewport(), self.hovered))
+        let still = self.state.is_paused() || self.active.as_ref().is_some_and(|a| a.viewer.is_still());
+        still.then(|| (self.state.clone(), self.viewport(), self.hovered))
     }
 
     fn redraw(&mut self) {
@@ -910,7 +939,11 @@ impl App {
         }
         let now = Instant::now();
         let measured = now.duration_since(self.last_frame);
-        let dt = frame_dt(&mut self.clock, measured, self.state.speed());
+        let dt = if self.last_present.is_some() {
+            frame_dt(&mut self.clock, measured, self.state.speed())
+        } else {
+            dt_after_wait(self.picture().is_some(), measured, self.state.speed())
+        };
         self.last_frame = now;
 
         let paused = self.state.is_paused();
@@ -1466,8 +1499,9 @@ impl ApplicationHandler<MenuFrame> for App {
         // whenever we ask; a paused character needs no second frame. Sleep
         // instead, waking often enough for the tray, the exit deadline and the
         // restore; input wakes the loop at once.
-        let wake = idle_wake(minimized && !self.switch.is_uploading(), self.hidden, still, Instant::now());
-        if wake.is_some() || event_loop.control_flow() != ControlFlow::Poll {
+        let paused = still && self.state.is_paused();
+        let wake = idle_wake(minimized && !self.switch.is_uploading(), self.hidden, paused, Instant::now());
+        if wake.is_some() || self.asleep {
             // Resetting the frame and present times, on the way out of the sleep
             // too, means the first frame afterwards sees a normal delta and no
             // false stall; the slept time is kept out of the run's frame rate.
@@ -1477,7 +1511,9 @@ impl ApplicationHandler<MenuFrame> for App {
             self.last_present = None;
             self.clock.reset();
         }
-        if let Some(wake) = wake {
+        self.asleep = wake.is_some();
+        if let Some(wake) = wake.or_else(|| still_wake(still, self.last_frame, Instant::now())) {
+            self.last_present = None; // the next gap is ours, not a late frame
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
             return;
         }
@@ -1579,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn a_minimized_window_or_a_still_picture_sleeps_and_anything_else_draws() {
+    fn a_minimized_window_or_a_paused_picture_sleeps_and_anything_else_draws() {
         let now = Instant::now();
         assert_eq!(idle_wake(true, false, false, now), Some(now + IDLE_WAKE));
         assert_eq!(idle_wake(false, false, false, now), None);
@@ -1588,6 +1624,20 @@ mod tests {
         for hidden in [false, true] {
             assert_eq!(idle_wake(false, hidden, true, now), Some(now + IDLE_WAKE));
         }
+    }
+
+    #[test]
+    fn a_still_character_takes_its_steps_at_its_own_pace() {
+        let last = Instant::now();
+        let early = last + STILL_STEP / 2;
+        assert_eq!(still_wake(true, last, early), Some(last + STILL_STEP));
+        assert_eq!(still_wake(false, last, early), None);
+        assert_eq!(still_wake(true, last, last + STILL_STEP), None);
+        // No time is lost where the system wakes late by a timer tick of 16 ms.
+        assert!(STILL_STEP + 2 * Duration::from_millis(16) < MAX_FRAME_STEP);
+        assert_eq!(dt_after_wait(true, STILL_STEP, 2.0), 2 * STILL_STEP);
+        // Something started during the wait: none of it is in the past.
+        assert_eq!(dt_after_wait(false, STILL_STEP, 2.0), Duration::ZERO);
     }
 
     #[test]

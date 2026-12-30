@@ -270,6 +270,15 @@ impl AnimationState {
         &self.tracks
     }
 
+    /// Whether every track shows an animation without length, or none, and no
+    /// crossfade runs: the pose stays until another entry, or a delayed one, starts.
+    pub fn is_still(&self, ir: &SpineIr) -> bool {
+        self.tracks.iter().all(|track| {
+            let playing = track.current.as_ref().and_then(|e| ir.animations.get(e.animation));
+            track.mixing_from.is_none() && playing.is_none_or(|a| a.duration <= 0.0)
+        })
+    }
+
     fn track_mut(&mut self, index: usize) -> &mut Track {
         if index >= self.tracks.len() {
             self.tracks.resize_with(index + 1, Track::default);
@@ -1436,6 +1445,36 @@ mod tests {
             let time = state.track(0).unwrap().current().unwrap().time;
             assert!(time <= 0.1 + 1e-5, "no more than the step is carried, got {time}");
         }
+    }
+
+    #[test]
+    fn only_a_pose_that_time_does_not_change_is_still() {
+        let ir = ir_with(vec![Animation::new("face"), Animation::new("smile"), rotate_anim("b", 1.0, 45.0)]);
+        let [face, smile, b] = ["face", "smile", "b"].map(|name| index_of(&ir, name));
+        let mut state = AnimationState::new();
+        assert!(state.is_still(&ir), "nothing plays");
+        state.set_animation(0, face, true, 1.0, 0.0, 0.0);
+        assert!(state.is_still(&ir));
+
+        state.set_animation(0, smile, true, 1.0, 0.0, 0.5);
+        state.update(&ir, 0.25);
+        assert!(!state.is_still(&ir), "a crossfade between two still poses moves");
+        state.update(&ir, 0.25);
+        assert!(state.is_still(&ir), "the crossfade is over");
+
+        state.add_animation_at(0, b, true, 1.0, 0.0, 0.0, Some(1.0));
+        assert!(state.is_still(&ir), "still until it takes over");
+        state.update(&ir, 1.0);
+        state.update(&ir, 0.25);
+        assert_eq!(playing(&state), Some(b));
+        assert!(!state.is_still(&ir));
+        state.set_animation(1, face, true, 1.0, 0.0, 0.0);
+        assert!(!state.is_still(&ir), "one track of two moves");
+
+        state.set_animation(0, b, false, 1.0, 0.0, 0.0);
+        state.update(&ir, 2.0);
+        assert_eq!(playing(&state), None);
+        assert!(state.is_still(&ir), "played once, with nothing behind it");
     }
 
     #[test]

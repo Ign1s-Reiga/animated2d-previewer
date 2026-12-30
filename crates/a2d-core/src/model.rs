@@ -266,6 +266,13 @@ pub trait AnimatedModel {
         None
     }
 
+    /// Whether time alone does not change the pose now, except that a queued or
+    /// delayed animation may start. A host can then draw less often. Default
+    /// `false`, for a model that always moves or cannot tell.
+    fn is_still(&self) -> bool {
+        false
+    }
+
     /// Scales the whole model. A negative component mirrors it.
     ///
     /// Default is to ignore it, for a model that cannot be mirrored meaningfully.
