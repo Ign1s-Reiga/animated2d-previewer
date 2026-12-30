@@ -1471,6 +1471,32 @@ names.
   height at the median (31 models, 90 seconds each). Whether the source application
   joins them the same way is not known; its rules are in its code, which was not
   read.
+- **Where a loose folder's motions hand back to the resting one: a mark, its meaning
+  inferred.** Of 8,371 `motion3.json` files of 271 real models, 7,044 list user data
+  events, nearly all with an empty value (the 94 named ones are cues for sound, by their names).
+  Of the 6,403 motions that are neither `idle`, `idle1`, ... nor `effect`, 6,313 have
+  their last such event before the end exactly half a second before it. One motion of
+  0.45 s has it at -0.05 s, so a tool set it, counting back from the end. In five
+  models it comes at the very end, in one 0.7 to 1.3 s before it. No resting motion
+  has one half a second before its end; six named `idle` have one at the very end.
+  No file says what the event means. The import takes the first one in the last half
+  second for the moment the source application leaves the motion. What comes after it is
+  often not meant to be seen whole: in 141 motions of 43 models the last frame shows at
+  least 3 % more (by area) that the resting pose lacks, or lacks more that it shows,
+  than the frame at the mark; in one the character itself is gone.
+  So the motion hands back there, to the resting motion (the first of the `model3`'s
+  `Idle` group, else `idle`) or to where a touch motion leads (above),
+  and the crossfade lasts until the motion ends, or a quarter of a second where that is
+  longer. A motion marked sooner than that after its start is seen whole and hands back
+  at its end. The length is our reading; the source's is not known. Against playing to the
+  end with a crossfade after it (6,392 motions, scenery and physics left out), what
+  appears and disappears at the change, summed by area, fell by over a fifth in 1,492
+  motions and rose by over a quarter in 92, and more than 3 % of it in a single frame
+  went from 153 motions and came to 8.
+  A motion that hands back is played once when picked, like an emotion of a Unity
+  bundle; it looped before. A greeting hands back as well, so a click looks for touch
+  motions first, by where they start and by their names. Nothing was compared with the official runtime. Folders
+  must be imported again.
 - **Scenery of a loose folder: a motion that plays under the others, inferred.** Of
   271 real models, 228 have a motion named `effect`. It moves 7,687 parameters in
   all (physics outputs aside), such as those of clouds, bubbles, fireworks and

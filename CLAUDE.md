@@ -64,7 +64,7 @@ the areas its `model3.json` lists, or, when it lists none, infers them from draw
 (`TouchHead`, `touch_head`); import the model again to get them.
 
 Known gaps, all reported rather than silently ignored: the Spine 2.x and 4.2 binary layouts;
-for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the touch motions below, which blend over a quarter of a second of our choosing),
+for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
 Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
 one layer (format 12); packages made before those formats must be imported again to get them. Both
@@ -100,6 +100,10 @@ one whose pose they open on to the one whose pose they close on (format 19; impo
 one that starts in the present pose and leaves the character where it ends; where none does, any other is played once and
 comes back. The idle timer goes out along such a motion and comes home to the picked animation. In a model with such
 motions, a pick that none leads out of has no idle variations. No file states this: it is inferred from the ends of the curves.
+A loose folder's motion that carries a user data event with no value in its last half second hands back there to the
+resting motion (the model3's `Idle` motion, else `idle`, or where a touch motion leads), fading until it ends, and is played
+once when picked (import again to get it). Of the 6,403 motions of 271 real models that are neither resting ones nor
+`effect`, 6,313 have one exactly half a second before the end, and no resting motion has, but no file says what it means. Touch motions without one blend over a quarter of a second of our choosing.
 Where a loose folder has a resting motion (`idle`), its motion named `effect` is taken for scenery (clouds, lamps) and
 loops under whichever other motion plays (format 20; import again to get it): the playing motion's curves win, but a curve
 that only holds the resting value of a parameter the scenery moves is dropped at import. This too is inferred, from 228

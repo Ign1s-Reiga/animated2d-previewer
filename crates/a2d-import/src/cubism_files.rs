@@ -49,9 +49,15 @@ const TOUCH: [&str; 3] = ["touch", "tap", "click"];
 /// 1 % where one opens and 2.5 % where it closes; 98 % open and 89 % close
 /// within the limit. A numbered resting motion is typically 25 % apart from `idle`.
 const WAY_MISFIT: f32 = 0.2;
-/// Seconds a touch motion blends into the resting one that follows it. Our own
-/// choice: the files state no fade.
+/// Seconds a touch motion blends into the resting one that follows it, and the
+/// least any motion does. Our own choice: the files state no fade.
 const WAY_MIX: f32 = 0.25;
+/// A mark this many seconds before a motion's end, or later, is taken for the
+/// moment it hands back to the resting one: half a second, and a frame for the
+/// rounding of the times. One sooner than [`WAY_MIX`] after the start would leave
+/// nothing to see of the motion, which then hands back at its end. In 271 real models 6,313 of 6,403 motions that are not
+/// resting ones have their last mark exactly half a second before the end.
+const LAST_HALF_SECOND: f32 = 0.52;
 /// The name of the motion that plays under the others, in lower case. 228 of 271
 /// real models have one.
 const SCENERY: &str = "effect";
@@ -279,13 +285,15 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
         report.info(format!("the EyeBlink group names parameter(s) the MOC3 lacks: {missing:?}"));
     }
     let lip_sync = mouth_parameters(&listed.lip_sync, &model, report);
-    (model.motions, model.default_motion) = motions(dir, &listed.motions, &eye_blink, &lip_sync, report);
+    let marks;
+    (model.motions, marks, model.default_motion) = motions(dir, &listed.motions, &eye_blink, &lip_sync, report);
     if listed.hit_areas.is_empty() {
         model.hit_areas = named_hit_areas(&model.drawable_ids, &model.motions, report);
     }
     model.look = standard_look(&model, report);
     let physics = listed.physics.as_deref().and_then(|file| physics(dir, file, report));
-    model.handovers = resting_ways(&model.motions, &model.parameters, physics.as_ref(), report);
+    let ways = resting_ways(&model.motions, &model.parameters, physics.as_ref(), report);
+    model.handovers = hand_backs(&model.motions, &marks, model.default_motion.as_deref(), ways, report);
     model.underlay = scenery(&mut model.motions, model.default_motion.as_deref(), &model.parameters, report);
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
@@ -501,7 +509,7 @@ fn motions(
     eye_blink: &[String],
     lip_sync: &[String],
     report: &mut LoadReport,
-) -> (Vec<Motion>, Option<String>) {
+) -> (Vec<Motion>, Vec<Option<f32>>, Option<String>) {
     // Keyed by the resolved file, so one listed twice (or spelled two ways) is
     // one motion.
     let mut files: BTreeMap<PathBuf, &MotionRef> = BTreeMap::new();
@@ -538,11 +546,14 @@ fn motions(
     // parsing it takes. Parsed one by one, so that the one report limits all notes.
     let texts = a2d_core::parallel_map(&files, |(_, path, _)| read_text(path));
 
-    let mut motions = Vec::new();
+    let (mut motions, mut hand_back) = (Vec::new(), Vec::new());
     let mut loaded: HashMap<PathBuf, String> = HashMap::new();
     for (((_, path, entry), name), text) in files.into_iter().zip(names).zip(texts) {
         match text.map(|text| a2d_cubism::motion3::parse(&text, &name, eye_blink, lip_sync, report)) {
-            Ok(Ok(mut motion)) => {
+            Ok(Ok((mut motion, marks))) => {
+                let late = marks.into_iter().filter(|mark| *mark >= motion.duration - LAST_HALF_SECOND);
+                let first = late.reduce(f32::min);
+                hand_back.push(first.map(|m| if m < WAY_MIX { motion.duration } else { m.min(motion.duration) }));
                 motion.fade_in = entry.fade_in.unwrap_or(motion.fade_in);
                 motion.fade_out = entry.fade_out.unwrap_or(motion.fade_out);
                 motions.push(motion);
@@ -555,7 +566,17 @@ fn motions(
     // A group called `Idle` holding the resting motions is a convention of
     // Live2D's sample models, not part of the model3 format.
     let default = idle.iter().find_map(|path| loaded.get(path)).cloned();
-    (motions, default)
+    (motions, hand_back, default)
+}
+
+/// Whether a motion rests by its name: `idle`, `idle1`, `idle2`.
+fn numbered_idle(motion: &Motion) -> bool {
+    motion.name.to_ascii_lowercase().strip_prefix("idle").is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The motion the character rests in: the source's default, else `idle`.
+fn resting_motion<'a>(motions: &'a [Motion], default: Option<&str>) -> Option<&'a Motion> {
+    motions.iter().find(|m| default.map_or(m.name.eq_ignore_ascii_case("idle"), |name| m.name == name))
 }
 
 /// The touch motions that lead from one resting motion to another.
@@ -576,10 +597,7 @@ fn resting_ways(
     physics: Option<&Physics>,
     report: &mut LoadReport,
 ) -> Vec<MotionHandover> {
-    let numbered = |rest: &str| rest.bytes().all(|b| b.is_ascii_digit());
-    let rests: Vec<usize> = (0..motions.len())
-        .filter(|&i| motions[i].name.to_ascii_lowercase().strip_prefix("idle").is_some_and(numbered))
-        .collect();
+    let rests: Vec<usize> = (0..motions.len()).filter(|&i| numbered_idle(&motions[i])).collect();
     if rests.len() < 2 {
         return Vec::new();
     }
@@ -669,6 +687,49 @@ fn resting_ways(
     ways
 }
 
+/// Adds where the other motions hand back to the resting one, to the `ways` of
+/// the touch motions, and when both do.
+///
+/// `marks` gives, for each motion, the first mark of its last half second, or the
+/// motion's end where that comes too soon after its start. Nearly
+/// every motion that is played once has one half a second before its end and no
+/// resting motion has, so it is taken for the moment the source application leaves
+/// the motion. What comes after it is often not meant to be seen whole: in some
+/// models the last frame shows a cut to something else. So the crossfade starts at
+/// the mark and ends with the motion. A motion without such a mark is left as it is,
+/// and so is one that rests by its name; others of a model3's `Idle` group are not
+/// told apart from motions that are played once.
+fn hand_backs(
+    motions: &[Motion],
+    marks: &[Option<f32>],
+    default: Option<&str>,
+    mut ways: Vec<MotionHandover>,
+    report: &mut LoadReport,
+) -> Vec<MotionHandover> {
+    let rest = resting_motion(motions, default).map(|m| m.name.as_str());
+    let mut marked = 0;
+    for (motion, mark) in motions.iter().zip(marks) {
+        let Some(at) = *mark else { continue };
+        let mix = (motion.duration - at).max(WAY_MIX);
+        if let Some(way) = ways.iter_mut().find(|w| w.from == motion.name) {
+            (way.handover.at, way.handover.mix) = (at, mix);
+        } else {
+            let once = !numbered_idle(motion) && !motion.name.eq_ignore_ascii_case(SCENERY);
+            let Some(rest) = rest.filter(|rest| once && *rest != motion.name) else { continue };
+            let handover = Handover { animation: rest.to_string(), at, mix, starts_in: None };
+            ways.push(MotionHandover { from: motion.name.clone(), handover });
+        }
+        marked += 1;
+    }
+    if marked > 0 {
+        report.info(format!(
+            "{marked} motion(s) carry a mark in their last half second and are taken to hand back to the resting one \
+             there: no file of the folder says what the mark means"
+        ));
+    }
+    ways
+}
+
 /// The motion that plays under all the others: the one named [`SCENERY`].
 ///
 /// In many models it moves what surrounds the character, such as clouds,
@@ -686,9 +747,8 @@ fn scenery(
     parameters: &[Parameter],
     report: &mut LoadReport,
 ) -> Option<String> {
-    let resting = |m: &Motion| default.map_or(m.name.eq_ignore_ascii_case("idle"), |name| m.name == name);
-    let under = motions.iter().position(|m| m.name.eq_ignore_ascii_case(SCENERY) && !resting(m))?;
-    let rest = motions.iter().find(|m| resting(m))?;
+    let rest = resting_motion(motions, default)?;
+    let under = motions.iter().position(|m| m.name.eq_ignore_ascii_case(SCENERY) && m.name != rest.name)?;
     let at_rest: HashMap<String, f32> = motions[under]
         .curves
         .iter()
@@ -1353,6 +1413,85 @@ mod tests {
         let handover = Handover { animation: "idle1".into(), at: 2.0, mix: WAY_MIX, starts_in: Some("idle".into()) };
         assert_eq!(ir.handovers, [MotionHandover { from: "touch_1".into(), handover }]);
         assert!(report.contains("1 of 1 touch motions open on the pose of one of the 2 resting motions"), "{report}");
+    }
+
+    #[test]
+    fn a_motion_hands_back_at_the_first_mark_of_its_last_half_second() {
+        let folder = Folder::complete("marks");
+        // Name, duration, the value the only curve goes from and to, the events.
+        let event = |time: f32| format!(r#"{{"Time":{time},"Value":""}}"#);
+        let marks = |times: &[f32]| times.iter().map(|t| event(*t)).collect::<Vec<_>>().join(",");
+        let motions = [
+            // Resting motions and the scenery play on, whatever they carry.
+            ("idle", 2.0, (0, 0), marks(&[1.5])),
+            ("idle1", 2.0, (10, 10), marks(&[1.5])),
+            ("effect", 2.0, (0, 0), marks(&[1.5])),
+            ("login", 2.0, (0, 5), marks(&[0.0, 1.9, 0.7, 1.5])),
+            // Only at the end: the least crossfade.
+            ("wave", 2.0, (0, 5), marks(&[0.0, 2.0])),
+            // Past the end counts as at the end.
+            ("late", 2.0, (0, 5), marks(&[2.5])),
+            // Too short for a mark half a second before the end: seen whole.
+            ("nod", 0.4, (0, 5), marks(&[-0.1, 0.0])),
+            ("wink", 0.7, (0, 5), marks(&[0.2])),
+            ("blink", 0.8, (0, 5), marks(&[0.3])),
+            // A motion that leads from one resting motion to another keeps doing so.
+            ("touch_1", 2.0, (0, 10), marks(&[1.6])),
+            ("early", 2.0, (0, 5), marks(&[0.0, 1.47])),
+            ("sound", 2.0, (0, 5), r#"{"Time":1.5,"Value":"bell"}"#.to_string()),
+        ];
+        for (name, duration, (from, to), events) in &motions {
+            let text = format!(
+                r#"{{"Version":3,"Meta":{{"Duration":{duration}}},"Curves":[
+                    {{"Target":"Parameter","Id":"ParamAngleX","Segments":[0,{from},0,{duration},{to}]}}],
+                    "UserData":[{events}]}}"#
+            );
+            folder.write(&format!("{name}.motion3.json"), text);
+        }
+        let model3 = |group: &str| {
+            let listed: Vec<String> =
+                motions.iter().map(|(name, ..)| format!(r#"{{"File":"{name}.motion3.json"}}"#)).collect();
+            format!(
+                r#"{{"Version":3,"FileReferences":{{"Moc":"m.moc3","Motions":{{{group}"":[{}]}}}}}}"#,
+                listed.join(",")
+            )
+        };
+        let found = |report: &mut String| {
+            let (found, text) = folder.import();
+            *report = text;
+            let handovers = found.package.model.as_cubism().expect("cubism").handovers.clone();
+            let line = |w: MotionHandover| {
+                let Handover { animation, at, mix, starts_in } = w.handover;
+                format!("{} {at} {mix:.2} {animation} {}", w.from, starts_in.unwrap_or_default())
+            };
+            handovers.into_iter().map(line).collect::<Vec<_>>()
+        };
+        let mut report = String::new();
+        folder.write("hero.model3.json", model3(""));
+        let mut expected = vec![
+            "touch_1 1.6 0.40 idle1 idle",
+            "blink 0.3 0.50 idle ",
+            "late 2 0.25 idle ",
+            "login 1.5 0.50 idle ",
+            "nod 0.4 0.25 idle ",
+            "wave 2 0.25 idle ",
+            "wink 0.7 0.25 idle ",
+        ];
+        assert_eq!(found(&mut report), expected);
+        assert!(report.contains("7 motion(s) carry a mark in their last half second"), "{report}");
+
+        // The motion the source rests in is the one they hand back to.
+        folder.write("hero.model3.json", model3(r#""Idle":[{"File":"wave.motion3.json"}],"#));
+        expected.retain(|line| !line.starts_with("wave"));
+        let to_wave = |line: &str| line.strip_suffix("idle ").map_or(line.to_string(), |line| format!("{line}wave "));
+        assert_eq!(found(&mut report), expected.into_iter().map(to_wave).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn without_a_resting_motion_there_is_nothing_to_hand_back_to() {
+        let mut report = LoadReport::new();
+        assert_eq!(hand_backs(&[motion("wave", &[])], &[Some(1.5)], None, Vec::new(), &mut report), []);
+        assert!(report.is_empty(), "{report}");
     }
 
     #[test]

@@ -801,12 +801,18 @@ fn resting_place(model: &dyn AnimatedModel, name: &str) -> Option<String> {
 fn queue_handover(model: &mut dyn AnimatedModel, handover: &Handover) -> Option<String> {
     let base =
         if handover_of(model, &handover.animation).is_some() { PlayOptions::once() } else { PlayOptions::looping() };
-    let mut opts = base.with_mix(seconds(handover.mix).unwrap_or(Duration::ZERO)).queued();
-    if let Some(at) = seconds(handover.at) {
-        opts = opts.with_handover_at(at);
-    }
-    model.play_animation(&handover.animation, opts).ok()?;
+    model.play_animation(&handover.animation, queued_by(handover, base)).ok()?;
     Some(handover.animation.clone())
+}
+
+/// `opts` for what plays after an animation with `handover`: queued, to take
+/// over at its time and with its crossfade.
+fn queued_by(handover: &Handover, opts: PlayOptions) -> PlayOptions {
+    let opts = opts.with_mix(seconds(handover.mix).unwrap_or(Duration::ZERO)).queued();
+    match seconds(handover.at) {
+        Some(at) => opts.with_handover_at(at),
+        None => opts,
+    }
 }
 
 /// Plays an animation the user picked. One with a handover plays once and
@@ -887,6 +893,9 @@ impl Follow {
 
 /// Plays `variation` once, then queues `selected` back, looping.
 ///
+/// A variation with a handover of its own, which would lead elsewhere, still
+/// ends when and how the source says; any other plays to its end.
+///
 /// The variation must not loop: a looping one would only hand back at its next
 /// wrap, replaying the variation for a pass before the idle returns. Both names are checked
 /// first, so a bad name cannot leave the model half-switched.
@@ -903,7 +912,12 @@ fn start_idle_variation(
     }
     model.play_animation(variation, PlayOptions::once().with_mix(mix))?;
     if let Some(name) = selected {
-        model.play_animation(name, PlayOptions::looping().with_mix(mix).queued())?;
+        let back = PlayOptions::looping();
+        let back = match handover_of(model, variation) {
+            Some(own) => queued_by(&own, back),
+            None => back.with_mix(mix).queued(),
+        };
+        model.play_animation(name, back)?;
     }
     Ok(())
 }
@@ -1397,6 +1411,16 @@ mod tests {
         assert_eq!(back.0, "idle");
         assert_eq!(back.1, PlayOptions::looping().with_mix(MIX).queued());
         assert_eq!(m.shown_animation(), Some("idle_b"));
+    }
+
+    #[test]
+    fn a_variation_with_a_handover_of_its_own_ends_as_the_source_says_wherever_it_leads() {
+        let (mut model, log) = emotions();
+        start_idle_variation(&mut model, "smile", Some("idle_b"), MIX).unwrap();
+        let played = log.lock().unwrap().played.clone();
+        assert_eq!(played[0], ("smile".to_string(), PlayOptions::once().with_mix(MIX)));
+        let back = PlayOptions::looping().with_mix(Duration::from_millis(250)).queued();
+        assert_eq!(played[1], ("idle_b".to_string(), back.with_handover_at(Duration::from_millis(1750))));
     }
 
     #[test]
@@ -1906,9 +1930,11 @@ mod tests {
         let mut m = resting(model, &log, false, None, true);
         m.play("login", MIX).unwrap();
         assert_eq!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().as_deref(), Some("touch_head"));
+        // At the touch motion's own time and with its crossfade, whichever way it goes.
+        let back = PlayOptions::looping().with_mix(Duration::from_millis(250)).queued();
         assert_eq!(
             log.lock().unwrap().played.last().unwrap(),
-            &("login".into(), PlayOptions::looping().with_mix(MIX).queued())
+            &("login".into(), back.with_handover_at(Duration::from_secs(2)))
         );
         take_over(&mut m, &log, "login");
         assert!(m.react(Vec2::new(5.0, 5.0), MIX, false).unwrap().is_some(), "at rest again");

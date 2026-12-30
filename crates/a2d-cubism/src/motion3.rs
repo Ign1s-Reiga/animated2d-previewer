@@ -97,8 +97,8 @@ struct UserData {
     /// Text in every file seen, but never used, so any other value is accepted.
     #[serde(default)]
     value: serde_json::Value,
-    #[serde(rename = "Time")]
-    _time: Option<IgnoredAny>,
+    #[serde(default)]
+    time: serde_json::Value,
     #[serde(flatten)]
     other: Unknown,
 }
@@ -369,13 +369,16 @@ struct Ignored {
 /// those in `lip_sync` (each named once per list); every other curve, and the
 /// user data events, are reported. A structurally wrong curve fails the whole
 /// motion, whatever it targets.
+///
+/// Beside the motion come its marks: the times in seconds, in file order, of the
+/// user data events that have no value.
 pub fn parse(
     text: &str,
     name: &str,
     eye_blink: &[String],
     lip_sync: &[String],
     report: &mut LoadReport,
-) -> Result<Motion, DecodeError> {
+) -> Result<(Motion, Vec<f32>), DecodeError> {
     let corrupt = |what: String| DecodeError::corrupt(format!("motion {name:?}: {what}"));
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let file: File = serde_json::from_str(text).map_err(|e| corrupt(e.to_string()))?;
@@ -565,11 +568,12 @@ pub fn parse(
     lost(ignored.other, "curve(s) with an unknown target ignored");
     lost(ignored.duplicates, "curve(s) were replaced by a later one with the same target");
     lost(ignored.unnamed, "parameter or part curve(s) with no id were dropped");
-    let events = file.user_data.iter().filter(|u| !u.value.is_null() && u.value != "").count();
-    lost(events, "user data event(s) ignored (motion events are not supported)");
-    if file.user_data.len() > events {
-        report.info(format!("motion {name:?}: {} user data event(s) with no value", file.user_data.len() - events));
+    let (marks, events): (Vec<_>, Vec<_>) = file.user_data.iter().partition(|u| u.value.is_null() || u.value == "");
+    lost(events.len(), "user data event(s) ignored (motion events are not supported)");
+    if !marks.is_empty() {
+        report.info(format!("motion {name:?}: {} user data event(s) with no value", marks.len()));
     }
+    let marks = marks.iter().filter_map(|u| Some(u.time.as_f64()? as f32)).filter(|t| t.is_finite()).collect();
     if ignored.opacity_at_default > 0 {
         report.info(format!(
             "motion {name:?}: {} model-opacity curve(s) constant at 1, no effect",
@@ -591,7 +595,9 @@ pub fn parse(
     };
     let (fade_in, fade_out) = (motion_fade(meta.fade_in_time, "fade-in"), motion_fade(meta.fade_out_time, "fade-out"));
 
-    Ok(Motion { name: name.to_string(), duration: meta.duration, loop_gap, fade_in, fade_out, curves, part_curves })
+    let motion =
+        Motion { name: name.to_string(), duration: meta.duration, loop_gap, fade_in, fade_out, curves, part_curves };
+    Ok((motion, marks))
 }
 
 #[cfg(test)]
@@ -604,7 +610,7 @@ mod tests {
 
     /// [`super::parse`] for a model without eye parameters.
     fn parse(text: &str, name: &str, lip_sync: &[String], report: &mut LoadReport) -> Result<Motion, DecodeError> {
-        super::parse(text, name, &[], lip_sync, report)
+        super::parse(text, name, &[], lip_sync, report).map(|(motion, _)| motion)
     }
 
     fn curve(target: &str, id: &str, segments: &str) -> String {
@@ -738,10 +744,11 @@ mod tests {
     #[test]
     fn user_data_without_a_value_is_only_information() {
         let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
-            "UserData":[{"Time":0,"Value":""},{"Time":1},{"Time":2,"Value":null}]}"#;
+            "UserData":[{"Time":0.5,"Value":""},{"Time":0.25},{"Time":2,"Value":null},{"Value":""},{"Time":"1"}]}"#;
         let mut report = LoadReport::new();
-        parse(text, "m", &[], &mut report).unwrap();
-        assert_eq!(report.warnings(), [Degradation::Info("motion \"m\": 3 user data event(s) with no value".into())]);
+        let (_, marks) = super::parse(text, "m", &[], &[], &mut report).unwrap();
+        assert_eq!(report.warnings(), [Degradation::Info("motion \"m\": 5 user data event(s) with no value".into())]);
+        assert_eq!(marks, [0.5, 0.25, 2.0]);
     }
 
     #[test]
@@ -749,7 +756,8 @@ mod tests {
         let text = r#"{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"A","Segments":[0,1]}],
             "UserData":[{"Time":0,"Value":5}]}"#;
         let mut report = LoadReport::new();
-        assert_eq!(parse(text, "m", &[], &mut report).unwrap().curves.len(), 1);
+        let (motion, marks) = super::parse(text, "m", &[], &[], &mut report).unwrap();
+        assert_eq!((motion.curves.len(), marks), (1, vec![]));
         let line = "motion \"m\": 1 user data event(s) ignored (motion events are not supported)";
         assert_eq!(report.warnings(), [Degradation::Note(line.into())]);
     }
@@ -1201,7 +1209,7 @@ mod tests {
         let curves: Vec<String> = curves.iter().map(|(target, id, segments)| curve(target, id, segments)).collect();
         let mut report = LoadReport::new();
         let eyes = mouth_ids(&["M", "N"]);
-        let m = super::parse(&file(RESTRICTED, &curves), "m", &eyes, &mouth_ids(lip), &mut report).unwrap();
+        let m = super::parse(&file(RESTRICTED, &curves), "m", &eyes, &mouth_ids(lip), &mut report).unwrap().0;
         (m.curves.into_iter().map(|c| (c.target, c.keys)).collect(), report.to_string())
     }
 
@@ -1259,7 +1267,8 @@ mod tests {
             curve("Model", "EyeBlink", off),
         ];
         let mut report = LoadReport::new();
-        let m = super::parse(&file(r#""Loop":true"#, &curves), "m", &mouth_ids(&["M", "N"]), &[], &mut report).unwrap();
+        let m =
+            super::parse(&file(r#""Loop":true"#, &curves), "m", &mouth_ids(&["M", "N"]), &[], &mut report).unwrap().0;
         let got: Vec<_> = m.curves.iter().map(|c| (c.fade_in, c.keys.last().unwrap().value)).collect();
         assert_eq!(got, [(Some(0.5), 6.0), (None, 3.0)]);
         let report = report.to_string();
