@@ -858,7 +858,7 @@ fn print_controls(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         "  drag to move, scroll to scale, Space pauses, Tab cycles animations, L follows the cursor, Esc quits."
     )?;
     writeln!(out, "  M next model, T always on top, C click-through, F mirror, R resets size and position.")?;
-    writeln!(out, "  the tray menu has all of these except moving, scaling and mirroring.")?;
+    writeln!(out, "  the tray menu has all of these except moving and scaling.")?;
     writeln!(out, "  drop a package, a model's folder or a Unity bundle on the window to open it.")
 }
 

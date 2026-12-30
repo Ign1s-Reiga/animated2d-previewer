@@ -41,6 +41,7 @@ pub enum TrayCommand {
     ToggleClickThrough,
     ToggleFollowCursor,
     ToggleHalfRate,
+    ToggleFlip,
     /// An index into [`SPEEDS`].
     SelectSpeed(usize),
     NextAnimation,
@@ -59,6 +60,7 @@ const ID_TOP: &str = "always-on-top";
 const ID_CLICK: &str = "click-through";
 const ID_FOLLOW: &str = "follow-cursor";
 const ID_HALF_RATE: &str = "half-rate";
+const ID_FLIP: &str = "mirror";
 const ID_RESET: &str = "reset-placement";
 
 /// Maps a menu id back to the command it stands for.
@@ -73,6 +75,7 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
         ID_CLICK => return Some(TrayCommand::ToggleClickThrough),
         ID_FOLLOW => return Some(TrayCommand::ToggleFollowCursor),
         ID_HALF_RATE => return Some(TrayCommand::ToggleHalfRate),
+        ID_FLIP => return Some(TrayCommand::ToggleFlip),
         ID_RESET => return Some(TrayCommand::ResetPlacement),
         _ => {}
     }
@@ -120,6 +123,7 @@ pub struct Tray {
     click_through: CheckMenuItem,
     follow_cursor: CheckMenuItem,
     half_rate: CheckMenuItem,
+    flip: CheckMenuItem,
     speeds: Vec<CheckMenuItem>,
     /// One per model, or none when there is no choice to make.
     models: Vec<CheckMenuItem>,
@@ -201,6 +205,8 @@ impl Tray {
         menu.append(&follow_cursor)?;
         let half_rate = CheckMenuItem::with_id(ID_HALF_RATE, "Half frame rate", true, state.half_rate(), None);
         menu.append(&half_rate)?;
+        let flip = CheckMenuItem::with_id(ID_FLIP, "Mirror", true, state.flip_x(), None);
+        menu.append(&flip)?;
         menu.append(&MenuItem::with_id(ID_RESET, "Reset size and position", true, None))?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id(ID_QUIT, "Quit", true, None))?;
@@ -222,6 +228,7 @@ impl Tray {
             click_through,
             follow_cursor,
             half_rate,
+            flip,
             speeds,
             models: model_items,
             opens: open_items,
@@ -248,6 +255,7 @@ impl Tray {
         self.click_through.set_checked(state.click_through());
         self.follow_cursor.set_checked(state.follow_cursor());
         self.half_rate.set_checked(state.half_rate());
+        self.flip.set_checked(state.flip_x());
         check_only(&self.speeds, speed_index(state));
         check_only(&self.models, state.active_index());
         check_only(&self.animations, state.shown_index());
@@ -340,6 +348,7 @@ mod tests {
         assert_eq!(command_for(ID_CLICK), Some(TrayCommand::ToggleClickThrough));
         assert_eq!(command_for(ID_FOLLOW), Some(TrayCommand::ToggleFollowCursor));
         assert_eq!(command_for(ID_HALF_RATE), Some(TrayCommand::ToggleHalfRate));
+        assert_eq!(command_for(ID_FLIP), Some(TrayCommand::ToggleFlip));
         assert_eq!(command_for(ID_RESET), Some(TrayCommand::ResetPlacement));
     }
 

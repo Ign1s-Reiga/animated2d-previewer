@@ -1132,6 +1132,9 @@ impl App {
                 self.state.toggle_half_rate();
                 self.apply_half_rate();
             }
+            TrayCommand::ToggleFlip => {
+                self.state.toggle_flip();
+            }
             TrayCommand::SelectSpeed(index) => self.state.select_speed(index),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
@@ -1428,10 +1431,7 @@ impl ApplicationHandler<MenuFrame> for App {
                     Key::Character("c") => Some(TrayCommand::ToggleClickThrough),
                     Key::Character("l") => Some(TrayCommand::ToggleFollowCursor),
                     Key::Character("r") => Some(TrayCommand::ResetPlacement),
-                    Key::Character("f") => {
-                        self.state.toggle_flip();
-                        None
-                    }
+                    Key::Character("f") => Some(TrayCommand::ToggleFlip),
                     _ => None,
                 };
                 if let Some(command) = command {
