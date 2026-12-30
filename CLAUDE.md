@@ -96,10 +96,12 @@ ignored" rule is read as "the maximum is the minimum", which rests on one real s
 way there, which the artwork of 33 real models needs. Neither was compared with the official runtime.
 A loose folder's inferred look-at rig also tilts the head (format 18; import again to get it).
 Where a loose folder has several resting motions (`idle`, `idle1`, ...), its touch motions are taken to lead from the
-one whose pose they open on to the one whose pose they close on (format 19; import again to get it). A click then plays
+one they open most like to the one they close most like (format 19; import again to get it, also
+where the package was made before 2026-12-31). A click then plays
 one that starts in the present pose and leaves the character where it ends; where none does, any other is played once and
 comes back. The idle timer goes out along such a motion and comes home to the picked animation. In a model with such
-motions, a pick that none leads out of has no idle variations. No file states this: it is inferred from the ends of the curves.
+motions, a pick that none leads out of has no idle variations. No file states this: it is
+inferred from what shows in a motion's first and last frame, not checked against the source application.
 A loose folder's motion that carries a user data event with no value in its last half second hands back there to the
 resting motion (the model3's `Idle` motion, else `idle`, or where a touch motion leads), fading until it ends, and is played
 once when picked (import again to get it). Of the 6,403 motions of 271 real models that are neither resting ones nor
