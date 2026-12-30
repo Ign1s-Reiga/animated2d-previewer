@@ -1455,20 +1455,29 @@ names.
 - **Resting motions of a loose folder and the ways between them: inferred.** Of
   271 real models, 114 have more than one resting motion (`idle`, `idle1`,
   `idle2`, ...; 1,583 in all) and touch motions beside them. The numbered ones are
-  no variations of `idle`: at the median, 25 % of the parameters both key differ
-  between the end of `idle` and the start of a numbered one, by over a twentieth of
-  what the model's motions make them cover. The touch motions join them. Of 3,086
-  whose names start with `touch`, the median one opens within 0.6 % (counted the same
-  way) of some resting motion's first or last pose and closes within 2.5 % of some
-  resting motion's first; nine in ten open within 11.3 % and close within 21.8 %.
-  No file says so. The import takes a touch motion to start in the nearest resting
-  motion when at most 20 % of the parameters differ, and to lead to the nearest at
-  its end under the same limit, else back where it started. Physics outputs are left
-  out of the count. Viewed as steps, 1,841 lead from one resting motion to another,
-  and in 92 of the 114 models one leads out of `idle`. Playing them so, instead of
-  crossfading from `idle` to any of these motions and back, brought the largest
+  no variations of `idle`: what shows at the end of `idle` and at the start of a
+  numbered one is 0.96 unlike at the median, on a scale from 0 (the same) to 1
+  (nothing in common). The touch motions join them. Of 3,086 whose names start with
+  `touch`, the median one opens 0.03 unlike the first or last moment of some resting
+  motion and closes 0.06 unlike the first of some; nine in ten open within 0.19 and
+  close within 0.28. The measure is ours: each drawable in sight counts by its opacity
+  and the root of its area on the canvas, and is unlike by what it fades and by how far
+  its box moves, wholly from a tenth of the canvas height on. What physics moves is
+  left at its default, since physics overwrites the curves that key it (or, for 488 of 11,409 outputs, blends over
+  them).
+  No file says so. The import takes a touch motion to start in the resting motion it
+  opens most like, and to lead to the one it closes most like, else (when that shares
+  nothing with any) back where it started. Viewed as steps, 2,048 lead from one resting
+  motion to another, and in 107 of the 114 models one leads out of `idle`.
+  The names bear it out: in 51 of the models most motions named `touch_idle` and a number
+  lead to the resting motion of that number, 647 of 746 (549 when the picture half a
+  second before the end, where the mark below sits, is compared instead of the last). Until 2026-12-30 the share of
+  parameters that differ decided, which found 547 of those: it counts a turned head as
+  much as another scene. In the 24 motions where the two disagree most, one per model,
+  the last frame shows the place the new rule finds. Playing the motions in their order,
+  instead of crossfading from `idle` to any of them and back, brought the largest
   movement in one frame at a change of motion from 2.4 % to 0.2 % of the canvas
-  height at the median (31 models, 90 seconds each). Whether the source application
+  height at the median (31 models, 90 seconds each, under the older rule). Whether the source application
   joins them the same way is not known; its rules are in its code, which was not
   read.
 - **Where a loose folder's motions hand back to the resting one: a mark, its meaning

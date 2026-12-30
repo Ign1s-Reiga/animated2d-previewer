@@ -134,7 +134,7 @@ pub struct Handover {
     pub at: f32,
     /// Seconds the crossfade lasts.
     pub mix: f32,
-    /// The resting animation whose pose this one opens on, when it leads from
+    /// The resting animation whose pose this one starts from, when it leads from
     /// one resting animation to another (or back to the same). Such an
     /// animation fits only from there, and the character stays where it ends.
     pub starts_in: Option<String>,
