@@ -129,6 +129,22 @@ fn still_wake(still: bool, last_frame: Instant, now: Instant) -> Option<Instant>
     still.then(|| last_frame + STILL_STEP).filter(|at| *at > now)
 }
 
+/// What a key does. Letters come as capitals while Caps Lock or Shift is on.
+fn shortcut(key: Key<&str>) -> Option<TrayCommand> {
+    Some(match key {
+        Key::Named(NamedKey::Escape) => TrayCommand::Quit,
+        Key::Named(NamedKey::Space) => TrayCommand::TogglePause,
+        Key::Named(NamedKey::Tab) => TrayCommand::NextAnimation,
+        Key::Character("m" | "M") => TrayCommand::NextModel,
+        Key::Character("t" | "T") => TrayCommand::ToggleAlwaysOnTop,
+        Key::Character("c" | "C") => TrayCommand::ToggleClickThrough,
+        Key::Character("l" | "L") => TrayCommand::ToggleFollowCursor,
+        Key::Character("r" | "R") => TrayCommand::ResetPlacement,
+        Key::Character("f" | "F") => TrayCommand::ToggleFlip,
+        _ => return None,
+    })
+}
+
 /// How to run the viewer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
@@ -1454,20 +1470,14 @@ impl ApplicationHandler<MenuFrame> for App {
             // One for each file or folder. The last one is shown.
             WindowEvent::DroppedFile(path) => self.open_dropped(&path),
 
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let command = match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => Some(TrayCommand::Quit),
-                    Key::Named(NamedKey::Space) => Some(TrayCommand::TogglePause),
-                    Key::Named(NamedKey::Tab) => Some(TrayCommand::NextAnimation),
-                    Key::Character("m") => Some(TrayCommand::NextModel),
-                    Key::Character("t") => Some(TrayCommand::ToggleAlwaysOnTop),
-                    Key::Character("c") => Some(TrayCommand::ToggleClickThrough),
-                    Key::Character("l") => Some(TrayCommand::ToggleFollowCursor),
-                    Key::Character("r") => Some(TrayCommand::ResetPlacement),
-                    Key::Character("f") => Some(TrayCommand::ToggleFlip),
-                    _ => None,
-                };
-                if let Some(command) = command {
+            // A synthetic press is a key that was already down when the window got
+            // the focus, such as the Esc that closed another program's dialog.
+            // shortcut: on X11 winit does not mark the next repeat of such a key, so
+            // one held that long still acts once; remember held keys if it matters.
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.state == ElementState::Pressed && !event.repeat =>
+            {
+                if let Some(command) = shortcut(event.logical_key.as_ref()) {
                     self.handle_command(command, event_loop);
                 }
             }
@@ -1638,6 +1648,26 @@ mod tests {
         assert_eq!(dt_after_wait(true, STILL_STEP, 2.0), 2 * STILL_STEP);
         // Something started during the wait: none of it is in the past.
         assert_eq!(dt_after_wait(false, STILL_STEP, 2.0), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_letter_does_the_same_as_a_capital() {
+        let letters = [
+            ("m", TrayCommand::NextModel),
+            ("t", TrayCommand::ToggleAlwaysOnTop),
+            ("c", TrayCommand::ToggleClickThrough),
+            ("l", TrayCommand::ToggleFollowCursor),
+            ("r", TrayCommand::ResetPlacement),
+            ("f", TrayCommand::ToggleFlip),
+        ];
+        for (letter, command) in letters {
+            assert_eq!(shortcut(Key::Character(letter)), Some(command), "{letter}");
+            assert_eq!(shortcut(Key::Character(&letter.to_uppercase())), Some(command), "capital {letter}");
+        }
+        assert_eq!(shortcut(Key::Named(NamedKey::Escape)), Some(TrayCommand::Quit));
+        assert_eq!(shortcut(Key::Named(NamedKey::Space)), Some(TrayCommand::TogglePause));
+        assert_eq!(shortcut(Key::Named(NamedKey::Tab)), Some(TrayCommand::NextAnimation));
+        assert_eq!(shortcut(Key::Character("x")), None);
     }
 
     #[test]
