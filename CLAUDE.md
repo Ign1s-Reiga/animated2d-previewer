@@ -106,6 +106,8 @@ inferred from what shows in a motion's first and last frame, not checked against
 A character whose idle timer has nothing of that kind and no other `idle` to play does something by itself while in its
 default animation: one with the word `main` in its name (all 271 loose models have some, and nearly all open like the
 resting pose), else one that a click could play. The names and that comparison are the only evidence.
+A Spine rig that rests in an animation without length is a still picture, and its other animations without length are
+other faces (347 of 1,298 real rigs have some): a click or the idle timer shows one for three seconds, our choice.
 A loose folder's motion that carries a user data event with no value in its last half second hands back there to the
 resting motion (the model3's `Idle` motion, else `idle`, or where a touch motion leads), fading until it ends, and is played
 once when picked (import again to get it). Of the 6,403 motions of 271 real models that are neither resting ones nor

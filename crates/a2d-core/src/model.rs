@@ -40,7 +40,8 @@ pub struct PlayOptions {
     /// within its current pass. `None` is the end of the pass. Ignored for an
     /// entry that is not queued. A runtime that cannot honour it (a playhead
     /// running backwards, or a time past the end of the pass) falls back to the
-    /// end of the pass.
+    /// end of the pass. Behind an animation without length, a still pose with no
+    /// end to wait for, the Spine runtime holds that pose until this time.
     pub handover_at: Option<Duration>,
 }
 
