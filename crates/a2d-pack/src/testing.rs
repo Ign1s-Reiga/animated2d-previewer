@@ -26,6 +26,7 @@ pub fn model() -> CubismIr {
         physics: None,
         default_motion: None,
         handovers: vec![],
+        underlay: None,
         look: None,
         hit_areas: Vec::new(),
         drawables: vec![

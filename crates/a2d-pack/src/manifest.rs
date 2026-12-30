@@ -55,7 +55,9 @@ use serde::{Deserialize, Serialize};
 ///   loose folder imported before has no tilt. Spine is unchanged.
 /// * 19 -- a Cubism handover may say which resting motion it starts in; a loose
 ///   folder imported before has none. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 19;
+/// * 20 -- Cubism `model.bin` gains its underlay, the motion that loops under the
+///   others; a loose folder imported before has none. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 20;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -40,6 +40,11 @@
 //! not loop and clamps at its end), and the time past the crossing is carried
 //! into both the incoming playhead and the fade.
 //!
+//! A motion the model names as its [underlay](CubismIr::underlay) loops under
+//! all of that, at its own pace whatever else starts or ends: it writes its
+//! values first and the playing motion writes over them. Each side of a
+//! crossfade lies over it, so what neither side drives is not disturbed.
+//!
 //! The fade times a motion may carry (`Motion::fade_in` and the per-curve
 //! overrides in the IR) are stored but not applied: the assets this was built
 //! against have none, so the length of a fade is the host's choice.
@@ -109,8 +114,10 @@ struct Pending {
 enum FadeFrom {
     /// A motion that keeps advancing under the fade.
     Player(MotionPlayer),
-    /// The values the model showed when a second switch interrupted a fade.
-    Frozen(Vec<f32>),
+    /// The values the model showed when a second switch interrupted a fade, and
+    /// the [base](GenericCubismModel::base_values) they lay over. What was at its
+    /// base then follows it on, so the underlay does not stop for the fade.
+    Frozen { values: Vec<f32>, base: Vec<f32> },
 }
 
 /// A crossfade in progress.
@@ -212,6 +219,8 @@ pub struct GenericCubismModel {
     /// The motion currently playing, if any. While set it owns the parameters it
     /// drives and the synthetic idle stays off.
     motion: Option<MotionPlayer>,
+    /// The motion that loops under it; see [`CubismIr::underlay`].
+    underlay: Option<MotionPlayer>,
     /// A motion queued behind the current one. It takes over when the current
     /// motion finishes, or at the next loop wrap of a looping one. A newer
     /// queued call replaces it.
@@ -274,6 +283,11 @@ impl GenericCubismModel {
             .as_ref()
             .and_then(|rig| LookState::new(rig, &moc.parameters, &moc.canvas))
             .filter(|state| !state.is_empty());
+        let underlay = moc
+            .underlay
+            .as_ref()
+            .and_then(|name| moc.motions.iter().position(|m| m.name == *name))
+            .and_then(|index| MotionPlayer::new(&moc, index, true, 1.0));
         let mut model = GenericCubismModel {
             moc,
             name: display_name.into(),
@@ -283,6 +297,7 @@ impl GenericCubismModel {
             idle,
             animations,
             motion: None,
+            underlay,
             pending: None,
             fading: None,
             repeating,
@@ -319,14 +334,26 @@ impl GenericCubismModel {
             .or_else(|| preferred_animation(&self.animations))
     }
 
-    /// Puts every parameter back to its default.
+    /// What the playing motion writes over: the defaults, with the underlay's
+    /// values where it has any.
+    fn base_values(&self) -> Vec<f32> {
+        let mut values = default_values(&self.moc);
+        if let Some(underlay) = &self.underlay {
+            underlay.apply(&self.moc, &mut values);
+        }
+        values
+    }
+
+    /// Puts every parameter back to its default, or to what the underlay asks.
     ///
     /// Whatever drives a parameter drives it afresh each update, so a parameter
     /// nothing drives any more (a finished or replaced motion) returns to rest
     /// instead of freezing at its last value.
     fn reset_values(&mut self) {
-        for (i, v) in self.values.iter_mut().enumerate() {
-            *v = default_value(&self.moc, i);
+        let base = self.base_values();
+        // Zipped rather than copied: after `dispose` there are no values to write.
+        for (slot, v) in self.values.iter_mut().zip(base) {
+            *slot = v;
         }
     }
 
@@ -344,7 +371,7 @@ impl GenericCubismModel {
             // many bring a part in a frame after their start. That costs two
             // poses more than a cut, once per fade.
             let [start, half] = [0.0, mix / 2.0].map(|at| {
-                let mut values = default_values(&self.moc);
+                let mut values = self.base_values();
                 if let Some(mut player) = self.motion.clone() {
                     player.advance(&self.moc, at);
                     player.apply(&self.moc, &mut values);
@@ -369,27 +396,30 @@ impl GenericCubismModel {
     fn fade_source(&mut self) -> Option<FadeFrom> {
         let player = self.motion.as_ref()?;
         if self.fading.is_some() {
-            Some(FadeFrom::Frozen(self.motion_values()))
+            Some(FadeFrom::Frozen { values: self.motion_values(), base: self.base_values() })
         } else {
             Some(FadeFrom::Player(player.clone()))
         }
     }
 
     /// The parameter values and part opacities the current motion (and the fade into it, if any)
-    /// asks for, from the defaults, before physics. Defaults when no motion plays.
+    /// asks for, over the underlay, before physics. The underlay alone when no motion plays.
     fn motion_values(&mut self) -> Vec<f32> {
-        let mut b = default_values(&self.moc);
+        let mut b = self.base_values();
         let Some(player) = &self.motion else { return b };
         player.apply(&self.moc, &mut b);
         let Some(mut fade) = self.fading.take() else { return b };
         let w = fade.weight();
         let a = match &fade.from {
             FadeFrom::Player(p) => {
-                let mut a = default_values(&self.moc);
+                let mut a = self.base_values();
                 p.apply(&self.moc, &mut a);
                 a
             }
-            FadeFrom::Frozen(v) => v.clone(),
+            FadeFrom::Frozen { values, base } => {
+                let now = values.iter().zip(base).zip(self.base_values());
+                now.map(|((&value, &was), now)| if value == was { now } else { value }).collect()
+            }
         };
         fade.arcs.resize(self.moc.parameters.len(), None);
         for (i, (out, &from)) in b.iter_mut().zip(&a).enumerate() {
@@ -429,6 +459,22 @@ impl GenericCubismModel {
         // Zipped rather than copied: after `dispose` there are no values to write.
         for (slot, v) in self.values.iter_mut().zip(values) {
             *slot = v;
+        }
+    }
+
+    /// Writes the values `at` seconds into the current motion, with the underlay
+    /// as far into its own loop as if both had begun together.
+    fn write_motion_at(&mut self, at: f32) {
+        if let Some(underlay) = &mut self.underlay {
+            underlay.seek(&self.moc, 0.0);
+            underlay.advance(&self.moc, at);
+        }
+        if let Some(player) = &mut self.motion {
+            player.seek(&self.moc, at);
+        }
+        self.reset_values();
+        if let Some(player) = &self.motion {
+            player.apply(&self.moc, &mut self.values);
         }
     }
 
@@ -524,6 +570,9 @@ impl AnimatedModel for GenericCubismModel {
         // frames well below this, which guards other callers.
         let step = dt.as_secs_f32().min(1.0);
         self.elapsed += step;
+        if let Some(underlay) = &mut self.underlay {
+            underlay.advance(&self.moc, step);
+        }
         if let Some(look) = &mut self.look {
             look.advance(step);
         }
@@ -596,7 +645,8 @@ impl AnimatedModel for GenericCubismModel {
             return Ok(());
         }
 
-        if self.motion.is_none() && self.idle.is_empty() && self.physics.is_none() && self.look.is_none() {
+        let driven = self.underlay.is_some() || self.physics.is_some() || self.look.is_some();
+        if self.motion.is_none() && self.idle.is_empty() && !driven {
             // Nothing drives anything: only repose if something was left off rest.
             if self.values.iter().enumerate().any(|(i, v)| *v != default_value(&self.moc, i)) {
                 self.reset_values();
@@ -698,7 +748,8 @@ impl AnimatedModel for GenericCubismModel {
     /// curve may be back at its first value there). Afterwards the motion is the
     /// current one, looping, with its playhead at `time`; anything queued is
     /// dropped, as is any crossfade: the pose is the motion alone at full weight.
-    /// The synthetic idle is not applied. A look rig is posed at its settled rest
+    /// The synthetic idle is not applied. The underlay is posed as if it had begun
+    /// together with the motion. A look rig is posed at its settled rest
     /// target, not at its load-time zero: playback eases in from zero, but a still
     /// pose must depend on the timestamp alone, not on how long the model has run.
     /// The host's driven target and the rig's smoothing in flight are left as
@@ -734,23 +785,11 @@ impl AnimatedModel for GenericCubismModel {
         }
         for frame in 1..=frames {
             let at = (start + frame as f32 / POSE_AT_FPS).min(target);
-            if let Some(player) = &mut self.motion {
-                player.seek(&self.moc, at);
-            }
-            self.reset_values();
-            if let Some(player) = &self.motion {
-                player.apply(&self.moc, &mut self.values);
-            }
+            self.write_motion_at(at);
             self.step_physics(1.0 / POSE_AT_FPS);
         }
-        if let Some(player) = &mut self.motion {
-            player.seek(&self.moc, target);
-        }
         if frames == 0 {
-            self.reset_values();
-            if let Some(player) = &self.motion {
-                player.apply(&self.moc, &mut self.values);
-            }
+            self.write_motion_at(target);
             self.apply_look();
         }
         self.look = saved_look;
@@ -889,6 +928,7 @@ impl AnimatedModel for GenericCubismModel {
         self.values.clear();
         self.idle.clear();
         self.motion = None;
+        self.underlay = None;
         self.fading = None;
         self.pending = None;
         self.physics = None;
@@ -1189,6 +1229,83 @@ mod tests {
                 ..MotionCurve::default()
             }],
             ..Motion::default()
+        }
+    }
+
+    /// `ParamAngleX` swept by an underlay of two seconds under `motions`.
+    fn with_underlay(motions: Vec<Motion>) -> GenericCubismModel {
+        let mut ir = with_motions(motions).moc;
+        ir.motions.push(sweep("Clouds", "ParamAngleX", 20.0));
+        ir.underlay = Some("Clouds".into());
+        GenericCubismModel::load(ir, "test")
+    }
+
+    #[test]
+    fn an_underlay_loops_under_the_playing_motion_and_drives_what_that_leaves_alone() {
+        let mut m = with_underlay(vec![hold("Idle", "ParamEyeLOpen", 0.25), hold("Turn", "ParamAngleX", -10.0)]);
+        assert_eq!(m.current_animation(), Some("Idle"));
+        let step = |m: &mut GenericCubismModel, seconds: f32| {
+            m.update(Duration::from_secs_f32(seconds)).expect("update");
+            value(m, "ParamAngleX")
+        };
+        // Its own length: `Idle` has already looped at 1.5, and it loops at 2.
+        assert_eq!([step(&mut m, 0.5), step(&mut m, 1.0), step(&mut m, 1.0)], [5.0, 15.0, 5.0]);
+        assert_eq!(value(&m, "ParamEyeLOpen"), 0.25);
+
+        // A motion that drives the parameter has it; the underlay goes on unseen.
+        m.play_animation("Turn", PlayOptions::looping()).expect("known");
+        assert_eq!([value(&m, "ParamAngleX"), step(&mut m, 0.5)], [-10.0; 2]);
+        m.play_animation("Idle", PlayOptions::looping()).expect("known");
+        assert_eq!([value(&m, "ParamAngleX"), step(&mut m, 0.25)], [10.0, 12.5]);
+
+        // With nothing playing it goes on too, also past the default (0) where the
+        // synthetic idle has nothing to move.
+        m.stop_animation("Idle");
+        m.idle.clear();
+        assert_eq!([value(&m, "ParamAngleX"), step(&mut m, 0.75), step(&mut m, 0.5)], [12.5, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn a_crossfade_blends_to_the_underlay_as_it_moves_on() {
+        let mut m = with_underlay(vec![hold("Idle", "ParamEyeLOpen", 0.25), hold("Turn", "ParamAngleX", -10.0)]);
+        let mix = |seconds: f32| PlayOptions::looping().with_mix(Duration::from_secs_f32(seconds));
+        m.play_animation("Turn", mix(1.0)).expect("known");
+        m.update(Duration::from_millis(500)).expect("update");
+        // Half way: the underlay is at 5 by now, `Turn` at -10.
+        assert!((value(&m, "ParamAngleX") + 2.5).abs() < 1e-4, "{}", value(&m, "ParamAngleX"));
+        m.update(Duration::from_millis(500)).expect("update");
+        m.play_animation("Idle", mix(1.0)).expect("known");
+        m.update(Duration::from_millis(500)).expect("update");
+        assert!((value(&m, "ParamAngleX") - 2.5).abs() < 1e-4, "{}", value(&m, "ParamAngleX"));
+    }
+
+    #[test]
+    fn an_interrupted_crossfade_does_not_stop_the_underlay() {
+        let mut m = with_underlay(vec![hold("Idle", "ParamEyeLOpen", 0.25), hold("Blink", "ParamEyeLOpen", 0.75)]);
+        for (name, angle) in [("Blink", 5.0), ("Idle", 10.0)] {
+            let mix = PlayOptions::looping().with_mix(Duration::from_secs(1));
+            m.play_animation(name, mix).expect("known");
+            m.update(Duration::from_millis(500)).expect("update");
+            assert_eq!(value(&m, "ParamAngleX"), angle);
+        }
+        // Half way back from the 0.5 that the first fade had come to.
+        assert!((value(&m, "ParamEyeLOpen") - 0.375).abs() < 1e-6, "{}", value(&m, "ParamEyeLOpen"));
+    }
+
+    #[test]
+    fn pose_at_shows_the_underlay_as_far_in_as_the_motion() {
+        for physics in [false, true] {
+            let mut m = with_underlay(vec![sweep("Idle", "ParamEyeLOpen", 1.0)]);
+            if physics {
+                let mut ir = m.moc.clone();
+                ir.physics = Some(rig("ParamAngleX", "ParamEyeLOpen", 100.0));
+                m = GenericCubismModel::load(ir, "test");
+            }
+            m.update(Duration::from_millis(700)).expect("update");
+            m.pose_at("Idle", 0.5).expect("known");
+            assert_eq!(value(&m, "ParamAngleX"), 5.0);
+            m.update(Duration::from_millis(500)).expect("update");
+            assert!((value(&m, "ParamAngleX") - 10.0).abs() < 1e-4);
         }
     }
 

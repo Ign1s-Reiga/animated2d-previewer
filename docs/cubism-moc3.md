@@ -1471,6 +1471,26 @@ names.
   height at the median (31 models, 90 seconds each). Whether the source application
   joins them the same way is not known; its rules are in its code, which was not
   read.
+- **Scenery of a loose folder: a motion that plays under the others, inferred.** Of
+  271 real models, 228 have a motion named `effect`. It moves 7,687 parameters in
+  all (physics outputs aside), such as those of clouds, bubbles, fireworks and
+  lamps. `idle` has no curve for 1,925 of them and holds 1,410 at one value. So
+  without `effect` that scenery stands still or is missing, and `effect` played
+  alone moves little of the character. Laying it under `idle` changed more than
+  0.3 % of the picture in 100 models, at the strongest of five moments.
+  No file says that it is meant so. The import takes that motion for an underlay:
+  it loops at its own pace, and the playing motion's curves write over it.
+  Many motions also key those parameters at one unchanging value. Where `idle`
+  holds a parameter, the other motions that hold it do so at exactly `idle`'s
+  value in 27,952 cases and at another in 1,005 (71 of them nearly the same). A
+  repeat of the resting value is therefore taken to say nothing, and the import
+  drops that curve (from `idle` too) so that the scenery moves under it; one held
+  elsewhere is taken for a state of its own and stays. Where `idle` has no curve,
+  the parameter's default counts as the resting value. Where both move a parameter
+  the playing motion has it: 2,180 times the two are over 3 % apart, and in some
+  models `effect` is nearly a whole motion of its own. Which of the two the source
+  application lets win there is not known. Packages made before format 20 must be
+  imported again.
 - **Eye blink of a loose folder: the motions' own.** The `EyeBlink` group of a
   `model3.json` names parameters, for two uses: a host may blink them by itself,
   and a motion's `EyeBlink` curve scales them. No blink is added here. The group

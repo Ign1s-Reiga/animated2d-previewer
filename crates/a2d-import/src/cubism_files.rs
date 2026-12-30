@@ -13,6 +13,7 @@ use a2d_core::ir::cubism::{
 };
 use a2d_core::{DecodeError, Degradation, Handover, LoadReport};
 use a2d_cubism::model3::{Model3, MotionRef};
+use a2d_cubism::motion3::constant;
 use a2d_cubism::{sample, CubismEval};
 use a2d_pack::manifest::TextureEntry;
 use a2d_pack::package::TextureFile;
@@ -51,6 +52,9 @@ const WAY_MISFIT: f32 = 0.2;
 /// Seconds a touch motion blends into the resting one that follows it. Our own
 /// choice: the files state no fade.
 const WAY_MIX: f32 = 0.25;
+/// The name of the motion that plays under the others, in lower case. 228 of 271
+/// real models have one.
+const SCENERY: &str = "effect";
 
 /// What an import found.
 #[derive(Debug, Clone)]
@@ -282,6 +286,7 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     model.look = standard_look(&model, report);
     let physics = listed.physics.as_deref().and_then(|file| physics(dir, file, report));
     model.handovers = resting_ways(&model.motions, &model.parameters, physics.as_ref(), report);
+    model.underlay = scenery(&mut model.motions, model.default_motion.as_deref(), &model.parameters, report);
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
     let name = match file_name.len().checked_sub(MODEL3_SUFFIX.len()) {
@@ -662,6 +667,54 @@ fn resting_ways(
         ));
     }
     ways
+}
+
+/// The motion that plays under all the others: the one named [`SCENERY`].
+///
+/// In many models it moves what surrounds the character, such as clouds,
+/// bubbles or lamps, and hardly anything of the character: played alone it
+/// leaves a statue, and without it the scenery stands still or is missing.
+///
+/// The other motions often key those parameters too, at one unchanging value.
+/// Where that is the value the resting motion holds (or, where it has no curve,
+/// the default), the curve says nothing and is dropped, so that the scenery moves
+/// under it. One held elsewhere is a state of its own, a hidden background say,
+/// and stays, as does one that moves.
+fn scenery(
+    motions: &mut [Motion],
+    default: Option<&str>,
+    parameters: &[Parameter],
+    report: &mut LoadReport,
+) -> Option<String> {
+    let resting = |m: &Motion| default.map_or(m.name.eq_ignore_ascii_case("idle"), |name| m.name == name);
+    let under = motions.iter().position(|m| m.name.eq_ignore_ascii_case(SCENERY) && !resting(m))?;
+    let rest = motions.iter().find(|m| resting(m))?;
+    let at_rest: HashMap<String, f32> = motions[under]
+        .curves
+        .iter()
+        .filter(|c| constant(&c.keys).is_none())
+        .filter_map(|c| {
+            let value = match rest.curves.iter().find(|r| r.target == c.target) {
+                Some(curve) => constant(&curve.keys)?,
+                None => parameters.iter().find(|p| p.id == c.target)?.default,
+            };
+            Some((c.target.clone(), value))
+        })
+        .collect();
+    let mut dropped = 0;
+    for motion in motions.iter_mut() {
+        let before = motion.curves.len();
+        motion.curves.retain(|c| !at_rest.get(&c.target).is_some_and(|value| constant(&c.keys) == Some(*value)));
+        dropped += before - motion.curves.len();
+    }
+    let name = motions[under].name.clone();
+    report.info(format!(
+        "motion {name:?} is taken for the model's scenery and loops under every other motion, moving {} parameter(s) \
+         that the resting motion leaves still; {dropped} curve(s) of the others that only hold those at rest were dropped: \
+         no file of the folder says so",
+        at_rest.len()
+    ));
+    Some(name)
 }
 
 /// Says that motions go by file name, when a group name is more than that.
@@ -1300,6 +1353,62 @@ mod tests {
         let handover = Handover { animation: "idle1".into(), at: 2.0, mix: WAY_MIX, starts_in: Some("idle".into()) };
         assert_eq!(ir.handovers, [MotionHandover { from: "touch_1".into(), handover }]);
         assert!(report.contains("1 of 1 touch motions open on the pose of one of the 2 resting motions"), "{report}");
+    }
+
+    #[test]
+    fn the_scenery_plays_under_the_others_which_lose_what_they_only_hold_at_rest() {
+        let still = |v: f32| (v, v);
+        let parameters: Vec<Parameter> =
+            (0..5).map(|i| Parameter { id: format!("P{i}"), minimum: 0.0, maximum: 10.0, default: 3.0 }).collect();
+        // The scenery moves all but the last parameter.
+        let effect = motion("Effect", &[(0.0, 9.0), (0.0, 9.0), (0.0, 9.0), (0.0, 9.0), still(1.0)]);
+        let mut idle = motion("idle", &[still(4.0), still(4.0), (0.0, 1.0), still(0.0), still(1.0)]);
+        idle.curves.remove(3); // P3 has no curve: it rests at its default.
+        let mut motions = vec![
+            effect.clone(),
+            idle,
+            // As at rest; a state of its own; held where `idle` moves; at the default; not moved by the scenery.
+            motion("touch", &[still(4.0), still(5.0), still(0.0), still(3.0), still(1.0)]),
+            motion("wave", &[(4.0, 5.0), still(4.0), still(1.0), still(4.0)]),
+        ];
+        let mut report = LoadReport::new();
+        let name = scenery(&mut motions, None, &parameters, &mut report);
+        assert_eq!(name.as_deref(), Some("Effect"));
+        let text = report.to_string();
+        assert!(text.contains("moving 3 parameter(s)") && text.contains("; 5 curve(s) of the others"), "{text}");
+        let left = |i: usize| motions[i].curves.iter().map(|c| c.target.as_str()).collect::<Vec<_>>();
+        assert_eq!(motions[0], effect);
+        assert_eq!(left(1), ["P2", "P4"]);
+        assert_eq!(left(2), ["P1", "P2", "P4"]);
+        assert_eq!(left(3), ["P0", "P2", "P3"]);
+
+        // Not where it is the resting motion itself, nor without one.
+        let mut quiet = LoadReport::new();
+        assert_eq!(scenery(&mut motions.clone(), Some("Effect"), &parameters, &mut quiet), None);
+        assert_eq!(scenery(&mut [effect], None, &parameters, &mut quiet), None);
+        assert!(quiet.is_empty(), "{quiet}");
+    }
+
+    #[test]
+    fn a_folder_with_scenery_plays_it_while_the_character_rests() {
+        let folder = Folder::complete("scenery");
+        let still = |id: &str| format!(r#"{{"Target":"Parameter","Id":"{id}","Segments":[0,0,0,2,0]}}"#);
+        let file =
+            |curves: String| format!(r#"{{"Version":3,"Meta":{{"Duration":2,"Loop":true}},"Curves":[{curves}]}}"#);
+        folder.write("idle.motion3.json", file(still("ParamAngleX")));
+        folder.write("effect.motion3.json", MOTION);
+        folder.write(
+            "hero.model3.json",
+            r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Motions":{"":[
+                {"File":"effect.motion3.json"},{"File":"idle.motion3.json"}]}}}"#,
+        );
+        let (found, report) = folder.import();
+        assert!(report.contains("\"effect\" is taken for the model's scenery"), "{report}");
+        let ir = found.package.model.as_cubism().expect("cubism");
+        let mut model = GenericCubismModel::load(ir.clone(), "hero");
+        assert_eq!(model.current_animation(), Some("idle"));
+        model.update(std::time::Duration::from_secs(1)).expect("update");
+        assert_eq!(model.parameter_value("ParamAngleX"), Some(5.0));
     }
 
     #[test]

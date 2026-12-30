@@ -648,6 +648,7 @@ impl Moc3 {
                 physics: None,
                 default_motion: None,
                 handovers: Vec::new(),
+                underlay: None,
                 look: None,
                 hit_areas: Vec::new(),
             },
