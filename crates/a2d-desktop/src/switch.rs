@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use a2d_core::LoadReport;
 use a2d_render::{RenderError, TextureUpload};
@@ -63,6 +64,32 @@ impl Switch {
 
     pub fn is_uploading(&self) -> bool {
         self.incoming.is_some()
+    }
+
+    /// Gives up the character being uploaded, if there is one, and returns its
+    /// index if it is still wanted. The next is tried, if there is one.
+    pub fn give_up_upload(&mut self) -> Option<usize> {
+        let incoming = self.incoming.take()?;
+        keep(&mut self.kept, incoming.model);
+        if self.wanted() != Some(incoming.index) {
+            return None; // another was picked meanwhile
+        }
+        self.wanted.pop_front()
+    }
+
+    /// Opens a character that was on show before, and waits for it. What there is
+    /// to say about it was said then.
+    pub fn open_again(&mut self, package: &Path) -> Result<LoadedModel, ViewerError> {
+        if let Some(model) = take_kept(&mut self.kept, package) {
+            return Ok(model);
+        }
+        let mut reader = Reader::default(); // where a panic does no harm
+        loop {
+            if let Some((opened, _)) = reader.read(Some(package), self.open) {
+                return opened;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Goes on with the wanted character. To be called between two frames; it
@@ -184,7 +211,7 @@ impl Reader {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use a2d_core::ir::spine::SpineIr;
     use a2d_render::{GpuContext, Rgba8Image};
@@ -400,6 +427,26 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "it is still held");
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Neither is it lost with the graphics device, and the next one is tried.
+        bench.switch.want([2, 1]);
+        bench.upload();
+        assert_eq!(bench.switch.give_up_upload(), Some(2));
+        assert_eq!((bench.switch.is_uploading(), bench.switch.wanted()), (false, Some(1)));
+        assert_eq!(bench.switch.give_up_upload(), None);
+        // One picked during the upload is not what is given up.
+        bench.upload();
+        bench.switch.want([2]);
+        assert_eq!(bench.switch.give_up_upload(), None);
+        assert_eq!((bench.switch.is_uploading(), bench.switch.wanted()), (false, Some(2)));
+        for (index, name, held) in [(1, "b", 1), (2, "held", 0)] {
+            let package = bench.state.models()[index].package.clone();
+            let again = bench.switch.open_again(&package).unwrap();
+            assert_eq!((again.entry().display_name.as_str(), bench.switch.kept.len()), (name, held));
+            keep(&mut bench.switch.kept, again);
+        }
+        assert!(matches!(bench.switch.open_again(Path::new("panics")), Err(ViewerError::NotOpened(_))));
+        bench.switch.want([0]);
+        assert_eq!(bench.step(), None);
         // On show it is not among them, and afterwards it is again.
         for (index, held) in [(2, 0), (0, 1), (2, 0)] {
             bench.switch.want([index]);

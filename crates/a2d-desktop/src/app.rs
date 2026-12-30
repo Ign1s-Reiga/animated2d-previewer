@@ -6,10 +6,11 @@
 //! That split is what keeps the interesting behaviour testable on a machine
 //! with no display.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use a2d_core::{LoadReport, Vec2};
@@ -127,6 +128,45 @@ const STILL_STEP: Duration = Duration::from_millis(50);
 /// When to take the next step, if a `still` character need not take it yet.
 fn still_wake(still: bool, last_frame: Instant, now: Instant) -> Option<Instant> {
     still.then(|| last_frame + STILL_STEP).filter(|at| *at > now)
+}
+
+/// The longest wait between two tries for a new graphics device.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a viewer tries to go on as before, counted from the first of the losses
+/// that came one after another. By then a driver should be installed.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
+
+/// Whether to draw on a new device after `waited` without a lasting one. While a
+/// driver is being installed Windows offers `software` drawing instead, which would
+/// stay for the rest of the run, so one that did not draw in software `before` waits.
+fn good_enough(software: bool, before: bool, waited: Duration) -> bool {
+    !software || before || waited >= PATIENCE
+}
+
+/// One try for a new graphics device.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Try {
+    /// When the first try of the series was made.
+    since: Instant,
+    at: Instant,
+    /// How long to wait after it.
+    wait: Duration,
+}
+
+/// The try after `last`, where a graphics device was lost or could not be had.
+///
+/// The first comes at once. Then the wait doubles: a driver being installed is away
+/// for a while, and where the memory ran out a new device is soon lost too. A new
+/// series begins where a device has lasted for longer than the longest wait, or
+/// where the computer was asleep.
+fn next_try(last: Option<Try>, now: Instant) -> Try {
+    match last {
+        Some(Try { since, at, wait }) if now.saturating_duration_since(at) < LONGEST_WAIT => {
+            Try { since, at: at + wait, wait: (2 * wait).min(LONGEST_WAIT) }
+        }
+        _ => Try { since: now, at: now, wait: Duration::from_secs(1) },
+    }
 }
 
 /// What a key does. Letters come as capitals while Caps Lock or Shift is on.
@@ -351,6 +391,8 @@ pub fn run_with(
         state,
         config,
         active: None,
+        lost: None,
+        next_try: None,
         tray: None,
         menu_open,
         last_frame: Instant::now(),
@@ -389,7 +431,7 @@ pub fn run_with(
     app.save_config(report);
     result.map_err(|e| unsupported(format!("the event loop failed: {e}")))?;
     if let Some(failure) = app.failure.take() {
-        return Err(unsupported(format!("could not start the viewer: {failure}")));
+        return Err(failure);
     }
     // Time spent drawing, falling back to the whole run if a window never came
     // up. Counting start-up, or time asleep, would report a
@@ -466,6 +508,51 @@ struct Active {
     format: wgpu::TextureFormat,
     surface_config: wgpu::SurfaceConfiguration,
     viewer: Viewer,
+    loss: Loss,
+}
+
+/// What is left of [`Active`] until there is a new graphics device.
+struct Lost {
+    window: Arc<Window>,
+    /// Whether the window was made for a composition, which it then needs again.
+    composited: bool,
+    /// Whether the lost device was a software one.
+    software: bool,
+    /// The character on show, if it still has its pixels.
+    model: Option<LoadedModel>,
+}
+
+/// Why a graphics device cannot be used any more, once that is so.
+type Loss = Arc<OnceLock<String>>;
+
+/// Notes when `device` cannot be used any more: it was lost, because its driver was
+/// updated or has crashed, or something went wrong on it that nobody asked about,
+/// as where its memory runs out. By default wgpu panics at that, and at nearly every
+/// call after a loss, which in the event loop freezes the window for good.
+fn watch(device: &wgpu::Device) -> Loss {
+    let loss = Loss::default();
+    let noted = loss.clone();
+    device.set_device_lost_callback(move |_, why| {
+        let _ = noted.set(why);
+    });
+    let noted = loss.clone();
+    device.on_uncaptured_error(Box::new(move |e| {
+        let _ = noted.set(e.to_string());
+    }));
+    loss
+}
+
+/// Gives the device a little to do, so that its loss is noticed. DirectX tells of
+/// it only when something is made, Vulkan when something is submitted.
+fn ask_for_loss(gpu: &GpuContext) {
+    let usage = wgpu::BufferUsages::COPY_DST;
+    let tiny = wgpu::BufferDescriptor { label: None, size: 4, usage, mapped_at_creation: false };
+    drop(gpu.device.create_buffer(&tiny));
+    gpu.queue.submit([]);
+}
+
+fn is_software(gpu: &GpuContext) -> bool {
+    gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu
 }
 
 /// A window, the surface presenting into it, and a device that can draw there.
@@ -474,6 +561,7 @@ struct Target {
     composition: Option<CompositionGuard>,
     window: Arc<Window>,
     gpu: GpuContext,
+    loss: Loss,
 }
 
 /// A [`Target`] whose surface has been configured once.
@@ -490,10 +578,10 @@ fn is_plain(format: wgpu::TextureFormat) -> bool {
 
 /// Picks a format and alpha mode and configures the surface for the first time.
 ///
-/// Errors are captured with error scopes and returned: left alone, wgpu sends
-/// them to its uncaptured-error handler, which panics. On the composition path
-/// this configure is where the swapchain is really created, so a failure here
-/// has to reach the caller as a value for the fallback to run.
+/// Errors are captured with error scopes and returned: left alone, they would
+/// count as a lost device (see [`watch`]). On the composition path this configure
+/// is where the swapchain is really created, so a failure here has to reach the
+/// caller as a value for the fallback to run.
 fn configure_first(
     target: &Target,
     half_rate: bool,
@@ -521,7 +609,7 @@ fn configure_first(
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
-        // Never past what the device can make: wgpu would panic.
+        // Never past what the device can make, which is an error.
         width: size.width.clamp(1, limit),
         height: size.height.clamp(1, limit),
         present_mode,
@@ -611,6 +699,10 @@ struct App {
     state: ViewerState,
     config: Config,
     active: Option<Active>,
+    /// Set while there is no graphics device for the window.
+    lost: Option<Lost>,
+    /// The last or next try for a new one; see [`next_try`].
+    next_try: Option<Try>,
     tray: Option<Tray>,
     /// Set by a click on the tray icon and cleared by the main loop, which does
     /// not run while the menu is open.
@@ -786,8 +878,7 @@ impl App {
     }
 
     /// The ordinary route: a surface bound to the window handle.
-    fn open_plain(&self, event_loop: &ActiveEventLoop) -> Result<Opened, ViewerError> {
-        let window = self.open_window(event_loop, false)?;
+    fn open_plain(&self, window: Arc<Window>) -> Result<Opened, ViewerError> {
         // One instance for both: a surface is only valid with a device from
         // the same instance, and mismatching them fails at the first draw with
         // a bare "surface does not exist" rather than at creation.
@@ -796,22 +887,22 @@ impl App {
             .create_surface(window.clone())
             .map_err(|e| unsupported(format!("could not create a window surface: {e}")))?;
         let gpu = GpuContext::for_surface(instance, &surface)?;
-        let target = Target { surface, composition: None, window, gpu };
+        let loss = watch(&gpu.device);
+        let target = Target { surface, composition: None, window, gpu, loss };
         let (format, surface_config) = configure_first(&target, self.state.half_rate()).map_err(unsupported)?;
         Ok(Opened { target, format, surface_config })
     }
 
     /// Windows: a surface presenting through a DirectComposition visual, the
-    /// only way to a premultiplied-alpha swapchain there. The error says which
-    /// step failed, for the report; the caller falls back to [`Self::open_plain`].
+    /// only way to a premultiplied-alpha swapchain there. The window must have no
+    /// redirection bitmap. The error says which step failed, for the report; the
+    /// caller falls back to [`Self::open_plain`].
     ///
     /// The first configure happens here, not in the caller, because that is
     /// where wgpu actually creates the composition swapchain. Its failure must
-    /// come back as an `Err` so the fallback runs, not panic in wgpu's
-    /// uncaptured-error handler.
+    /// come back as an `Err` so the fallback runs.
     #[cfg(windows)]
-    fn open_composited(&self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
-        let window = self.open_window(event_loop, true).map_err(|e| e.to_string())?;
+    fn open_composited(&self, window: Arc<Window>) -> Result<Opened, String> {
         // No other backend can present through DirectComposition.
         let instance = GpuContext::dx12_instance();
         let (surface, composition) = crate::composition::create_surface(&instance, &window)?;
@@ -819,7 +910,7 @@ impl App {
             Ok(gpu) => gpu,
             Err(e) => {
                 // Surface, then composition, then the window (dropped last as
-                // the earliest local): the order DirectComposition needs.
+                // a parameter): the order DirectComposition needs.
                 drop(surface);
                 drop(composition);
                 return Err(e.to_string());
@@ -827,20 +918,28 @@ impl App {
         };
         // From here the fields of `Target` drop in declaration order on any
         // early return: surface, composition, window.
-        let target = Target { surface, composition: Some(composition), window, gpu };
+        let loss = watch(&gpu.device);
+        let target = Target { surface, composition: Some(composition), window, gpu, loss };
         let (format, surface_config) = configure_first(&target, self.state.half_rate())?;
         Ok(Opened { target, format, surface_config })
+    }
+
+    #[cfg(not(windows))]
+    fn open_composited(&self, _window: Arc<Window>) -> Result<Opened, String> {
+        Err("only Windows has DirectComposition".into())
     }
 
     /// Brings up the window, the device and the viewer, in that order.
     fn activate(&mut self, event_loop: &ActiveEventLoop) -> Result<Active, ViewerError> {
         #[cfg(windows)]
-        let (opened, fallback_reason) = match self.open_composited(event_loop) {
+        let window = self.open_window(event_loop, true).map_err(|e| e.to_string());
+        #[cfg(windows)]
+        let (opened, fallback_reason) = match window.and_then(|window| self.open_composited(window)) {
             Ok(opened) => (opened, None),
             // The failed window and composition were dropped inside, so the
             // fallback starts from nothing: a window created *without* the
             // no-redirection-bitmap flag, which an HWND swapchain needs.
-            Err(reason) => match self.open_plain(event_loop) {
+            Err(reason) => match self.open_window(event_loop, false).and_then(|window| self.open_plain(window)) {
                 Ok(opened) => (opened, Some(reason)),
                 Err(e) => {
                     // Do not lose why the better path was abandoned.
@@ -850,11 +949,12 @@ impl App {
             },
         };
         #[cfg(not(windows))]
-        let (opened, fallback_reason): (Opened, Option<String>) = (self.open_plain(event_loop)?, None);
-        let Opened { target, format, surface_config } = opened;
-        let alpha_mode = surface_config.alpha_mode;
+        let (opened, fallback_reason): (Opened, Option<String>) =
+            (self.open_plain(self.open_window(event_loop, false)?)?, None);
+        let alpha_mode = opened.surface_config.alpha_mode;
 
-        if !is_plain(format) {
+        if !is_plain(opened.format) {
+            let format = opened.format;
             self.report.note(format!("this surface offers no plain 8-bit format ({format:?}); colours may be off"));
         }
         if let Some(reason) = &fallback_reason {
@@ -867,9 +967,17 @@ impl App {
             };
             self.report.note(format!(
                 "this compositor offers no transparent surface mode on {} ({why}); the window background will be opaque",
-                target.gpu.backend
+                opened.target.gpu.backend
             ));
         }
+        let model = self.first.take().ok_or(ViewerError::NoModels)?;
+        self.show_in(opened, model)
+    }
+
+    /// Shows `model` in a window that has just been opened, playing the pick.
+    fn show_in(&mut self, opened: Opened, model: LoadedModel) -> Result<Active, ViewerError> {
+        let Opened { target, format, surface_config } = opened;
+        let alpha_mode = surface_config.alpha_mode;
         self.backend = target.gpu.backend.clone();
         self.alpha_mode = format!("{alpha_mode:?}");
         commit(&target.composition, &mut self.report);
@@ -878,9 +986,13 @@ impl App {
         // reverse order. Only the device moves out (a partial move), into the
         // viewer; the other fields stay in `target` and an early return drops
         // them in declaration order: surface, composition, window.
-        let mut viewer = Viewer::new(target.gpu, self.first.take().ok_or(ViewerError::NoModels)?)?;
-        if let Some(name) = self.state.animation_name() {
-            viewer.play(name, Duration::ZERO)?;
+        // wgpu may panic where it waits for the upload and the device is lost.
+        // shortcut: the model goes with it, so one that cannot be opened again is
+        // gone. Hand it back if that is ever seen.
+        let viewer = catch_unwind(AssertUnwindSafe(|| Viewer::new(target.gpu, model)));
+        let mut viewer = viewer.map_err(|_| unsupported("the character could not be uploaded".into()))??;
+        if let Some(Err(e)) = self.state.animation_name().map(|name| viewer.play(name, Duration::ZERO)) {
+            self.report.note(format!("the picked animation could not be started: {e}"));
         }
 
         Ok(Active {
@@ -890,7 +1002,80 @@ impl App {
             format,
             surface_config,
             viewer,
+            loss: target.loss,
         })
+    }
+
+    /// Once the graphics device is lost, tries for another for the same window and
+    /// shows the character there again. Returns whether there is none for now, or
+    /// an error once it is of no use to go on.
+    fn recover(&mut self) -> Result<bool, ViewerError> {
+        let now = Instant::now();
+        if let Some(active) = self.active.take_if(|active| active.loss.get().is_some()) {
+            let why = active.loss.get().map_or(Vec::new(), |why| why.split_whitespace().collect()).join(" ");
+            self.report.note(format!("the graphics device was lost ({why}); a new one is asked for"));
+            let next = next_try(self.next_try, now);
+            self.next_try = Some(next);
+            // It may be what took the last of the memory.
+            if let Some(index) = self.switch.give_up_upload() {
+                self.mark_failed(index, true);
+                self.report.note("the character that was being opened then is given up");
+            }
+            self.drawn = None;
+            self.asleep = true; // so that the wait is left out of the animation and the frame rate
+            let composited = active.composition.is_some();
+            let software = is_software(active.viewer.gpu());
+            // The rest of it goes here, in the order of its fields. A window takes
+            // no second surface or composition as long as it has the first.
+            let Active { surface, composition, window, viewer, .. } = active;
+            drop((surface, composition));
+            let model = Some(viewer.into_model()).filter(|model| model.kept);
+            self.lost = Some(Lost { window, composited, software, model });
+            // Every device was lost soon after it was opened.
+            if now.saturating_duration_since(next.since) >= PATIENCE {
+                return Err(unsupported(format!("every new one was soon lost as well ({why})")));
+            }
+        }
+        let due = self.next_try.is_none_or(|next| next.at <= now);
+        let Some(mut lost) = self.lost.take_if(|_| due) else { return Ok(self.lost.is_some()) };
+        let next = next_try(self.next_try, now);
+        let waited = now.saturating_duration_since(next.since);
+        match self.open_again(&mut lost, waited) {
+            Ok(active) => {
+                self.active = Some(active);
+                Ok(false)
+            }
+            Err(e) => {
+                self.lost = Some(lost);
+                if waited >= PATIENCE {
+                    return Err(e);
+                }
+                self.report.note(format!("could not go on at first: {e}"));
+                self.next_try = Some(next);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Tries once to go on with what is left, from the start of the picked animation.
+    fn open_again(&mut self, lost: &mut Lost, waited: Duration) -> Result<Active, ViewerError> {
+        let window = lost.window.clone();
+        let opened =
+            if lost.composited { self.open_composited(window).map_err(unsupported)? } else { self.open_plain(window)? };
+        let software = is_software(&opened.target.gpu);
+        if !good_enough(software, lost.software, waited) {
+            return Err(unsupported("only software drawing is on offer".into()));
+        }
+        let model = match (lost.model.take(), self.state.active_model()) {
+            (Some(model), _) => model,
+            (None, Some(entry)) => self.switch.open_again(&entry.package)?,
+            (None, None) => return Err(ViewerError::NoModels),
+        };
+        let active = self.show_in(opened, model)?;
+        if software && !lost.software {
+            self.report.note("no graphics card came back; drawing goes on in software, which is slow");
+        }
+        Ok(active)
     }
 
     fn viewport(&self) -> Viewport {
@@ -907,7 +1092,7 @@ impl App {
             return;
         }
         let Some(active) = &mut self.active else { return };
-        // Never configure past what the device can make: wgpu would panic.
+        // Never configure past what the device can make: that would count as a loss.
         let limit = active.viewer.gpu().device.limits().max_texture_dimension_2d.max(1);
         active.surface_config.width = width.min(limit);
         active.surface_config.height = height.min(limit);
@@ -944,6 +1129,10 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        // Without a device nothing can be drawn until the main loop has seen to it.
+        if self.active.as_ref().is_none_or(|active| active.loss.get().is_some()) {
+            return;
+        }
         // Backstop: a redraw requested elsewhere (hover, a move) while the
         // window is minimized must not advance or draw the model either.
         if !self.hidden && self.active.as_ref().is_some_and(|a| a.window.is_minimized() == Some(true)) {
@@ -1022,11 +1211,14 @@ impl App {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let Some(active) = &mut self.active else { return };
         let clear = edge::clear_color(hovered, click_through, self.hidden, active.surface_config.alpha_mode);
-        if let Err(e) = active.viewer.render_with_clear(&view, active.format, viewport, camera, flip, clear) {
-            self.report.note(format!("render failed: {e}"));
-            return;
+        let rendered = active.viewer.render_with_clear(&view, active.format, viewport, camera, flip, clear);
+        // Where the device was lost during this frame, wgpu panics both on showing
+        // it and on dropping it.
+        match catch_unwind(AssertUnwindSafe(|| rendered.map(|_| frame.present()))) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return self.report.note(format!("render failed: {e}")),
+            Err(_) => return self.report.note("a frame could not be shown"),
         }
-        frame.present();
         self.drawn = self.picture();
         self.frames += 1;
         let presented = Instant::now();
@@ -1035,17 +1227,23 @@ impl App {
         }
     }
 
+    /// The window, also while there is no graphics device for it.
+    fn window(&self) -> Option<&Window> {
+        let lost = self.lost.as_ref().map(|lost| &*lost.window);
+        self.active.as_ref().map(|active| &*active.window).or(lost)
+    }
+
     /// Applies the current state to the window.
     fn sync_window(&self) {
-        let Some(active) = &self.active else { return };
-        active.window.set_window_level(if self.state.always_on_top() {
+        let Some(window) = self.window() else { return };
+        window.set_window_level(if self.state.always_on_top() {
             WindowLevel::AlwaysOnTop
         } else {
             WindowLevel::Normal
         });
         // Ignored where the platform cannot do it. The state still records the
         // user's choice, so it persists and can be turned back off.
-        let _ = active.window.set_cursor_hittest(!self.state.click_through());
+        let _ = window.set_cursor_hittest(!self.state.click_through());
     }
 
     /// The pointer in physical pixels from the client area's origin, as fresh
@@ -1272,7 +1470,7 @@ impl App {
     /// reports a parked position and a 0x0 size, which would reopen it
     /// off-screen at the minimum size.
     fn window_place(&self) -> Option<Place> {
-        let window = &self.active.as_ref()?.window;
+        let window = self.window()?;
         let size = window.inner_size();
         let usable = window.is_minimized() != Some(true) && size.width > 0 && size.height > 0;
         usable.then(|| Place {
@@ -1335,7 +1533,7 @@ impl ApplicationHandler<MenuFrame> for App {
                 self.apply_size_limits();
             }
             Err(e) => {
-                self.failure = Some(e);
+                self.failure = Some(unsupported(format!("could not start the viewer: {e}")));
                 event_loop.exit();
                 return;
             }
@@ -1499,6 +1697,23 @@ impl ApplicationHandler<MenuFrame> for App {
             self.handle_command(TrayCommand::Quit, event_loop);
             return;
         }
+        // Nothing is drawn while asleep, so nothing would notice that the device is
+        // lost.
+        if let Some(active) = self.active.as_ref().filter(|_| self.asleep) {
+            ask_for_loss(active.viewer.gpu());
+        }
+        match self.recover() {
+            Ok(false) => {}
+            Ok(true) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + IDLE_WAKE));
+                return;
+            }
+            Err(e) => {
+                self.failure = Some(unsupported(format!("could not go on after the graphics device was lost: {e}")));
+                event_loop.exit();
+                return;
+            }
+        }
         self.show_wanted();
         self.check_opened();
         self.update_hover();
@@ -1648,6 +1863,75 @@ mod tests {
         assert_eq!(dt_after_wait(true, STILL_STEP, 2.0), 2 * STILL_STEP);
         // Something started during the wait: none of it is in the past.
         assert_eq!(dt_after_wait(false, STILL_STEP, 2.0), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_lost_device_is_asked_for_at_once_and_then_less_and_less_often() {
+        let start = Instant::now();
+        let mut last = None;
+        for expected in [0, 1, 3, 7, 15, 31, 63, 123, 183, 243, 303] {
+            // The try before failed, or its device was lost, as soon as it was made.
+            let next = next_try(last, last.map_or(start, |last: Try| last.at));
+            assert_eq!((next.at - start).as_secs(), expected);
+            // So the end is reached however often a device comes back.
+            assert_eq!((next.since, next.at - next.since >= PATIENCE), (start, expected == 303));
+            last = Some(next);
+        }
+        // One that has lasted is a new start, one that has not goes on waiting.
+        let Try { at, wait, .. } = last.unwrap();
+        let goes_on = Try { since: start, at: at + wait, wait: LONGEST_WAIT };
+        assert_eq!(next_try(last, at + LONGEST_WAIT / 2), goes_on);
+        let later = at + LONGEST_WAIT;
+        assert_eq!(next_try(last, later), Try { since: later, at: later, wait: Duration::from_secs(1) });
+    }
+
+    /// A device of the test's own to lose. Drawing in software where possible, so
+    /// that no driver has to open one more.
+    fn own_gpu() -> Option<GpuContext> {
+        let instance = GpuContext::new_instance();
+        let adapter = [true, false].into_iter().find_map(|force_fallback_adapter| {
+            let options = wgpu::RequestAdapterOptions { force_fallback_adapter, ..Default::default() };
+            pollster::block_on(instance.request_adapter(&options)).ok()
+        });
+        if adapter.is_none() && std::env::var("A2D_REQUIRE_GPU").is_ok() {
+            panic!("no GPU adapter");
+        }
+        let adapter = adapter?;
+        let required_limits = wgpu::Limits::downlevel_defaults(); // as the renderer
+        let wanted = wgpu::DeviceDescriptor { required_limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wanted)).unwrap();
+        Some(GpuContext::from_parts(instance, Arc::new(adapter), Arc::new(device), Arc::new(queue)))
+    }
+
+    #[test]
+    fn a_mistake_and_a_lost_device_are_noted_and_nothing_panics() {
+        let Some(gpu) = own_gpu() else { return };
+        let mistake = || {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            drop(encoder.begin_render_pass(&Default::default())); // into nothing
+            gpu.queue.submit([encoder.finish()]);
+        };
+        let loss = watch(&gpu.device);
+        ask_for_loss(&gpu);
+        assert_eq!(loss.get(), None);
+        mistake();
+        assert!(loss.get().is_some_and(|why| !why.is_empty()));
+
+        let loss = watch(&gpu.device);
+        gpu.device.destroy();
+        let _ = gpu.device.poll(wgpu::PollType::Wait);
+        assert!(loss.get().is_some());
+        mistake();
+        ask_for_loss(&gpu);
+    }
+
+    #[test]
+    fn software_drawing_is_taken_where_it_was_used_before_or_after_a_long_wait() {
+        let short = PATIENCE - Duration::from_secs(1);
+        assert!(good_enough(false, false, Duration::ZERO));
+        assert!(!good_enough(true, false, short));
+        assert!(good_enough(true, false, PATIENCE));
+        assert!(good_enough(true, true, Duration::ZERO));
     }
 
     #[test]
