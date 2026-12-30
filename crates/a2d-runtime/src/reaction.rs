@@ -35,14 +35,16 @@ fn has_word(name: &str, phrase: &str) -> bool {
 ///
 /// 1. with `hit` given: animations whose name has the hit area's name as a
 ///    whole word (see [`has_word`]);
-/// 2. animations that carry a source hand-back (`AnimationInfo::then`), the
-///    shape of an emotion motion that returns to the default by itself;
+/// 2. animations that start in `standing`;
 /// 3. animations with `tap`, `touch`, `click` or `hitaction` as a whole word
 ///    (250 real Spine rigs carry a pair `Hitaction_1`, `Hitaction_2`; on 243
 ///    both open like the resting pose, on the others with more parts, such as a
 ///    background. A few also have `Hitactionsp_1`, left out because it fits the
 ///    resting pose on some rigs and not on others);
-/// 4. otherwise nothing: the character does not react.
+/// 4. animations that hand back by themselves (`AnimationInfo::then`), the
+///    shape of an emotion. They come after the names, because in some models a
+///    greeting or a farewell hands back too;
+/// 5. otherwise nothing: the character does not react.
 ///
 /// A hit that matches nothing falls through to tier 2, so a hit area without
 /// a dedicated motion still gets a reaction. Candidates keep the order of
@@ -60,11 +62,15 @@ pub fn reaction_candidates<'a>(hit: Option<&str>, animations: &'a [AnimationInfo
             return by_hit;
         }
     }
-    let handed_back = pick(&|a| a.then.is_some());
-    if !handed_back.is_empty() {
-        return handed_back;
+    let start_here = pick(&|a| a.then.as_ref().is_some_and(|t| t.starts_in.as_deref() == Some(standing)));
+    if !start_here.is_empty() {
+        return start_here;
     }
-    pick(&|a| ["tap", "touch", "click", "hitaction"].iter().any(|w| has_word(&a.name, w)))
+    let named = pick(&|a| ["tap", "touch", "click", "hitaction"].iter().any(|w| has_word(&a.name, w)));
+    if !named.is_empty() {
+        return named;
+    }
+    pick(&|a| a.then.is_some())
 }
 
 /// Picks one of `candidates` uniformly, never `last` while another exists.
@@ -135,15 +141,27 @@ mod tests {
     }
 
     #[test]
-    fn hand_backs_win_over_tap_names() {
-        let a = [plain("stand"), plain("tap_body"), back("happy")];
-        // The hit matches nothing, so the next tier answers.
+    fn a_greeting_that_hands_back_is_no_reaction_beside_touch_motions() {
+        let mut a = vec![plain("stand"), back("login"), back("touch_head"), plain("tap_body")];
+        // The hit matches nothing, so the names answer.
+        assert_eq!(reaction_candidates(Some("Tail"), &a, "stand"), vec!["touch_head", "tap_body"]);
+        assert_eq!(reaction_candidates(None, &a, "stand"), vec!["touch_head", "tap_body"]);
+
+        // One that starts here wins over both, as nothing says that they fit this pose.
+        let then = Handover { starts_in: Some("stand".into()), ..back("").then.expect("hands back") };
+        a.push(AnimationInfo { then: Some(Handover { animation: "sit".into(), ..then }), ..plain("wave") });
+        assert_eq!(reaction_candidates(None, &a, "stand"), vec!["wave"]);
+    }
+
+    #[test]
+    fn an_emotion_that_hands_back_answers_where_nothing_is_named_after_a_touch() {
+        let a = [plain("stand"), plain("run"), back("happy")];
         assert_eq!(reaction_candidates(Some("Head"), &a, "stand"), vec!["happy"]);
         assert_eq!(reaction_candidates(None, &a, "stand"), vec!["happy"]);
     }
 
     #[test]
-    fn tap_touch_and_click_are_the_last_tier() {
+    fn tap_touch_and_click_are_reactions_by_name() {
         let a = [plain("stand"), plain("run"), plain("Tap_01"), plain("touch"), plain("on-click")];
         assert_eq!(reaction_candidates(None, &a, "stand"), vec!["Tap_01", "touch", "on-click"]);
     }
