@@ -67,10 +67,11 @@ pub struct LoadedModel {
     follow: Follow,
     /// Chooses which reaction a click plays.
     reaction_rng: Rng,
-    /// The reaction a click played last, so the next one differs.
+    /// What a click or the idle timer played last, so the next click differs.
     last_reaction: Option<String>,
     /// Whether the user's pick hands back in a cycle and so never settles; a
-    /// reaction would break it, so a click then does nothing.
+    /// reaction or a variation would break it, so a click and the idle timer
+    /// then do nothing.
     cyclic_pick: bool,
     /// The host may not be able to open it again (its importer was named by the
     /// user, say) and others were listed at the start, so it is kept with its
@@ -234,7 +235,7 @@ impl LoadedModel {
         // Seeded from the name so a character's idle rhythm is its own and is
         // reproducible between runs.
         let seed = model.display_name().bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
-        let idle = IdleDirector::from_animations(model.animations(), seed);
+        let idle = IdleDirector::from_animations(model.animations(), model.default_animation(), seed);
         let mut model = model;
         let framing = frame_of(model.as_mut());
         // Not remembered unless the caller says it read a package (see
@@ -325,6 +326,8 @@ impl LoadedModel {
         selected: Option<&str>,
         mix: Duration,
     ) -> Result<(), ViewerError> {
+        // A click should not start over what the character does just now.
+        self.last_reaction = Some(variation.to_string());
         let home = self.follow.home.as_deref() == Some(variation) && self.follow.standing != self.follow.home;
         // One that starts elsewhere is an ordinary variation: it comes back here.
         let start = start_of(self.model.as_ref(), variation);
@@ -439,9 +442,10 @@ impl LoadedModel {
         step_model(self.model.as_mut(), self.inputs.as_ref(), dt)?;
         self.follow.observe(self.model.as_mut());
         self.follow.settle();
-        // No variation while a picked animation is still playing its pass or
-        // one is under way; the timer starts over when the character is back.
-        if !self.follow.at_rest() {
+        // No variation while a picked animation is still playing its pass, for
+        // ever in a cycle, or one is under way; the timer starts over when the
+        // character is back.
+        if self.cyclic_pick || !self.follow.at_rest() {
             self.follow.held = true;
             return Ok(None);
         }
@@ -1957,6 +1961,29 @@ mod tests {
     }
 
     #[test]
+    fn a_character_does_something_by_itself_in_the_models_own_default_only() {
+        // By its name `stand` would be the default, but the model says otherwise.
+        let (mut model, log) = scripted(["stand", "rest", "tap_a", "tap_b"].map(|n| info(n, None)).into());
+        model.default = Some("rest".into());
+        let mut lm = loaded(model).with_reaction_seed(7);
+        log.lock().unwrap().body = true;
+        for pick in ["stand", "tap_a"] {
+            lm.play(pick, MIX).unwrap();
+            assert_eq!(vary(&mut lm), None, "{pick} is the user's own pick");
+        }
+        lm.play("rest", MIX).unwrap();
+        for _ in 0..6 {
+            lm.last_reaction = None;
+            let own = vary(&mut lm).unwrap();
+            assert!(own.starts_with("tap"), "{own}");
+            let back = PlayOptions::looping().with_mix(MIX).queued();
+            assert_eq!(log.lock().unwrap().played.last().unwrap(), &("rest".into(), back));
+            assert_ne!(lm.react(INSIDE, MIX, false).unwrap(), Some(own), "a click does not start it over");
+            take_over(&mut lm, &log, "rest");
+        }
+    }
+
+    #[test]
     fn a_model_with_hit_areas_reacts_only_when_a_click_hits_one() {
         let (model, log) = emotions();
         let mut lm = resting(model, &log, true, None, true);
@@ -2065,6 +2092,17 @@ mod tests {
         // Picking something that settles makes clicks work again.
         lm.play("idle", MIX).unwrap();
         assert!(lm.react(INSIDE, MIX, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_idle_timer_leaves_a_cycle_through_the_default_alone() {
+        let (mut model, log) = scripted(vec![
+            info("idle", Some(("fidget", 1.0, 0.1))),
+            info("fidget", Some(("idle", 1.0, 0.1))),
+            info("tap", None),
+        ]);
+        model.default = Some("idle".into());
+        assert_eq!(vary(&mut resting(model, &log, false, None, true)), None);
     }
 
     #[test]

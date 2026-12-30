@@ -22,7 +22,7 @@ fn words(name: &str) -> Vec<String> {
 /// separators of its own matches as a run: `head_box` is in `touch_head_box`
 /// and `D_REF.HEAD` is in `tap_d_ref_head`, but `head_box` is not in
 /// `head_x_box`. A phrase with no words matches nothing.
-fn has_word(name: &str, phrase: &str) -> bool {
+pub(crate) fn has_word(name: &str, phrase: &str) -> bool {
     let (name, phrase) = (words(name), words(phrase));
     !phrase.is_empty() && name.windows(phrase.len()).any(|w| w == phrase.as_slice())
 }

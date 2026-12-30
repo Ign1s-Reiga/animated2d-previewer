@@ -6,6 +6,8 @@
 
 use a2d_core::AnimationInfo;
 
+use crate::reaction::{has_word, pick_reaction, reaction_candidates};
+
 /// A small deterministic PRNG.
 ///
 /// xorshift64* — good enough for choosing between a handful of animations, and
@@ -68,6 +70,11 @@ pub struct IdleDirector {
     variations: Vec<String>,
     /// The animations that lead from one resting animation to another.
     ways: Vec<Way>,
+    /// What it does by itself in the default, played once each, when there is
+    /// neither of those.
+    asides: Vec<String>,
+    /// What it chose last, not chosen again while there is another.
+    last: Option<String>,
     /// Seconds between variation attempts.
     pub interval: (f32, f32),
     elapsed: f32,
@@ -76,21 +83,26 @@ pub struct IdleDirector {
 }
 
 impl IdleDirector {
-    /// Chooses a default idle and variations from an animation list.
+    /// Chooses what to play beside `default`, the model's own default animation
+    /// ([`a2d_core::AnimatedModel::default_animation`]).
     ///
-    /// The default is [`a2d_core::preferred_animation`], so the director, the
-    /// viewer's opening animation and the package manifest always agree.
     /// Variations are only animations whose name contains `idle`, other than
-    /// the default (`idle`, `idle_02`, `idle_blink`). A rig with no idle has
-    /// none, and does not rotate through its other motions.
+    /// the default (`idle`, `idle_02`, `idle_blink`).
     ///
     /// Where animations lead from one resting animation to another
     /// ([`a2d_core::Handover::starts_in`]), those take the variations' place:
     /// the other idles are then resting poses of their own, which none of them
     /// fits without the animation that leads there. A resting animation that
     /// none leads out of has no variations then.
-    pub fn from_animations(animations: &[AnimationInfo], seed: u64) -> Self {
-        let default_idle = a2d_core::preferred_animation(animations).map(str::to_string);
+    ///
+    /// A character that has nothing of either kind to play in its default would
+    /// only ever loop that. It plays an animation with the word `main` in its
+    /// name instead, or with none of those, one that a click could play. All 271
+    /// loose Live2D models looked at have motions `main_1`, `main_2`, ..., and
+    /// 862 of the 873 open like the resting pose; `login` and `home` mostly do
+    /// not. In another resting animation the character keeps still: a pick such
+    /// as `Stop` is no pose these fit.
+    pub fn from_animations(animations: &[AnimationInfo], default: Option<&str>, seed: u64) -> Self {
         let ways: Vec<Way> = animations
             .iter()
             .filter_map(|a| {
@@ -102,18 +114,25 @@ impl IdleDirector {
         let mut variations: Vec<String> = animations
             .iter()
             .filter(|a| {
-                ways.is_empty()
-                    && a.name.to_ascii_lowercase().contains("idle")
-                    && Some(&a.name) != default_idle.as_ref()
+                ways.is_empty() && a.name.to_ascii_lowercase().contains("idle") && Some(a.name.as_str()) != default
             })
             .map(|a| a.name.clone())
             .collect();
         variations.sort();
 
+        let mut asides: Vec<&str> =
+            animations.iter().map(|a| a.name.as_str()).filter(|n| Some(*n) != default && has_word(n, "main")).collect();
+        if asides.is_empty() {
+            asides = reaction_candidates(None, animations, default.unwrap_or_default());
+        }
+        let asides = asides.into_iter().map(str::to_string).collect();
+
         let mut director = IdleDirector {
-            default_idle,
+            default_idle: default.map(str::to_string),
             variations,
             ways,
+            asides,
+            last: None,
             interval: (8.0, 20.0),
             elapsed: 0.0,
             next_at: 0.0,
@@ -121,10 +140,6 @@ impl IdleDirector {
         };
         director.schedule_next();
         director
-    }
-
-    pub fn default_idle(&self) -> Option<&str> {
-        self.default_idle.as_deref()
     }
 
     pub fn variations(&self) -> &[String] {
@@ -145,7 +160,7 @@ impl IdleDirector {
     /// as it takes, or at once by `home` itself when none lead there. This type
     /// only decides *what* and *when*.
     pub fn update(&mut self, dt: f32, resting: Option<&str>, home: Option<&str>) -> Option<String> {
-        if self.variations.is_empty() && self.ways.is_empty() {
+        if self.variations.is_empty() && self.ways.is_empty() && self.asides.is_empty() {
             return None;
         }
         self.elapsed += dt;
@@ -169,8 +184,11 @@ impl IdleDirector {
             pool.extend(further.iter().copied().filter(starts_here).map(|w| w.name.as_str()));
             near.extend(further.iter().map(|w| w.from.as_str()));
         }
-        let pick = self.rng.below(pool.len());
-        let chosen = pool.get(pick).map(|name| name.to_string());
+        if pool.is_empty() && resting == self.default_idle.as_deref() {
+            pool.extend(self.asides.iter().map(String::as_str));
+        }
+        let chosen = pick_reaction(&pool, self.last.as_deref(), |n| self.rng.below(n)).map(str::to_string);
+        self.last.clone_from(&chosen);
         self.schedule_next();
         chosen
     }
@@ -240,60 +258,21 @@ mod tests {
         }
     }
 
+    fn director(all: &[AnimationInfo], seed: u64) -> IdleDirector {
+        IdleDirector::from_animations(all, a2d_core::preferred_animation(all), seed)
+    }
+
     #[test]
-    fn an_exact_idle_is_the_default_and_other_idles_are_variations() {
-        let d = IdleDirector::from_animations(&animations(&["idle_02", "idle", "walk", "idle_blink"]), 1);
-        assert_eq!(d.default_idle(), Some("idle"));
+    fn idles_other_than_the_default_are_variations() {
+        let d = director(&animations(&["idle_02", "idle", "walk", "idle_blink"]), 1);
         let mut vars = d.variations().to_vec();
         vars.sort();
         assert_eq!(vars, vec!["idle_02".to_string(), "idle_blink".to_string()]);
     }
 
     #[test]
-    fn without_an_exact_idle_the_first_idle_named_animation_is_the_default() {
-        let d = IdleDirector::from_animations(&animations(&["idle_long_name", "idle_b"]), 1);
-        assert_eq!(d.default_idle(), Some("idle_long_name"));
-        assert_eq!(d.variations(), ["idle_b".to_string()]);
-    }
-
-    #[test]
-    fn a_rig_with_no_idle_falls_back_to_the_first_animation() {
-        let d = IdleDirector::from_animations(&animations(&["stand", "walk"]), 1);
-        assert_eq!(d.default_idle(), Some("stand"));
-        assert!(d.variations().is_empty());
-    }
-
-    #[test]
-    fn the_default_matches_preferred_animation() {
-        for names in [
-            &["pose_happy", "pose_normal", "pose_shy"][..],
-            &["pose_happy", "pose_wait"],
-            &["pose_happy", "pose_shy"],
-            &["pose_normal", "stand", "idle_b"],
-            &["idle_long_name", "idle_b"],
-        ] {
-            let list = animations(names);
-            let d = IdleDirector::from_animations(&list, 1);
-            assert_eq!(d.default_idle(), a2d_core::preferred_animation(&list), "{names:?}");
-        }
-    }
-
-    #[test]
-    fn a_rig_without_idle_has_no_variations_however_many_motions_it_has() {
-        let d = IdleDirector::from_animations(&animations(&["pose_happy", "pose_normal", "pose_shy"]), 1);
-        assert_eq!(d.default_idle(), Some("pose_normal"));
-        assert!(d.variations().is_empty());
-    }
-
-    #[test]
-    fn a_rig_with_no_animations_has_no_default() {
-        let d = IdleDirector::from_animations(&[], 1);
-        assert_eq!(d.default_idle(), None);
-    }
-
-    #[test]
     fn no_variation_fires_before_the_interval_elapses() {
-        let mut d = IdleDirector::from_animations(&animations(&["idle", "idle_02"]), 1);
+        let mut d = director(&animations(&["idle", "idle_02"]), 1);
         d.interval = (5.0, 5.0);
         d.reset();
         for _ in 0..49 {
@@ -303,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_variation_fires_once_the_interval_elapses() {
-        let mut d = IdleDirector::from_animations(&animations(&["idle", "idle_02"]), 1);
+        let mut d = director(&animations(&["idle", "idle_02"]), 1);
         d.interval = (1.0, 1.0);
         d.reset();
         let mut fired = None;
@@ -318,7 +297,7 @@ mod tests {
 
     #[test]
     fn a_rig_with_only_one_idle_never_fires_a_variation() {
-        let mut d = IdleDirector::from_animations(&animations(&["idle"]), 1);
+        let mut d = director(&animations(&["idle"]), 1);
         d.interval = (0.1, 0.1);
         d.reset();
         for _ in 0..100 {
@@ -333,7 +312,7 @@ mod tests {
             let starts_in = Some("idle".to_string());
             all[at].then = Some(a2d_core::Handover { animation: to.into(), at: 1.0, mix: 0.2, starts_in });
         }
-        let mut d = IdleDirector::from_animations(&all, 1);
+        let mut d = director(&all, 1);
         d.interval = (0.1, 0.1);
         d.reset();
         for _ in 0..20 {
@@ -343,7 +322,7 @@ mod tests {
         }
         // Without one that leads elsewhere, the names decide as before.
         all.pop();
-        assert_eq!(IdleDirector::from_animations(&all, 1).variations(), ["idle1"]);
+        assert_eq!(director(&all, 1).variations(), ["idle1"]);
     }
 
     #[test]
@@ -365,7 +344,7 @@ mod tests {
             let then = Some(a2d_core::Handover { animation: to.into(), at: 1.0, mix: 0.2, starts_in });
             all.push(AnimationInfo { then, ..animations(&[name]).remove(0) });
         }
-        let mut d = IdleDirector::from_animations(&all, 1);
+        let mut d = director(&all, 1);
         d.interval = (0.1, 0.1);
         d.reset();
         let mut next = |resting: &str, home: &str| d.update(1.0, Some(resting), Some(home)).unwrap_or_default();
@@ -379,9 +358,43 @@ mod tests {
     }
 
     #[test]
+    fn a_character_with_nothing_else_to_play_does_something_in_its_default_only() {
+        let played = |all: &[AnimationInfo], resting: &str, home: &str| {
+            let mut d = director(all, 1);
+            d.interval = (0.1, 0.1);
+            d.reset();
+            let mut picks: Vec<_> = (0..40).filter_map(|_| d.update(1.0, Some(resting), Some(home))).collect();
+            let all: std::collections::BTreeSet<_> = picks.iter().cloned().collect();
+            picks.dedup();
+            assert!(all.len() < 2 || picks.len() == 40, "the same one twice in a row: {picks:?}");
+            Vec::from_iter(all)
+        };
+        let named = animations(&["idle", "login", "main_1", "main_2", "maintain", "touch_head"]);
+        assert_eq!(played(&named, "idle", "idle"), ["main_1", "main_2"]);
+        assert_eq!(played(&named, "login", "login"), [""; 0], "the user's own pick");
+        assert_eq!(played(&named, "idle", "login"), ["login"], "on its way home");
+        // Without such names it does what a click makes it do.
+        let clicked = animations(&["E_smile", "Hitaction_1", "Hitaction_2", "Stand", "Stop"]);
+        assert_eq!(played(&clicked, "Stand", "Stand"), ["Hitaction_1", "Hitaction_2"]);
+        assert_eq!(played(&clicked, "Stop", "Stop"), [""; 0]);
+        // The default itself may carry such a name.
+        assert_eq!(played(&animations(&["main_tap_idle", "tap"]), "main_tap_idle", "main_tap_idle"), ["tap"]);
+        // Another idle, or an animation that leads elsewhere, comes first.
+        assert_eq!(played(&animations(&["idle", "idle_b", "main_1"]), "idle", "idle"), ["idle_b"]);
+        let mut led = animations(&["idle", "idle1", "main_1", "touch_1"]);
+        let starts_in = Some("idle".to_string());
+        led[3].then = Some(a2d_core::Handover { animation: "idle1".into(), at: 1.0, mix: 0.2, starts_in });
+        assert_eq!(played(&led, "idle", "idle"), ["touch_1"]);
+        // One that leads there only leaves the default itself with nothing.
+        let then = led[3].then.as_mut().unwrap();
+        (then.starts_in, then.animation) = (Some("idle1".into()), "idle".into());
+        assert_eq!(played(&led, "idle", "idle"), ["main_1"]);
+    }
+
+    #[test]
     fn variation_choice_is_reproducible_for_a_seed() {
         let run = || {
-            let mut d = IdleDirector::from_animations(&animations(&["idle", "idle_a", "idle_b", "idle_c"]), 99);
+            let mut d = director(&animations(&["idle", "idle_a", "idle_b", "idle_c"]), 99);
             d.interval = (1.0, 2.0);
             d.reset();
             let mut picks = Vec::new();
