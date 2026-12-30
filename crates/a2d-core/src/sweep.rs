@@ -106,6 +106,25 @@ fn sweep_with(name: &str, fixture: &[u8], text: bool, decode: impl Fn(&[u8])) ->
         let mut edits = Vec::new();
         for _ in 0..1 + rng.next_u64() % 4 {
             let at = (rng.next_u64() % bytes.len() as u64) as usize;
+            if !text && rng.below(4) == 0 {
+                // A whole number, which single bytes hardly ever make: NaN, the
+                // infinities, the largest float, and lengths that are far too large.
+                const WORDS: [u32; 8] = [
+                    0x7FC0_0000,
+                    0x7F80_0000,
+                    0xFF80_0000,
+                    0x7F7F_FFFF,
+                    u32::MAX,
+                    0x7FFF_FFFF,
+                    0x8000_0000,
+                    0x0001_0000,
+                ];
+                let word = WORDS[rng.below(WORDS.len())];
+                let word = if rng.below(2) == 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+                bytes[at..].iter_mut().zip(word).for_each(|(b, v)| *b = v);
+                edits.push(format!("[{at}..]={word:02x?}"));
+                continue;
+            }
             let old = bytes[at];
             let v = if text {
                 const JSONISH: &[u8] = b"0123456789-.e+\"[]{},: tfnl\\";

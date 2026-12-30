@@ -54,7 +54,7 @@ impl TrackEntry {
 
     /// Playback position within one pass, honouring looping.
     pub fn animation_time(&self, duration: f32) -> f32 {
-        if duration <= 0.0 {
+        if duration.is_nan() || duration <= 0.0 {
             return 0.0;
         }
         if !self.looping {
@@ -771,6 +771,21 @@ mod tests {
             state.update(&ir, 0.1);
         }
         assert!(state.track(0).unwrap().mixing_from.is_none());
+    }
+
+    #[test]
+    fn a_length_that_is_no_number_does_not_panic() {
+        let mut broken = rotate_anim("a", 1.0, 90.0);
+        broken.duration = f32::NAN;
+        let ir = ir_with(vec![broken, rotate_anim("b", 1.0, 45.0)]);
+        let mut pose = SkeletonPose::new(ir.clone());
+        for looping in [false, true] {
+            let mut state = AnimationState::new();
+            state.set_animation(0, index_of(&ir, "a"), looping, 1.0, 0.0, 0.0);
+            state.add_animation(0, index_of(&ir, "b"), true, 1.0, 0.0, 0.1);
+            state.update(&ir, 0.1);
+            state.apply(&mut pose);
+        }
     }
 
     #[test]
