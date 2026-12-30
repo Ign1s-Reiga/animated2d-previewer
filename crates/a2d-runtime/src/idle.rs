@@ -141,9 +141,9 @@ impl IdleDirector {
     /// The character rests in `resting`, and `home` is where the user's choice
     /// put it. The caller is expected to play a variation once and then return
     /// to `resting`; one that leads to another resting animation leaves the
-    /// character there, and the next one due leads it home: by the animation
-    /// that does, or by `home` itself when none does. This type only decides
-    /// *what* and *when*.
+    /// character there, and the next ones due lead it home by as few animations
+    /// as it takes, or at once by `home` itself when none lead there. This type
+    /// only decides *what* and *when*.
     pub fn update(&mut self, dt: f32, resting: Option<&str>, home: Option<&str>) -> Option<String> {
         if self.variations.is_empty() && self.ways.is_empty() {
             return None;
@@ -152,16 +152,22 @@ impl IdleDirector {
         if self.elapsed < self.next_at {
             return None;
         }
-        let away = resting != home;
         let mut pool: Vec<&str> = self.variations.iter().map(String::as_str).collect();
-        pool.extend(
-            self.ways
-                .iter()
-                .filter(|w| Some(w.from.as_str()) == resting && (!away || Some(w.to.as_str()) == home))
-                .map(|w| w.name.as_str()),
-        );
-        if pool.is_empty() && away {
-            pool.extend(home);
+        let starts_here = |w: &&Way| Some(w.from.as_str()) == resting;
+        if resting == home {
+            pool.extend(self.ways.iter().filter(starts_here).map(|w| w.name.as_str()));
+        }
+        // Backwards from home, one animation further each time, until one starts here.
+        let mut near: Vec<&str> = home.into_iter().collect();
+        while pool.is_empty() && resting != home {
+            let next = |w: &&Way| near.contains(&w.to.as_str()) && !near.contains(&w.from.as_str());
+            let further: Vec<&Way> = self.ways.iter().filter(next).collect();
+            if further.is_empty() {
+                pool.extend(home);
+                break;
+            }
+            pool.extend(further.iter().copied().filter(starts_here).map(|w| w.name.as_str()));
+            near.extend(further.iter().map(|w| w.from.as_str()));
         }
         let pick = self.rng.below(pool.len());
         let chosen = pool.get(pick).map(|name| name.to_string());
@@ -338,6 +344,38 @@ mod tests {
         // Without one that leads elsewhere, the names decide as before.
         all.pop();
         assert_eq!(IdleDirector::from_animations(&all, 1).variations(), ["idle1"]);
+    }
+
+    #[test]
+    fn the_character_goes_home_by_as_few_animations_as_it_takes() {
+        let leads = [
+            ("out", "idle", "idle3"),
+            ("a", "idle3", "idle2"),
+            ("b", "idle2", "idle1"),
+            ("c", "idle1", "idle"),
+            // Longer, or round and round.
+            ("detour", "idle2", "idle3"),
+            ("back", "idle1", "idle2"),
+            ("d", "idle4", "idle5"),
+            ("e", "idle5", "idle4"),
+        ];
+        let mut all = animations(&["idle", "idle1", "idle2", "idle3", "idle4", "idle5"]);
+        for (name, from, to) in leads {
+            let starts_in = Some(from.to_string());
+            let then = Some(a2d_core::Handover { animation: to.into(), at: 1.0, mix: 0.2, starts_in });
+            all.push(AnimationInfo { then, ..animations(&[name]).remove(0) });
+        }
+        let mut d = IdleDirector::from_animations(&all, 1);
+        d.interval = (0.1, 0.1);
+        d.reset();
+        let mut next = |resting: &str, home: &str| d.update(1.0, Some(resting), Some(home)).unwrap_or_default();
+        for _ in 0..20 {
+            assert_eq!(["idle", "idle3", "idle2", "idle1"].map(|r| next(r, "idle")), ["out", "a", "b", "c"]);
+            // Home is where the user put it.
+            assert_eq!([next("idle1", "idle2"), next("idle", "idle2")], ["back", "out"]);
+            // Nothing leads home from `idle4` or `idle5`, nor to `idle4` from outside.
+            assert_eq!([next("idle4", "idle"), next("idle", "idle4")], ["idle", "idle4"]);
+        }
     }
 
     #[test]
