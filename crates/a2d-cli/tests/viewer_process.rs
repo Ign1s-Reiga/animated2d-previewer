@@ -121,7 +121,9 @@ fn run_or_skip_with(package: Option<&Path>, config_dir: &Path, hidden: bool) -> 
         }
         panic!("the viewer exited with {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}", output.status);
     }
-    // The viewer goes on without a tray, so its exit status does not tell.
+    // After a mistake in what it asks of the GPU the viewer goes on, on a new device.
+    assert!(!stdout.contains("the graphics device was lost"), "{stdout}\n{stderr}");
+    // It goes on without a tray as well, so its exit status does not tell.
     assert!(!required || !stdout.contains("the tray icon is unavailable"), "no tray icon:\n{stdout}\n{stderr}");
     Some(stdout)
 }

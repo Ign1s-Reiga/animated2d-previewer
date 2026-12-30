@@ -563,6 +563,11 @@ impl Viewer {
         &self.gpu
     }
 
+    /// Lets go of the device and keeps the model.
+    pub(crate) fn into_model(self) -> LoadedModel {
+        self.model
+    }
+
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
     }
