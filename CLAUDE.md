@@ -100,6 +100,10 @@ one whose pose they open on to the one whose pose they close on (format 19; impo
 one that starts in the present pose and leaves the character where it ends; where none does, any other is played once and
 comes back. The idle timer goes out along such a motion and comes home to the picked animation. In a model with such
 motions, a pick that none leads out of has no idle variations. No file states this: it is inferred from the ends of the curves.
+Where a loose folder has a resting motion (`idle`), its motion named `effect` is taken for scenery (clouds, lamps) and
+loops under whichever other motion plays (format 20; import again to get it): the playing motion's curves win, but a curve
+that only holds the resting value of a parameter the scenery moves is dropped at import. This too is inferred, from 228
+real models, and stated by no file.
 
 **The 4.0/4.1 binary decoder has not been checked against a real export.** Its tests
 round-trip through the fixture writer, which proves the decoder and the writer agree with
@@ -327,7 +331,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 19,
+  "formatVersion": 20,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

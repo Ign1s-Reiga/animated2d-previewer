@@ -109,6 +109,10 @@
 //!   of the model. An older package cannot say whether its source would have had
 //!   such motions, so `validate` does not note it.
 //!
+//! * Version 20: appends `underlay: opt str`, so a version 19 body is a prefix of
+//!   a version 20 one. It must name a motion of the model. An older package
+//!   cannot say whether its source would have had one either.
+//!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
 //! keys: seq`. A key is `time, value, in_slope, out_slope: f32` followed by
@@ -237,6 +241,8 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     for h in &ir.handovers {
         w.opt_str(h.handover.starts_in.as_deref());
     }
+    // Added in format version 20.
+    w.opt_str(ir.underlay.as_deref());
     Ok(())
 }
 
@@ -278,6 +284,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         physics: None,
         default_motion: None,
         handovers: Vec::new(),
+        underlay: None,
         look: None,
         hit_areas: Vec::new(),
         blend_shapes: Vec::new(),
@@ -371,6 +378,9 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
             h.handover.starts_in = r.opt_str()?;
         }
     }
+    if version >= 20 {
+        ir.underlay = r.opt_str()?;
+    }
     validate_references(&ir)?;
     validate_glues(&ir)?;
     validate_warp_opacities(&ir)?;
@@ -439,7 +449,7 @@ fn read_blend_shape(r: &mut Reader<'_>) -> Result<BlendShape, DecodeError> {
     Ok(BlendShape { target, parameter: r.u32()?, keys: r.f32_seq()?, keyform_begin: r.u32()?, limits: r.u32_seq()? })
 }
 
-/// The default motion and the handovers must name motions the model has, each
+/// The default motion, the underlay and the handovers must name motions the model has, each
 /// motion leaves by at most one handover, and the timings must be usable: a
 /// handover that starts after its motion has ended could never fire.
 ///
@@ -447,9 +457,9 @@ fn read_blend_shape(r: &mut Reader<'_>) -> Result<BlendShape, DecodeError> {
 /// first match, as playback does.
 fn validate_handovers(ir: &CubismIr) -> Result<(), DecodeError> {
     let motion = |name: &str| ir.motions.iter().find(|m| m.name == name);
-    if let Some(name) = &ir.default_motion {
-        if motion(name).is_none() {
-            return Err(DecodeError::corrupt(format!("default motion {name:?} names no motion in the model")));
+    for (what, name) in [("default motion", &ir.default_motion), ("underlay", &ir.underlay)] {
+        if let Some(name) = name.as_ref().filter(|name| motion(name).is_none()) {
+            return Err(DecodeError::corrupt(format!("{what} {name:?} names no motion in the model")));
         }
     }
     for (i, h) in ir.handovers.iter().enumerate() {
@@ -2028,13 +2038,13 @@ mod tests {
     /// five empty sequences.
     const V16_TAIL: [u8; 20] = [0; 20];
 
-    /// What versions 16, 17 and 19 add after a model with no blend shapes, no
-    /// colours, no split warps and no handover that says where it starts.
+    /// What versions 16, 17, 19 and 20 add after a model with no blend shapes, no
+    /// colours, no split warps, no handover that says where it starts and no underlay.
     fn after_v15(ir: &CubismIr) -> Vec<u8> {
-        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len() + ir.handovers.len()]].concat()
+        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len() + ir.handovers.len() + 1]].concat()
     }
 
-    /// Removes the version 19, 17 and 16 tails, then the version 15 tail of a model
+    /// Removes the version 20, 19, 17 and 16 tails, then the version 15 tail of a model
     /// with no loop gaps.
     fn strip_v15(bytes: &mut Vec<u8>, ir: &CubismIr) {
         assert!(bytes.ends_with(&after_v15(ir)), "the later tails of a model with none");
@@ -3308,6 +3318,7 @@ mod tests {
                 for h in &ir.handovers {
                     w.opt_str(h.handover.starts_in.as_deref());
                 }
+                w.opt_str(ir.underlay.as_deref());
                 w.into_bytes()
             };
             let mut bytes = encode(&good);
@@ -3350,9 +3361,10 @@ mod tests {
         assert_eq!(back, ir);
         assert_eq!(encode(&back), first);
 
-        // A version 18 writer stopped before the marker of the one handover.
+        // A version 18 writer stopped before the marker of the one handover, and
+        // so before the underlay's.
         let mut old = encode(&with_handovers());
-        assert_eq!(old.pop(), Some(0));
+        assert_eq!([old.pop(), old.pop()], [Some(0); 2]);
         old[4..8].copy_from_slice(&18u32.to_le_bytes());
         let PackageModel::Cubism(back) = Package::decode_model(&old).expect("v18 must still load") else {
             panic!("a Cubism package must decode as one")
@@ -3369,12 +3381,43 @@ mod tests {
         let mut ir = with_handovers();
         ir.handovers[0].handover.starts_in = Some("Idle".into());
         let mut bytes = encode(&ir);
-        let at = bytes.len() - 4;
-        assert_eq!(&bytes[at..], b"Idle");
-        bytes[at..].copy_from_slice(b"Runs");
+        let at = bytes.len() - 5;
+        assert_eq!(&bytes[at..], b"Idle\0");
+        bytes[at..at + 4].copy_from_slice(b"Runs");
         refused(Package::decode_model(&bytes).map(|_| ()));
         ir.handovers[0].handover.starts_in = Some("Runs".into());
         refused(Package::from_cubism(ir, "test", "x").encode_model().map(|_| ()));
+    }
+
+    // ---- Version 20: the underlay ----
+
+    #[test]
+    fn an_underlay_round_trips_must_name_a_motion_and_is_absent_from_a_version_19_model() {
+        let mut ir = with_motions();
+        ir.underlay = Some("Walk".into());
+        let mut bytes = encode(&ir);
+        let decoded = |bytes: &[u8]| match Package::decode_model(bytes).expect("should decode") {
+            PackageModel::Cubism(back) => back,
+            _ => panic!("a Cubism package must decode as one"),
+        };
+        assert_eq!(decoded(&bytes), ir);
+
+        let refused = |result: Result<(), DecodeError>| {
+            let err = result.expect_err("no motion of that name").to_string();
+            assert!(err.contains("underlay \"Runs\" names no motion"), "{err}");
+        };
+        let at = bytes.len() - 4;
+        assert_eq!(&bytes[at..], b"Walk");
+        bytes[at..].copy_from_slice(b"Runs");
+        refused(Package::decode_model(&bytes).map(|_| ()));
+        ir.underlay = Some("Runs".into());
+        refused(Package::from_cubism(ir, "test", "x").encode_model().map(|_| ()));
+
+        // A version 19 writer stopped before the marker.
+        let mut old = encode(&with_motions());
+        assert_eq!(old.pop(), Some(0));
+        old[4..8].copy_from_slice(&19u32.to_le_bytes());
+        assert_eq!(decoded(&old), with_motions());
     }
 
     // ---- Version 17: split warp cells ----
@@ -3388,9 +3431,9 @@ mod tests {
             panic!("a Cubism package must decode as one")
         };
         assert_eq!(ir, with_blend_shapes());
-        // The current writer adds only one flag per warp and one marker per handover.
-        let flags = vec![0; ir.warp_deformers.len() + ir.handovers.len()];
-        assert!(!flags.is_empty());
+        // The current writer adds only one flag per warp, one marker per handover and the underlay's.
+        let flags = vec![0; ir.warp_deformers.len() + ir.handovers.len() + 1];
+        assert!(flags.len() > 1);
         assert_eq!(&encode(&ir)[8..], [&bytes[8..], &flags[..]].concat());
         let mut relabelled = bytes.to_vec();
         relabelled[4..8].copy_from_slice(&17u32.to_le_bytes());
@@ -3407,9 +3450,10 @@ mod tests {
         };
         assert_eq!(back, ir);
         assert_eq!(encode(&back), first);
-        // The model has one warp, so its flag is the last byte.
+        // The model has one warp, so its flag is the last byte but the underlay's marker.
         let mut odd = first;
-        *odd.last_mut().expect("a flag") = 7;
+        let at = odd.len() - 2;
+        odd[at] = 7;
         let err = Package::decode_model(&odd).expect_err("a flag of 7");
         assert!(err.to_string().contains("warp split flag is 7"), "{err}");
 

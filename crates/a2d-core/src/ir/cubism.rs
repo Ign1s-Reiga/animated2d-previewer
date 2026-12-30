@@ -527,6 +527,11 @@ pub struct CubismIr {
     /// Scripted returns between motions, at most one per `from`. Empty when the
     /// importer found none or a package written before this was stored is read.
     pub handovers: Vec<MotionHandover>,
+    /// A motion that loops under whichever other one plays, by name: scenery
+    /// such as drifting clouds. It drives what the playing motion has no curve
+    /// for. `None` when the importer found none, or when a package written
+    /// before this was stored is read.
+    pub underlay: Option<String>,
     /// A rig that points the model at a look position (a cursor, a touch).
     /// `None` when the source carried none or a package written before this was
     /// stored is read. `GenericCubismModel` applies it: at its rest target by
