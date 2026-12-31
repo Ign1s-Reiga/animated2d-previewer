@@ -115,12 +115,6 @@ impl SpineDetection {
     }
 }
 
-/// Cheap check for "is this Spine at all", used by the multi-format detector
-/// before it commits to a full parse.
-pub fn looks_like_spine(data: &[u8]) -> bool {
-    detect(data).is_ok()
-}
-
 /// Identifies a Spine skeleton from its bytes.
 pub fn detect(data: &[u8]) -> Result<SpineDetection, DecodeError> {
     if data.is_empty() {

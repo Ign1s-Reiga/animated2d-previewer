@@ -86,16 +86,8 @@ impl GenericSpineModel {
         &self.pose
     }
 
-    pub fn pose_mut(&mut self) -> &mut SkeletonPose {
-        &mut self.pose
-    }
-
     pub fn state(&self) -> &AnimationState {
         &self.state
-    }
-
-    pub fn state_mut(&mut self) -> &mut AnimationState {
-        &mut self.state
     }
 
     /// Events fired by the most recent [`AnimatedModel::update`].
