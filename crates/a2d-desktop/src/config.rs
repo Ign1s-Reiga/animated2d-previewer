@@ -31,6 +31,17 @@ pub const SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 /// The window heights the tray offers, in percent of the screen's.
 pub const HEIGHTS: [u32; 6] = [20, 30, 40, 60, 80, 100];
 
+/// The places on a screen the tray offers for the character. Each is the share of
+/// the free room left at the character's left and above it.
+pub const SPOTS: [(&str, (f32, f32)); 5] = [
+    ("Top left", (0.0, 0.0)),
+    ("Top right", (1.0, 0.0)),
+    ("Center", CENTER),
+    ("Bottom left", (0.0, 1.0)),
+    ("Bottom right", (1.0, 1.0)),
+];
+pub(crate) const CENTER: (f32, f32) = (0.5, 0.5);
+
 /// How the window itself should be set up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

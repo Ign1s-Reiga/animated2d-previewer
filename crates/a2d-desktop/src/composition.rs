@@ -1,5 +1,6 @@
 //! Windows-only FFI for the crate: a DirectComposition visual for the swapchain
-//! to present into, the global cursor query, and letting go of the console.
+//! to present into, the global cursor query, the room beside the taskbar, and
+//! letting go of the console.
 //!
 //! # Why this exists
 //!
@@ -23,9 +24,10 @@
 //! This is the only module in the crate allowed to use `unsafe`. Everything
 //! unsafe here is a COM call, the hand-off of a raw visual pointer to wgpu, the
 //! one `GetCursorPos` call in [`cursor_position`] (winit has no global pointer
-//! query), or a console call (the standard library has none). No Win32 type
-//! escapes: callers see [`Composition`] as an opaque guard and the cursor as a
-//! plain pair of integers.
+//! query), the one `GetMonitorInfoW` call in [`work_area`] (winit knows only the
+//! whole screen), or a console call (the standard library has none). No Win32
+//! type escapes: callers see [`Composition`] as an opaque guard and the rest as
+//! plain numbers.
 
 #![allow(unsafe_code)]
 
@@ -35,6 +37,7 @@ use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::System::Console::{
     FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, SetStdHandle, CONSOLE_MODE,
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -76,6 +79,17 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     // and `GetCursorPos` takes no other pointers.
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
     Some((point.x, point.y))
+}
+
+/// The part of a screen the taskbar leaves free, as a position and a size.
+pub fn work_area(screen: &winit::monitor::MonitorHandle) -> Option<((i32, i32), (u32, u32))> {
+    use winit::platform::windows::MonitorHandleExtWindows;
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is live and writable for the duration of the call and states
+    // its own size. A handle to a screen that is gone makes the call fail.
+    unsafe { GetMonitorInfoW(HMONITOR(screen.hmonitor() as *mut _), &mut info) }.ok().ok()?;
+    let area = info.rcWork;
+    Some(((area.left, area.top), (area.right.abs_diff(area.left), area.bottom.abs_diff(area.top))))
 }
 
 /// Whether no other program uses this one's console.
