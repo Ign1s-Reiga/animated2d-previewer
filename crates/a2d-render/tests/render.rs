@@ -706,16 +706,19 @@ fn a_mask_id_that_does_not_exist_draws_nothing_rather_than_everything() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, target) = setup(&gpu);
 
-    let mut list = RenderList::new();
-    let mut mesh = quad(Vec2::ZERO, Vec2::new(64.0, 64.0), Rgba::WHITE, BlendMode::Normal);
-    // No masks were registered, so this handle is dangling.
-    mesh.clipping_mask = Some(MaskId(3));
-    list.push_mesh(mesh);
-    let image = render(&gpu, &mut renderer, &target, &list);
+    for clip_inverted in [false, true] {
+        let mut list = RenderList::new();
+        let mut mesh = quad(Vec2::ZERO, Vec2::new(64.0, 64.0), Rgba::WHITE, BlendMode::Normal);
+        // No masks were registered, so this handle is dangling.
+        mesh.clipping_mask = Some(MaskId(3));
+        mesh.clip_inverted = clip_inverted;
+        list.push_mesh(mesh);
+        let image = render(&gpu, &mut renderer, &target, &list);
 
-    // With no mask drawn the stencil stays zero, and the NotEqual test rejects
-    // everything. Clipping to nothing is the safe reading of a broken handle.
-    assert_eq!(pixel(&image, 32, 32)[3], 0, "a dangling mask should clip everything away");
+        // With no mask drawn the stencil stays zero, and the NotEqual test rejects
+        // everything. Clipping to nothing is the safe reading of a broken handle.
+        assert_eq!(pixel(&image, 32, 32)[3], 0, "a dangling mask should clip everything away");
+    }
 }
 
 /// Draws `mesh` over an opaque grey, sampling a 1x1 page of `texel`, and
