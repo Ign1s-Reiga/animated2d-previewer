@@ -61,8 +61,8 @@
 //! background. Other platforms use the ordinary surface path unchanged.
 //!
 //! The `composition` module (Windows only) holds the crate's Win32 FFI, the one
-//! place it uses `unsafe`: the DirectComposition setup and the global cursor
-//! query. Everything else is `deny(unsafe_code)`.
+//! place it uses `unsafe`: the DirectComposition setup, the global cursor query
+//! and the console calls. Everything else is `deny(unsafe_code)`.
 
 #![deny(unsafe_code)]
 
@@ -78,7 +78,7 @@ mod switch;
 pub mod tray;
 pub mod viewer;
 
-pub use app::{run_with, RunOptions, RunSummary};
+pub use app::{has_own_console_window, run_with, RunOptions, RunSummary};
 pub use config::{Config, ModelConfig, Place, WindowConfig, CONFIG_DIR_ENV};
 pub use state::{Action, ModelEntry, ViewerState};
 pub use switch::OpenPackage;

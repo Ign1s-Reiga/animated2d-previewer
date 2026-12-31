@@ -2,13 +2,35 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use a2d_cli::{args, commands, Command};
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let argv = || std::env::args_os().skip(1);
+    // A double click on the program, or something dropped on it.
+    let from_explorer = argv().all(|arg| Path::new(&arg).exists());
+    let code = run(argv().map(|arg| arg.to_string_lossy().into_owned()).collect());
+    // Its console closes with the program, before anyone can read why it failed.
+    // A script that keeps the output, or starts it without a window, would wait forever.
+    // shortcut: one that only hides the window still does; ask for STARTUPINFO if that is ever seen.
+    let read_by_someone = || {
+        a2d_desktop::has_own_console_window()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal()
+    };
+    if code != 0 && from_explorer && read_by_someone() {
+        eprintln!("\nPress Enter to close this window.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    ExitCode::from(code)
+}
+
+/// Runs the command line and returns the exit code.
+fn run(argv: Vec<String>) -> u8 {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
@@ -16,26 +38,26 @@ fn main() -> ExitCode {
         Ok(command) => command,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
 
     let result = match command {
         Command::Help => {
             let _ = out.write_all(args::HELP.as_bytes());
-            return ExitCode::SUCCESS;
+            return 0;
         }
         Command::Version => {
             let _ = writeln!(out, "animated2d {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            return 0;
         }
         Command::Inspect { input, game } => commands::inspect(&mut out, &input, game.as_deref()),
         Command::Import { input, output, game } => commands::import(&mut out, &input, &output, game.as_deref()),
         Command::Validate { package } => match commands::validate(&mut out, &package) {
             // A package that loads but has warnings is a distinct outcome from
             // one that fails to load, so it gets its own exit code.
-            Ok(true) => return ExitCode::SUCCESS,
-            Ok(false) => return ExitCode::from(1),
+            Ok(true) => return 0,
+            Ok(false) => return 1,
             Err(e) => Err(e),
         },
         Command::Preview { package, out: frames, exit_after, hidden, game } => {
@@ -54,11 +76,11 @@ fn main() -> ExitCode {
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(e) => {
             let _ = out.flush();
             eprintln!("error: {e}");
-            ExitCode::from(3)
+            3
         }
     }
 }
