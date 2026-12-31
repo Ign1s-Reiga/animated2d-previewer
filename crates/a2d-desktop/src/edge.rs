@@ -9,7 +9,9 @@
 //!
 //! 1. click-through on: the window is inert; there is no zone, no cursor, no tint.
 //! 2. click-through off, pointer in a zone: a press resizes and does NOT drag.
-//! 3. click-through off, pointer elsewhere: a press drags the character.
+//! 3. click-through off, pointer on the character: a press drags it.
+//! 4. pointer elsewhere: on Windows the program behind gets the press; on other
+//!    platforms, and where the window is opaque, it drags the character.
 //!
 //! That is the left button; the middle one drags in a zone too.
 //!
@@ -22,7 +24,7 @@ use a2d_core::Rgba;
 pub const EDGE_LOGICAL: f64 = 8.0;
 /// Side of the square at each corner, in logical pixels. Corners win over edges.
 pub const CORNER_LOGICAL: f64 = 16.0;
-/// The faint fill shown while the pointer is over the window, premultiplied. The
+/// The faint fill shown while the window has the mouse, premultiplied. The
 /// colour is above the alpha on purpose: that adds light, so the fill shows on a
 /// mid-grey desktop too.
 pub const HOVER_TINT: Rgba = Rgba { r: 0.27, g: 0.27, b: 0.27, a: 0.12 };
@@ -155,8 +157,8 @@ pub fn point_in_rect(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) ->
     dx >= 0 && dy >= 0 && dx < i64::from(size.0) && dy < i64::from(size.1)
 }
 
-/// The clear colour for a frame: the faint tint while the pointer is over a
-/// visible, interactive window, otherwise fully transparent.
+/// The clear colour for a frame: the faint tint while the pointer is over a part of a
+/// visible window that takes the mouse, otherwise fully transparent.
 ///
 /// [`HOVER_TINT`] is premultiplied. A post-multiplied surface gets it too, at
 /// worst fainter; an opaque one gets no tint (it would be a solid grey rectangle).

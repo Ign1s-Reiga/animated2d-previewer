@@ -119,8 +119,23 @@ const AUTOSAVE: Duration = Duration::from_secs(5);
 /// window is minimized, or the picture of a paused character is `still` the
 /// right one. A hidden (scripted) run counts as visible; it draws straight from
 /// `about_to_wait`.
-fn idle_wake(minimized: bool, hidden: bool, still: bool, now: Instant) -> Option<Instant> {
-    (still || (minimized && !hidden)).then(|| now + IDLE_WAKE)
+///
+/// Where the mouse `passes` through, no event tells that the pointer has come to the
+/// character, so it is looked at more often.
+fn idle_wake(minimized: bool, hidden: bool, still: bool, passes: bool, now: Instant) -> Option<Instant> {
+    (still || (minimized && !hidden)).then(|| now + if passes && !minimized { STILL_STEP } else { IDLE_WAKE })
+}
+
+/// How long a window keeps the mouse after a turn of the wheel. A character that is
+/// scaled down shrinks away from the pointer, and the next turns would go to the
+/// program behind.
+const SCROLL_HOLD: Duration = Duration::from_millis(500);
+
+/// Whether the mouse passes through the window to what is behind it. `inside` says
+/// whether the pointer is over the window; while nobody knows, or the window is
+/// minimized, it stays as it `was`.
+fn passes_mouse(was: bool, inside: Option<bool>, see_through: bool, takes: impl FnOnce() -> bool) -> bool {
+    inside.map_or(was, |inside| inside && see_through && !takes())
 }
 
 /// The time between two steps of a character that is a still picture for now.
@@ -429,6 +444,9 @@ pub fn run_with(
         cursor: None,
         held_keys: ModifiersState::empty(),
         hovered: false,
+        passes: false,
+        unsynced: false,
+        scrolled: None,
         edge_cursor: None,
         resizing: false,
         resize_unsupported: false,
@@ -753,8 +771,16 @@ struct App {
     cursor: Option<Vec2>,
     /// Which of Shift, Ctrl, Alt and the Windows key are down.
     held_keys: ModifiersState,
-    /// Whether the pointer is over the window, for the hover tint.
+    /// Whether the pointer is over the window and the mouse is for it, for the hover
+    /// tint.
     hovered: bool,
+    /// Whether the pointer is over an empty part of the window, which leaves the mouse
+    /// to the program behind it.
+    passes: bool,
+    /// Whether the window could not be told the current state yet, being minimized.
+    unsynced: bool,
+    /// When the wheel was last turned over the window.
+    scrolled: Option<Instant>,
     /// The resize cursor currently set, so it is only changed on a transition.
     edge_cursor: Option<EdgeZone>,
     /// A native resize is in progress: no `CursorMoved` arrives meanwhile, so
@@ -1261,9 +1287,19 @@ impl App {
         self.active.as_ref().map(|active| &*active.window).or(lost)
     }
 
-    /// Applies the current state to the window.
-    fn sync_window(&self) {
+    /// Applies the current state to the window, once it is not minimized: winit takes
+    /// some minimized windows for ordinary ones, and giving those another style leaves
+    /// them tiny and out of reach.
+    fn sync_window(&mut self) {
         let Some(window) = self.window() else { return };
+        if window.is_minimized() == Some(true) {
+            self.unsynced = true;
+            return;
+        }
+        // The other way round, winit may still take it for minimized, and then does
+        // not change the style.
+        #[cfg(windows)]
+        window.set_minimized(false);
         window.set_window_level(if self.state.always_on_top() {
             WindowLevel::AlwaysOnTop
         } else {
@@ -1271,7 +1307,8 @@ impl App {
         });
         // Ignored where the platform cannot do it. The state still records the
         // user's choice, so it persists and can be turned back off.
-        let _ = window.set_cursor_hittest(!self.state.click_through());
+        let _ = window.set_cursor_hittest(!self.state.click_through() && !self.passes);
+        self.unsynced = false;
     }
 
     /// The pointer in physical pixels from the client area's origin, as fresh
@@ -1327,8 +1364,22 @@ impl App {
         }
     }
 
+    /// Whether the mouse is for the viewer where the pointer is: on the character as
+    /// last drawn, on the border, during a drag, and while the wheel is being turned.
+    fn takes_mouse(&self) -> bool {
+        let (Some(active), Some(cursor)) = (&self.active, self.window_cursor()) else { return true };
+        let viewport = self.viewport();
+        let camera = active.viewer.camera(viewport, self.state.scale(), self.state.offset(), self.state.flip_x());
+        self.state.is_dragging()
+            || self.resizing
+            || self.scrolled.is_some_and(|at| at.elapsed() < SCROLL_HOLD)
+            || self.zone_at_cursor().is_some()
+            || active.viewer.is_on_character(&camera, viewport, cursor)
+    }
+
     /// Whether the pointer is over the window, requesting a redraw when that
-    /// changes so the tint appears and disappears at once.
+    /// changes so the tint appears and disappears at once. Over an empty part of a
+    /// window that shows what is behind it, the mouse is left to that.
     ///
     /// On Windows the pointer is polled with `GetCursorPos` against the
     /// window's client rectangle, the same source follow-cursor uses. The
@@ -1338,17 +1389,27 @@ impl App {
     /// last `CursorMoved` / `CursorLeft` is all there is.
     fn update_hover(&mut self) {
         let Some(active) = &self.active else { return };
+        let minimized = active.window.is_minimized() == Some(true);
         let polled = match (global_cursor(), active.window.inner_position()) {
-            (Some(global), Ok(origin)) if active.window.is_minimized() != Some(true) => {
+            (Some(global), Ok(origin)) if !minimized => {
                 let size = active.window.inner_size();
                 Some(edge::point_in_rect(global, (origin.x, origin.y), (size.width, size.height)))
             }
             _ => None,
         };
-        let hovered = polled.unwrap_or(self.cursor.is_some());
+        // A window without a composition is opaque; see `open_composited`.
+        let see_through = active.composition.is_some() && !self.state.click_through();
+        let passes = passes_mouse(self.passes, polled, see_through, || self.takes_mouse());
+        if passes != self.passes || (self.unsynced && !minimized) {
+            self.passes = passes;
+            self.sync_window();
+        }
+        let hovered = polled.unwrap_or(self.cursor.is_some()) && !passes;
         if hovered != self.hovered {
             self.hovered = hovered;
-            active.window.request_redraw();
+            if let Some(active) = &self.active {
+                active.window.request_redraw();
+            }
         }
     }
 
@@ -1806,6 +1867,7 @@ impl ApplicationHandler<MenuFrame> for App {
                     // A pixel delta is a trackpad; 120 units is one notch.
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 120.0,
                 };
+                self.scrolled = Some(Instant::now());
                 if steps != 0.0 {
                     // 1.1 per notch: fine enough to tune, quick enough to use.
                     self.state.zoom_by(1.1f32.powf(steps));
@@ -1875,7 +1937,8 @@ impl ApplicationHandler<MenuFrame> for App {
         // instead, waking often enough for the tray, the exit deadline and the
         // restore; input wakes the loop at once.
         let paused = still && self.state.is_paused();
-        let wake = idle_wake(minimized && !self.switch.is_uploading(), self.hidden, paused, Instant::now());
+        let wake =
+            idle_wake(minimized && !self.switch.is_uploading(), self.hidden, paused, self.passes, Instant::now());
         if wake.is_some() || self.asleep {
             // Resetting the frame and present times, on the way out of the sleep
             // too, means the first frame afterwards sees a normal delta and no
@@ -1990,14 +2053,28 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_passes_only_through_an_empty_part_of_a_see_through_window() {
+        let never = || -> bool { panic!("asked without need") };
+        for was in [false, true] {
+            assert!(passes_mouse(was, Some(true), true, || false));
+            assert!(!passes_mouse(was, Some(true), true, || true), "on the character");
+            assert!(!passes_mouse(was, Some(true), false, never), "opaque, or click-through is on");
+            assert!(!passes_mouse(was, Some(false), true, never), "outside");
+            assert_eq!(passes_mouse(was, None, true, never), was, "minimized");
+        }
+    }
+
+    #[test]
     fn a_minimized_window_or_a_paused_picture_sleeps_and_anything_else_draws() {
         let now = Instant::now();
-        assert_eq!(idle_wake(true, false, false, now), Some(now + IDLE_WAKE));
-        assert_eq!(idle_wake(false, false, false, now), None);
-        assert_eq!(idle_wake(true, true, false, now), None);
-        assert_eq!(idle_wake(false, true, false, now), None);
+        assert_eq!(idle_wake(true, false, false, false, now), Some(now + IDLE_WAKE));
+        assert_eq!(idle_wake(true, false, false, true, now), Some(now + IDLE_WAKE));
+        assert_eq!(idle_wake(false, false, false, true, now), None);
+        assert_eq!(idle_wake(true, true, false, false, now), None);
+        assert_eq!(idle_wake(false, true, false, false, now), None);
         for hidden in [false, true] {
-            assert_eq!(idle_wake(false, hidden, true, now), Some(now + IDLE_WAKE));
+            assert_eq!(idle_wake(false, hidden, true, false, now), Some(now + IDLE_WAKE));
+            assert_eq!(idle_wake(false, hidden, true, true, now), Some(now + STILL_STEP));
         }
     }
 

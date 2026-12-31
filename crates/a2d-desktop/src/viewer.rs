@@ -631,6 +631,12 @@ impl Viewer {
         self.model.react(point, mix, paused)
     }
 
+    /// Whether `cursor` (physical pixels from the client origin) is on the character
+    /// as last drawn; see [`point_on_character`].
+    pub fn is_on_character(&self, camera: &Camera, viewport: Viewport, cursor: Vec2) -> bool {
+        cursor_to_model(camera, viewport, Some(cursor)).is_some_and(|point| point_on_character(&self.list, point))
+    }
+
     /// Restarts the active model's idle timer, so a variation does not fire
     /// right after the user chose an animation.
     pub fn reset_idle(&mut self) {
@@ -1944,6 +1950,26 @@ mod tests {
         show(&mut viewer, &mut next).unwrap();
         assert!(next.kept);
         show(&mut viewer, &mut next).unwrap();
+    }
+
+    #[test]
+    fn the_pointer_is_on_the_character_only_where_it_was_last_drawn() {
+        let Some(gpu) = headless() else { return };
+        let (model, log) = emotions();
+        let target = a2d_render::OffscreenTarget::new(&gpu, 100, 100).unwrap();
+        let viewport = Viewport::new(100, 100);
+        // A pixel is a unit here, and the character covers 10 by 10 of them from the middle on.
+        let camera = Camera::new(Vec2::ZERO, 1.0);
+        let mut viewer = Viewer::new(gpu, resting(model, &log, false, None, true)).unwrap();
+        let on = |viewer: &Viewer, x: f32, y: f32| viewer.is_on_character(&camera, viewport, Vec2::new(x, y));
+        assert!(!on(&viewer, 55.0, 45.0), "nothing drawn yet");
+        viewer.render(target.view(), target.format(), viewport, camera, false).unwrap();
+        assert!(on(&viewer, 55.0, 45.0));
+        assert!(!on(&viewer, 45.0, 45.0));
+        log.lock().unwrap().body = false;
+        assert!(on(&viewer, 55.0, 45.0), "still on the screen");
+        viewer.render(target.view(), target.format(), viewport, camera, false).unwrap();
+        assert!(!on(&viewer, 55.0, 45.0));
     }
 
     #[test]

@@ -47,7 +47,12 @@
 //! Resizing: within about 8 logical pixels of an edge (16 at a corner) the
 //! pointer becomes a resize cursor and a left press starts a native resize
 //! instead of moving the character; a faint tint shows the window's bounds
-//! while the pointer is over it. Click-through switches all of that off.
+//! while the pointer is over the character or an edge. Click-through switches all of
+//! that off.
+//!
+//! On Windows the mouse goes to the program behind the window wherever neither the
+//! character nor an edge is under the pointer, unless the window is opaque (see
+//! below). Transparent margins of the artwork count as the character.
 //!
 //! # Transparency on Windows
 //!
