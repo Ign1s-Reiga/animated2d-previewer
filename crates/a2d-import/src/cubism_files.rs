@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use a2d_core::ir::cubism::{
-    CubismIr, HitArea, HitPrecision, LookAxis, LookBlend, LookParameter, LookRig, Motion, MotionHandover, Parameter,
-    Physics,
+    CubismIr, CurveKey, HitArea, HitPrecision, LookAxis, LookBlend, LookParameter, LookRig, Motion, MotionCurve,
+    MotionHandover, Parameter, Physics,
 };
 use a2d_core::{Aabb, AnimatedModel, DecodeError, Degradation, Handover, LoadReport, Vec2};
 use a2d_cubism::model3::{Model3, MotionRef};
@@ -56,6 +56,17 @@ const LAST_HALF_SECOND: f32 = 0.52;
 /// The name of the motion that plays under the others, in lower case. 228 of 271
 /// real models have one.
 const SCENERY: &str = "effect";
+/// Seconds between two blinks, on average. This and the two below are the medians of
+/// the 610 blinks in the `idle` motions of 257 real models.
+const BLINK_EVERY: f32 = 4.0;
+/// A blink: the seconds from its start, and how far open the eye is there.
+const BLINK: [(f32, f32); 4] = [(0.0, 1.0), (0.15, 0.0), (0.2, 0.0), (0.4, 1.0)];
+/// How far each blink is off the beat, in beats, so that the gaps differ as theirs do.
+const OFF_BEAT: [f32; 4] = [-0.2, 0.15, -0.05, 0.2];
+/// The share of the canvas above which what an eye moves is no eye. The largest part
+/// a real one moves covers 3 %. In three of 271 real models a shutter over the whole
+/// picture counts as an eye; it covers 59 % or more.
+const NO_EYE: f32 = 0.1;
 
 /// What an import found.
 #[derive(Debug, Clone)]
@@ -290,6 +301,7 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     let ways = resting_ways(&model, physics.as_ref(), report);
     model.handovers = hand_backs(&model.motions, &marks, model.default_motion.as_deref(), ways, report);
     model.underlay = scenery(&mut model.motions, model.default_motion.as_deref(), &model.parameters, report);
+    blinks(&mut model, &eye_blink, physics.as_ref(), report);
 
     let file_name = model3.file_name().and_then(|n| n.to_str()).unwrap_or("model");
     let name = match file_name.len().checked_sub(MODEL3_SUFFIX.len()) {
@@ -592,8 +604,7 @@ fn resting_ways(model: &CubismIr, physics: Option<&Physics>, report: &mut LoadRe
         return Vec::new();
     }
     let mut posed = model.clone();
-    let simulated: BTreeSet<&str> =
-        physics.iter().flat_map(|p| &p.groups).flat_map(|g| &g.outputs).map(|o| o.destination.as_str()).collect();
+    let simulated = simulated(physics);
     for motion in &mut posed.motions {
         // Played once, a motion ends on its last values; the gap would lead them back to its first.
         motion.loop_gap = 0.0;
@@ -643,6 +654,11 @@ fn resting_ways(model: &CubismIr, physics: Option<&Physics>, report: &mut LoadRe
         ));
     }
     ways
+}
+
+/// The parameters that physics writes over whatever a motion says.
+fn simulated(physics: Option<&Physics>) -> BTreeSet<&str> {
+    physics.iter().flat_map(|p| &p.groups).flat_map(|g| &g.outputs).map(|o| o.destination.as_str()).collect()
 }
 
 /// What shows in a pose: for each drawable on the canvas, the root of the area it
@@ -777,6 +793,96 @@ fn scenery(
         at_rest.len()
     ));
     Some(name)
+}
+
+/// Adds blinks to the resting motions that hold the eyes open from start to end.
+///
+/// `eyes` is the model3's `EyeBlink` group: the parameters that a host may blink by
+/// itself. Most resting motions blink on their own and are left as they are, and so
+/// is one that moves any of these, or where shutting them shows nothing or changes
+/// more of the picture than an eye does.
+fn blinks(model: &mut CubismIr, eyes: &[String], physics: Option<&Physics>, report: &mut LoadReport) {
+    let simulated = simulated(physics);
+    let rest = resting_motion(&model.motions, model.default_motion.as_deref()).map(|m| &m.name);
+    let under = model.underlay.as_ref().and_then(|name| model.motions.iter().find(|m| m.name == *name));
+    // The open eyes and how far open they are; none when one of them moves.
+    let open = |motion: &Motion| -> Vec<(String, f32)> {
+        let held = eyes.iter().filter(|id| !simulated.contains(id.as_str())).map(|id| {
+            let mut curves = [Some(motion), under].into_iter().flatten().flat_map(|m| &m.curves);
+            let value = match curves.find(|c| c.target == *id) {
+                Some(curve) => constant(&curve.keys)?,
+                None => model.parameters.iter().find(|p| p.id == *id)?.default,
+            };
+            Some((id.clone(), value))
+        });
+        let held: Vec<_> = held.collect::<Option<_>>().unwrap_or_default();
+        held.into_iter().filter(|(_, value)| *value > 0.0).collect()
+    };
+    // Blinks as close as the artists' closest, in a loop of 2 seconds less its last frame; the end only bounds the work.
+    let long_enough = 1.95..=600.0;
+    let staring: Vec<(usize, Vec<(String, f32)>)> = (model.motions.iter().enumerate())
+        .filter(|(_, m)| (numbered_idle(m) || Some(&m.name) == rest) && long_enough.contains(&m.duration))
+        .map(|(index, m)| (index, open(m)))
+        .filter(|(_, eyes)| !eyes.is_empty())
+        .collect();
+    if staring.is_empty() {
+        return;
+    }
+
+    // Each of them twice, named by number: as it is, and with the eyes shut.
+    let mut posed = model.clone();
+    posed.motions.clear();
+    for (index, eyes) in &staring {
+        let mut shut = model.motions[*index].clone();
+        eyes.iter().for_each(|(id, _)| set_curve(&mut shut, id, vec![CurveKey::default()]));
+        for motion in [model.motions[*index].clone(), shut] {
+            posed.motions.push(Motion { name: posed.motions.len().to_string(), ..motion });
+        }
+    }
+    posed.motions.extend(under.cloned());
+    let mut player = GenericCubismModel::load(posed, "");
+    let canvas = player.bounds();
+    let most = (canvas.size().x * canvas.size().y * NO_EYE).sqrt();
+    let mut seen = |motion: usize| {
+        player.pose_at(&motion.to_string(), 0.0).map_or(Vec::new(), |()| in_sight(player.pose(), canvas))
+    };
+    let (mut blinking, all) = (0, staring.len());
+    for (place, (index, eyes)) in staring.into_iter().enumerate() {
+        let (open, shut) = (seen(2 * place), seen(2 * place + 1));
+        let changed = open.iter().zip(&shut).filter(|(a, b)| a != b).flat_map(|(a, b)| [a, b]).flatten();
+        let largest = changed.map(|(size, ..)| *size).fold(0.0, f32::max);
+        if largest > 0.0 && largest <= most {
+            let motion = &mut model.motions[index];
+            for (id, value) in eyes {
+                let keys = blink_keys(value, motion.duration);
+                set_curve(motion, &id, keys);
+            }
+            blinking += 1;
+        }
+    }
+    report.info(format!(
+        "{all} resting motion(s) hold the eyes open from start to end; {blinking} of them are given blinks of the \
+         parameters in the EyeBlink group, about every {BLINK_EVERY} seconds, though no file of the folder says when; in the \
+         others shutting them would show nothing, or change more than an eye"
+    ));
+}
+
+/// Keys that hold an eye at `open` and shut it for a moment about every [`BLINK_EVERY`] seconds.
+fn blink_keys(open: f32, duration: f32) -> Vec<CurveKey> {
+    let count = (duration / BLINK_EVERY).round().max(1.0);
+    let key = |time, value| CurveKey { time, value, ..Default::default() };
+    let mut keys = vec![key(0.0, open)];
+    for beat in 0..count as usize {
+        let start = (beat as f32 + 0.5 + OFF_BEAT[beat % OFF_BEAT.len()]) * duration / count;
+        keys.extend(BLINK.map(|(at, share)| key(start + at, open * share)));
+    }
+    keys
+}
+
+/// Drives a parameter by `keys` alone.
+fn set_curve(motion: &mut Motion, id: &str, keys: Vec<CurveKey>) {
+    motion.curves.retain(|c| c.target != id);
+    motion.curves.push(MotionCurve { target: id.to_string(), keys, ..Default::default() });
 }
 
 /// Says that motions go by file name, when a group name is more than that.
@@ -1599,6 +1705,128 @@ mod tests {
         assert_eq!(model.current_animation(), Some("idle"));
         model.update(std::time::Duration::from_secs(1)).expect("update");
         assert_eq!(model.parameter_value("ParamAngleX"), Some(5.0));
+    }
+
+    #[test]
+    fn a_resting_motion_that_holds_the_eyes_open_blinks() {
+        let still = |v: f32| (v, v);
+        let mut ir = a_mesh_per_parameter(&["P0", "P1"]);
+        // The third point of each mesh near the others, and a canvas that no mesh covers a tenth of.
+        ir.keyforms.positions.iter_mut().filter(|v| **v == 99.0).for_each(|v| *v = 0.0);
+        ir.canvas.size.0 = 2000.0;
+        ir.motions = vec![
+            motion("idle", &[still(0.0), still(0.8)]),
+            motion("idle1", &[still(0.8)]),
+            motion("idle2", &[still(0.0), (0.8, 0.7)]),
+            motion("idle3", &[still(0.0), still(0.0)]),
+            motion("touch", &[still(0.0), still(0.8)]),
+            Motion { duration: 1.9, ..motion("idle4", &[still(0.0), still(0.8)]) },
+            Motion { duration: 1e9, ..motion("idle5", &[still(0.0), still(0.8)]) },
+        ];
+        let blinked_with = |mut ir: CubismIr, eyes: &[&str], physics: Option<&Physics>| {
+            let (before, mut report) = (ir.motions.clone(), LoadReport::new());
+            blinks(&mut ir, &eyes.iter().map(|e| e.to_string()).collect::<Vec<_>>(), physics, &mut report);
+            let changed: Vec<String> =
+                before.iter().zip(&ir.motions).filter(|(a, b)| a != b).map(|(a, _)| a.name.clone()).collect();
+            assert!(report.to_string().contains(&format!("; {} of them are given blinks", changed.len())), "{report}");
+            (changed, ir)
+        };
+        let blinked = |ir: CubismIr, eyes: &[&str]| blinked_with(ir, eyes, None);
+        // Not one that moves them, holds them shut, is no resting motion, or is too short or too long.
+        let (changed, done) = blinked(ir.clone(), &["P1"]);
+        assert_eq!(changed, ["idle"]);
+        let curve = |ir: &CubismIr, i: usize, id: &str| {
+            ir.motions[i].curves.iter().find(|c| c.target == id).expect("a curve").keys.clone()
+        };
+        assert_eq!(curve(&done, 0, "P1"), blink_keys(0.8, 2.0));
+        assert_eq!(curve(&done, 0, "P0"), curve(&ir, 0, "P0"));
+        // One eye without a curve rests at its default, here shut, or where the scenery has it.
+        let (changed, done) = blinked(ir.clone(), &["P0", "P1"]);
+        assert_eq!(changed, ["idle", "idle1"]);
+        assert_eq!(curve(&done, 0, "P0"), curve(&ir, 0, "P0"));
+        let mut open = ir.clone();
+        open.parameters[1].default = 0.5;
+        let (changed, done) = blinked(open.clone(), &["P1"]);
+        assert_eq!((changed, curve(&done, 1, "P1")), (vec!["idle".into(), "idle1".into()], blink_keys(0.5, 2.0)));
+        open.motions.push(motion("effect", &[still(0.0), (0.0, 1.0)]));
+        open.underlay = Some("effect".into());
+        assert_eq!(blinked(open, &["P1"]).0, ["idle"]);
+
+        // What only the scenery holds open shows by its curve, not at the default.
+        let mut held = ir.clone();
+        held.motions = vec![motion("idle", &[still(0.0)]), motion("effect", &[still(0.0), still(0.8)])];
+        held.underlay = Some("effect".into());
+        assert_eq!(blinked(held, &["P1"]).0, ["idle"]);
+        // The one it rests in, whatever its name.
+        let mut stand = ir.clone();
+        stand.motions[4].name = "stand".into();
+        stand.default_motion = Some("stand".into());
+        assert_eq!(blinked(stand, &["P1"]).0, ["idle", "stand"]);
+        // Physics would write over it.
+        let outputs = vec![PhysicsOutput { destination: "P0".into(), ..Default::default() }];
+        let swayed = Physics { groups: vec![PhysicsGroup { outputs, ..Default::default() }], ..Default::default() };
+        assert_eq!(blinked_with(ir.clone(), &["P0", "P1"], Some(&swayed)).0, ["idle"]);
+
+        // Not where it would shut more than an eye, on a canvas the mesh covers much of, or nothing in sight.
+        let near = Canvas { size: (100.0, 80.0), ..ir.canvas };
+        assert_eq!(blinked(CubismIr { canvas: near, ..ir.clone() }, &["P1"]).0, Vec::<String>::new());
+        let hidden = vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(blinked(CubismIr { drawable_keyform_opacities: hidden, ..ir }, &["P1"]).0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn blinks_are_whole_and_a_few_seconds_apart_across_the_loop_too() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let expected = [(0.0, 0.8), (0.6, 0.8), (0.75, 0.0), (0.8, 0.0), (1.0, 0.8)];
+        let keys = blink_keys(0.8, 2.0);
+        assert!(keys.iter().zip(expected).all(|(k, e)| near(k.time, e.0) && k.value == e.1 && !k.stepped), "{keys:?}");
+        assert_eq!(keys.len(), expected.len());
+        for duration in [2.0, 3.0, 5.9, 6.0, 13.8, 30.0, 600.0] {
+            let keys = blink_keys(0.8, duration);
+            assert!(keys.windows(2).all(|k| k[0].time < k[1].time), "{duration}");
+            assert!(keys[0].time == 0.0 && keys[keys.len() - 1].time < duration, "{duration}");
+            assert_eq!((keys[0].value, keys[keys.len() - 1].value), (0.8, 0.8));
+            let shut: Vec<f32> = keys.iter().filter(|k| k.value == 0.0).map(|k| k.time).step_by(2).collect();
+            let next = shut[1..].iter().copied().chain([shut[0] + duration]);
+            for gap in shut.iter().zip(next).map(|(a, b)| b - a) {
+                assert!((1.7..6.5).contains(&gap), "{duration}: {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_blinks_what_its_eye_blink_group_names() {
+        let folder = Folder::complete("blink");
+        // A canvas a hundred times as wide as the built one, which the mesh covers a quarter of.
+        let mut moc = Builder::new().build();
+        let scale = moc.windows(4).position(|b| b == 3792.0f32.to_le_bytes()).expect("pixels per unit");
+        moc[scale..scale + 4].copy_from_slice(&37.92f32.to_le_bytes());
+        folder.write("m.moc3", moc);
+        folder.write(
+            "idle.motion3.json",
+            r#"{"Version":3,"Meta":{"Duration":4},"Curves":[
+                {"Target":"Parameter","Id":"ParamAngleX","Segments":[0,10,0,4,10]}]}"#,
+        );
+        folder.write(
+            "hero.model3.json",
+            r#"{"Version":3,"FileReferences":{"Moc":"m.moc3","Motions":{"":[{"File":"idle.motion3.json"}]}},
+                "Groups":[{"Name":"EyeBlink","Ids":["ParamAngleX"]}]}"#,
+        );
+        let (found, report) = folder.import();
+        assert!(report.contains("1 resting motion(s) hold the eyes open from start to end; 1 of them"), "{report}");
+        let mut model = GenericCubismModel::load(found.package.model.as_cubism().expect("cubism").clone(), "hero");
+        let mut after = |ms| {
+            model.update(std::time::Duration::from_millis(ms)).expect("update");
+            model.parameter_value("ParamAngleX")
+        };
+        assert_eq!([after(1000), after(375), after(500)], [Some(10.0), Some(0.0), Some(10.0)]);
+
+        // Scenery that moves the same parameter takes the held curve's place, and then nothing holds it.
+        folder.write("effect.motion3.json", MOTION);
+        let model3 = std::fs::read_to_string(folder.0.join("hero.model3.json")).expect("the model3");
+        folder.write("hero.model3.json", model3.replace("[{\"File\"", r#"[{"File":"effect.motion3.json"},{"File""#));
+        let (_, report) = folder.import();
+        assert!(report.contains("taken for the model's scenery") && !report.contains("hold the eyes"), "{report}");
     }
 
     #[test]

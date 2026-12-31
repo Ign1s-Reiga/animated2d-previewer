@@ -220,7 +220,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
             // It states targets, not a blink; without motions nothing else could move the eyes.
             "EyeBlink" if !motions.is_empty() => {
                 report.info(format!(
-                    "the EyeBlink group names {} parameter(s) a host may blink by itself; none is",
+                    "the EyeBlink group names {} parameter(s) a host may blink by itself",
                     group.ids.len()
                 ));
                 continue;

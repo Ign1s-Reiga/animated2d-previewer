@@ -1526,16 +1526,28 @@ names.
   models `effect` is nearly a whole motion of its own. Which of the two the source
   application lets win there is not known. Packages made before format 20 must be
   imported again.
-- **Eye blink of a loose folder: the motions' own.** The `EyeBlink` group of a
-  `model3.json` names parameters, for two uses: a host may blink them by itself,
-  and a motion's `EyeBlink` curve scales them. No blink is added here. The group
-  states targets and no blink, so nothing in the file is dropped, and a model
-  with motions reports it as information; one without stays a problem, since
-  nothing else could move its eyes. In practice the motions carry the blinks: of
-  270 real models with such a group, 257 have an idle motion that moves at least
-  one of its parameters, and the idle motions of the other 13 key them all still.
-  Whether the source application blinked those 13 is not known. Packages keep
-  the report of their import, so older ones must be imported again.
+- **Eye blink of a loose folder: the motions' own, and one for those without.** The
+  `EyeBlink` group of a `model3.json` names parameters, for two uses: a host may
+  blink them by itself, and a motion's `EyeBlink` curve scales them. In practice
+  the motions carry the blinks: of 270 real models with such a group, 257 have an
+  `idle` that moves at least one of its parameters. Many resting
+  motions do not: 236 in 59 models hold them all still, and open, from start to end.
+  A character resting in one stares.
+  The import gives such a motion blinks, also the model's default one under another
+  name. Their shape and rhythm are the medians of the 610 blinks in the 257 `idle`
+  motions: shutting for 0.15 seconds, shut for 0.05, opening for 0.2, about one in 4
+  seconds, and one in each pass of a motion that lasts under 6. The file states
+  targets and no blink, so that much is our own choice; whether the source
+  application blinks these motions is not known. 166 motions in 48 models get them,
+  11 of them `idle`; in four of the 166 something else shuts the eyes now and then too.
+  Left alone are motions under 2 seconds or over 10 minutes, eyes that physics moves,
+  and those where shutting the eyes, at the motion's start, shows nothing (51; the
+  eyes are not in sight at seven later moments either) or changes a part that
+  covers more than a tenth of the canvas (19): in three models one of the parameters
+  is a shutter over the whole picture, 59 % or more, where a real eye's largest part
+  covers 3 % at most. Motions that are played once are left as they are. A model
+  without motions still reports the group as a problem, since nothing moves its
+  eyes. Older packages must be imported again.
 - **Eye curves of `motion3.json` motions.** A `Model`/`EyeBlink` curve is a
   factor for the parameters of the group `EyeBlink`: one the motion also keys
   gets the two curves multiplied, and then the mouth curve added if it is in the

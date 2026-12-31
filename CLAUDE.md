@@ -95,6 +95,9 @@ without the section, and it is reported where the motions suggest a repeat the s
 ignored" rule is read as "the maximum is the minimum", which rests on one real scene, while the key still shapes the
 way there, which the artwork of 33 real models needs. Neither was compared with the official runtime.
 A loose folder's inferred look-at rig also tilts the head (format 18; import again to get it).
+A loose folder's resting motion (`idle`, `idle1`, ...) that holds the eyes open from start to end is given blinks at import
+(import again to get it): the parameters are those of the model's `EyeBlink` group, which a host may blink by itself; when
+and how fast is the median of 610 blinks in 257 real `idle` motions, not a rule of the source application.
 Where a loose folder has several resting motions (`idle`, `idle1`, ...), its touch motions are taken to lead from the
 one they open most like to the one they close most like (format 19; import again to get it, also
 where the package was made before 2026-12-31). A click then plays
