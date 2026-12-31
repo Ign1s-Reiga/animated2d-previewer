@@ -24,7 +24,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId, WindowLevel};
 
 use crate::config::{
-    absolute_path, has_manifest, is_dead_entry, Config, Place, CONFIG_VERSION, MAX_WINDOW, MIN_WINDOW,
+    absolute_path, has_manifest, is_dead_entry, Config, Place, CONFIG_VERSION, HEIGHTS, MAX_WINDOW, MIN_WINDOW,
 };
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
@@ -1355,6 +1355,31 @@ impl App {
         }
     }
 
+    /// Gives the window a share of its screen's height. The character fills the
+    /// window, so this is its size too, and it works with click-through on.
+    fn select_height(&self, index: usize) {
+        // A minimized window has no size to go by.
+        let Some(window) = self.window().filter(|_| self.window_place().is_some()) else { return };
+        let (Some(percent), Some(screen)) = (HEIGHTS.get(index), window.current_monitor()) else { return };
+        let (at, scale) = (window.outer_position(), window.scale_factor());
+        let room = at.as_ref().map_or(0, |at| at.y - screen.position().y);
+        let limits = (f64::from(MIN_WINDOW) * scale, f64::from(MAX_WINDOW) * scale);
+        let ((width, height), (x, y)) =
+            edge::standing(window.inner_size().into(), screen.size().height * percent / 100, room, limits);
+        let size = PhysicalSize::new(width, height);
+        // Windows rescales a window that a step leaves mostly on a neighbouring
+        // screen with another scale factor. Near its goal it stays on one screen.
+        for _ in 0..4 {
+            let _ = window.request_inner_size(size);
+            if let Ok(at) = at {
+                window.set_outer_position(PhysicalPosition::new(at.x + x, at.y + y));
+            }
+            if window.inner_size() == size {
+                break;
+            }
+        }
+    }
+
     fn handle_command(&mut self, command: TrayCommand, event_loop: &ActiveEventLoop) {
         match command {
             TrayCommand::Quit => {
@@ -1391,6 +1416,7 @@ impl App {
                 self.state.toggle_flip();
             }
             TrayCommand::SelectSpeed(index) => self.state.select_speed(index),
+            TrayCommand::SelectHeight(index) => self.select_height(index),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
             TrayCommand::NextModel => {
