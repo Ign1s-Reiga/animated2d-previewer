@@ -52,7 +52,7 @@
 //!
 //! On Windows the mouse goes to the program behind the window wherever neither the
 //! character nor an edge is under the pointer, unless the window is opaque (see
-//! below). Transparent margins of the artwork count as the character.
+//! below).
 //!
 //! # Transparency on Windows
 //!
