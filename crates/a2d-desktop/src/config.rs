@@ -6,6 +6,7 @@
 //! on load and a malformed file degrades to defaults with a report rather than
 //! stopping the viewer from opening.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use a2d_core::{DecodeError, LoadReport};
@@ -105,7 +106,7 @@ pub struct ModelConfig {
     /// Mirrors the character horizontally.
     #[serde(default)]
     pub flip_x: bool,
-    /// Where a viewer that closed on it last stood. `None` until one has, which
+    /// Where the viewer that last showed it stood. `None` until one has, which
     /// opens it where the last window was ([`WindowConfig`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
@@ -399,7 +400,15 @@ impl Config {
         // The pid keeps two processes saving at once from sharing a temp file.
         temp.push(format!(".{}.tmp", std::process::id()));
         let temp = PathBuf::from(temp);
-        std::fs::write(&temp, json).map_err(|e| DecodeError::io(temp.display().to_string(), e))?;
+        std::fs::File::create(&temp)
+            .and_then(|mut file| {
+                file.write_all(json.as_bytes())?;
+                // On the disk before it takes the old one's place, in case of a
+                // power cut. Some network drives refuse; the save goes on there.
+                let _ = file.sync_all();
+                Ok(())
+            })
+            .map_err(|e| DecodeError::io(temp.display().to_string(), e))?;
         std::fs::rename(&temp, path).map_err(|e| {
             let _ = std::fs::remove_file(&temp);
             DecodeError::io(path.display().to_string(), e)
@@ -428,8 +437,8 @@ impl Config {
     /// into: another viewer may have saved since `self` was loaded. `self` where
     /// there is no usable file.
     // shortcut: nothing locks the file, so what one viewer saves between
-    // another's read and write, at its start or its end, is lost; lock it if
-    // that is ever seen.
+    // another's read and write is lost, and quitting does not write it again;
+    // lock it if that is ever seen.
     pub(crate) fn reload(&self) -> (Config, LoadReport) {
         match config_path() {
             Some(path) => Config::load_or(&path, self.clone()),

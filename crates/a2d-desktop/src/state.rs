@@ -106,8 +106,12 @@ pub struct ViewerState {
     half_rate: bool,
     speed: f32,
     drag: Option<Drag>,
+    /// Where the active model's window last stood before this one showed it.
     place: Option<Place>,
-    /// The config this was built from, to tell what has changed since.
+    /// Where this window stands. `None` while that is not known.
+    window: Option<Place>,
+    /// The config this was built from, with what this run has saved since, to
+    /// tell what has changed.
     start: Config,
     /// Set whenever something changed that the config should remember.
     dirty: bool,
@@ -133,6 +137,7 @@ impl Default for ViewerState {
             speed: 1.0,
             drag: None,
             place: None,
+            window: None,
             start: Config::default(),
             dirty: false,
         }
@@ -272,7 +277,18 @@ impl ViewerState {
         })
     }
 
-    /// Folds what changed since this was built into a config for saving, which
+    /// Hands this to `write` if there is something new to save, or `always`.
+    /// Unless that fails, only later changes are new from here on, also one back
+    /// to what was set before.
+    pub fn save(&mut self, always: bool, write: impl FnOnce(&ViewerState) -> bool) {
+        let mut own = self.start.clone();
+        self.write_into(&mut own);
+        if (always || own != self.start) && write(self) {
+            self.start = own;
+        }
+    }
+
+    /// Folds what changed since the last save into a config for saving, which
     /// may hold what another viewer saved in the meantime.
     ///
     /// A reopenable model the config lacks is added, changed or not. Entries for
@@ -307,10 +323,17 @@ impl ViewerState {
                 keep(&mut saved.scale, before.scale, scale);
                 keep(&mut saved.offset, before.offset, offset);
                 keep(&mut saved.flip_x, before.flip_x, flip_x);
-                keep(&mut saved.place, before.place, place);
+                // The window's place, saved while this model was on show, is
+                // taken back, but not one that another viewer saved since.
+                if i != self.active && saved.place == before.place {
+                    saved.place = place;
+                }
             }
-            if i == self.active && !self.stand_in {
-                active = at;
+            if i == self.active {
+                saved.place = self.window.or(saved.place);
+                if !self.stand_in {
+                    active = at;
+                }
             }
         }
         config.active = active;
@@ -432,8 +455,8 @@ impl ViewerState {
 
     /// Records where the window stands, for the active model. Asked for only
     /// before saving, so passing through a model leaves its place alone.
-    pub fn set_place(&mut self, place: Place) {
-        self.place = Some(place);
+    pub fn set_window(&mut self, place: Option<Place>) {
+        self.window = place;
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -1381,7 +1404,7 @@ mod tests {
         assert_eq!(s.place(), Some(at(1)));
         next_model(&mut s);
         assert_eq!(s.place(), None, "the hero's place is not the villain's");
-        s.set_place(at(2));
+        s.set_window(Some(at(2)));
         s.write_into(&mut config);
         let places = |config: &Config| config.models.iter().map(|m| m.place).collect::<Vec<_>>();
         assert_eq!(places(&config), [Some(at(1)), Some(at(2))]);
@@ -1451,6 +1474,60 @@ mod tests {
             };
             assert_eq!(file, expected);
         }
+    }
+
+    #[test]
+    fn saving_more_than_once_writes_each_change_once_and_also_a_change_back() {
+        let at = |x| Place { position: Some((x, 0)), size: (300, 400) };
+        let villain = ModelConfig { place: Some(at(9)), ..ModelConfig::new("villain.a2dpack") };
+        let mut file = Config { models: vec![ModelConfig::new("hero.a2dpack"), villain], ..Default::default() };
+        let mut s = ViewerState::from_config(&file, state().models);
+        let save = |s: &mut ViewerState, place, file: &mut Config| {
+            s.set_window(place);
+            let mut written = false;
+            s.save(false, |s| {
+                s.write_into(file);
+                written = true;
+                true
+            });
+            written
+        };
+        assert!(save(&mut s, Some(at(1)), &mut file), "the window came up");
+        assert!(!save(&mut s, Some(at(1)), &mut file), "nothing changed");
+        assert!(!save(&mut s, None, &mut file), "minimized");
+        assert_eq!(file.models[0].place, Some(at(1)));
+
+        s.toggle_click_through();
+        s.save(false, |_| false);
+        assert!(save(&mut s, Some(at(1)), &mut file), "the last try failed");
+        assert!(file.window.click_through);
+        s.toggle_click_through();
+        // Another viewer changed the hero, which this one leaves alone.
+        file.models[0].scale = 2.5;
+        assert!(save(&mut s, Some(at(1)), &mut file));
+        assert!(!file.window.click_through, "changed back");
+        assert_eq!(file.models[0].scale, 2.5);
+
+        // The villain's place is this window's only while it is on show.
+        next_model(&mut s);
+        assert!(save(&mut s, Some(at(1)), &mut file));
+        assert_eq!((file.active, file.models[1].place), (1, Some(at(1))));
+        next_model(&mut s);
+        assert!(save(&mut s, Some(at(1)), &mut file));
+        assert_eq!((file.active, file.models[1].place), (0, Some(at(9))));
+
+        // Two viewers with the same character: what the other one saved stays
+        // when this one goes on to the next, and closing always counts.
+        file.models[0].place = Some(at(5));
+        next_model(&mut s);
+        assert!(save(&mut s, Some(at(1)), &mut file));
+        assert_eq!(file.models[0].place, Some(at(5)));
+        file.models[1].place = Some(at(6));
+        s.save(true, |s| {
+            s.write_into(&mut file);
+            true
+        });
+        assert_eq!(file.models[1].place, Some(at(1)));
     }
 
     #[test]
