@@ -12,8 +12,8 @@ use a2d_render::{RenderError, TextureUpload};
 use crate::state::{ModelEntry, ViewerState};
 use crate::viewer::{keep, take_kept, LoadedModel, Viewer, ViewerError};
 
-/// The host's opener: of packages, which it marks [`LoadedModel::reopenable`],
-/// and of whatever else it can make a model of. It runs on a thread that may
+/// The host's opener: of packages and of whatever else it can make a model of,
+/// all of which it marks [`LoadedModel::reopenable`]. It runs on a thread that may
 /// outlive the viewer, so it cannot borrow anything.
 pub type OpenPackage = fn(&Path, &mut LoadReport) -> Result<LoadedModel, ViewerError>;
 
@@ -36,7 +36,7 @@ struct Incoming {
 /// The way from picking a character to seeing it.
 pub(crate) struct Switch {
     open: OpenPackage,
-    /// Models held in memory and not on show; see [`LoadedModel`]'s `kept`.
+    /// Models held in memory and not on show; those that cannot be read again.
     kept: Vec<LoadedModel>,
     reader: Reader,
     /// The characters to show, by index: the first, or where that one cannot be
@@ -217,19 +217,16 @@ mod tests {
     use a2d_render::{GpuContext, Rgba8Image};
     use a2d_runtime::GenericSpineModel;
 
-    use crate::viewer::mark_kept;
     use crate::Config;
 
     use super::*;
 
-    /// Opens everything but "broken" and "panics", and notes the name. "folder"
-    /// is no package.
+    /// Opens everything but "broken" and "panics", and notes the name.
     fn open(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
         report.note(format!("read {}", path.display()));
         match path.file_name().and_then(|name| name.to_str()) {
             Some("broken") => Err(ViewerError::NotOpened(path.into())),
             Some("panics") => panic!("on purpose"),
-            Some("folder") => Ok(built(path)),
             _ => Ok(built(path).reopenable()),
         }
     }
@@ -259,7 +256,6 @@ mod tests {
         let mut reader = Reader::default();
         let (model, report) = wait_for(&mut reader, "a", open);
         assert!(model.unwrap().entry().reopenable);
-        assert!(!wait_for(&mut reader, "folder", open).0.unwrap().entry().reopenable, "only the opener knows");
         assert_eq!(report.warnings()[0].to_string(), "read a");
         let (model, report) = wait_for(&mut reader, "broken", open);
         assert!(matches!(model, Err(ViewerError::NotOpened(_))));
@@ -337,7 +333,6 @@ mod tests {
                     }
                 })
                 .collect();
-            mark_kept(&mut models, names.len());
             let state = ViewerState::from_config(&Config::default(), models.iter().map(LoadedModel::entry).collect());
             let viewer = Viewer::new(gpu, models.remove(0)).unwrap();
             let mut kept = Vec::new();

@@ -41,8 +41,10 @@ pub enum ViewerError {
 /// One package, decoded and ready to play.
 pub struct LoadedModel {
     pub package_path: PathBuf,
-    /// Whether `package_path` is a package, which the config may remember.
-    reopenable: bool,
+    /// Whether the host's opener makes the same model of `package_path`, which
+    /// the config may then remember. Any other (its importer was named by the
+    /// user, say) stays in memory with its pixels.
+    pub(crate) reopenable: bool,
     /// Any runtime family, behind the shared interface (spec §5). The viewer
     /// deliberately cannot name a concrete model type: knowing which family it
     /// is showing is exactly what it must not need.
@@ -58,7 +60,7 @@ pub struct LoadedModel {
     /// is not what anyone wants, so the frame is taken from the opening
     /// animation and then held, and movement happens *within* it.
     framing: Aabb,
-    /// Texture pages, ready for the GPU. Unless `kept`, a model gives up the
+    /// Texture pages, ready for the GPU. One that is `reopenable` gives up the
     /// pixels once they are uploaded.
     pages: Vec<PreparedPage>,
     /// Where each page shows anything. `None` for one without an image.
@@ -75,10 +77,6 @@ pub struct LoadedModel {
     /// reaction or a variation would break it, so a click and the idle timer
     /// then do nothing.
     cyclic_pick: bool,
-    /// The host may not be able to open it again (its importer was named by the
-    /// user, say) and others were listed at the start, so it is kept with its
-    /// pixels.
-    pub(crate) kept: bool,
 }
 
 /// The seed for the reaction choice and the idle timer: the name's hash mixed
@@ -240,8 +238,8 @@ impl LoadedModel {
         let idle = IdleDirector::from_animations(model.animations(), model.default_animation(), rng.next_u64());
         let mut model = model;
         let framing = frame_of(model.as_mut());
-        // Not remembered unless the caller says it read a package (see
-        // `reopenable`): it may have built this from a raw bundle.
+        // Not remembered unless the caller says so (see `reopenable`): it may
+        // have built this from more than the path.
         LoadedModel {
             package_path: absolute_path(path),
             model,
@@ -256,12 +254,11 @@ impl LoadedModel {
             last_reaction: None,
             cyclic_pick: false,
             reopenable: false,
-            kept: false,
         }
     }
 
-    /// Marks a model as read from a package on disk, so that the config may
-    /// remember it.
+    /// Marks a model as one that the host's opener makes of its path alone, so
+    /// that the config may remember it.
     pub fn reopenable(mut self) -> LoadedModel {
         self.reopenable = true;
         self
@@ -463,9 +460,9 @@ impl LoadedModel {
         Ok(self.idle.update(dt.as_secs_f32(), self.follow.standing.as_deref(), self.follow.home.as_deref()))
     }
 
-    /// Gives up the pixels of the pages once they are uploaded, unless `kept`.
+    /// Gives up the pixels of the pages once they are uploaded, if it can be read again.
     fn release_pixels(&mut self) {
-        if !self.kept {
+        if self.reopenable {
             self.pages.iter_mut().for_each(PreparedPage::release);
         }
     }
@@ -480,17 +477,9 @@ impl LoadedModel {
     }
 }
 
-/// Marks which of the caller's `models` stay in memory when another is shown,
-/// given how many characters are `listed`.
-pub(crate) fn mark_kept(models: &mut [LoadedModel], listed: usize) {
-    for model in models {
-        model.kept = !model.reopenable && listed > 1;
-    }
-}
-
-/// Holds on to a model that is not on show, if it was marked.
+/// Holds on to a model that is not on show, if it cannot be read again.
 pub(crate) fn keep(kept: &mut Vec<LoadedModel>, model: LoadedModel) {
-    if model.kept {
+    if !model.reopenable {
         kept.push(model);
     }
 }
@@ -558,7 +547,7 @@ impl Viewer {
     }
 
     /// Shows `model`, whose pages `upload` holds, in place of the one on show,
-    /// which `model` is afterwards. Unless that is `kept` it has no pixels left,
+    /// which `model` is afterwards. One that is `reopenable` has no pixels left,
     /// and is read again to be shown again. On an error nothing changes.
     pub fn show(&mut self, model: &mut LoadedModel, upload: TextureUpload) -> Result<(), ViewerError> {
         self.renderer.textures_mut().finish_upload(&self.gpu, upload)?;
@@ -1868,16 +1857,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_model_that_cannot_be_reopened_is_kept_and_only_beside_another() {
-        let built = || loaded(scripted(vec![info("idle", None)]).0);
-        for (listed, expected) in [(1, [false, false]), (2, [true, false])] {
-            let mut models = [built(), built().reopenable()];
-            mark_kept(&mut models, listed);
-            assert_eq!(models.map(|m| m.kept), expected, "{listed} listed");
-        }
-    }
-
-    #[test]
     fn a_held_model_is_taken_and_any_other_is_opened() {
         let built = || loaded(scripted(vec![info("idle", None)]).0);
         let path = built().package_path;
@@ -1942,19 +1921,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_kept_model_holds_its_pixels_after_upload() {
+    fn only_a_model_that_cannot_be_read_again_holds_its_pixels_after_upload() {
         let Some(gpu) = headless() else { return };
         let mut kept = paged(&[2]);
-        kept.kept = true;
-        let mut viewer = Viewer::new(gpu, paged(&[2])).unwrap();
+        let mut viewer = Viewer::new(gpu, paged(&[2]).reopenable()).unwrap();
         show(&mut viewer, &mut kept).unwrap();
         assert_eq!(viewer.active().missing_pages().len(), 1);
         let mut first = kept;
         assert!(show(&mut viewer, &mut first).is_err(), "its pixels are gone");
         // The kept one still has them after another takes its place.
-        let mut next = paged(&[2]);
+        let mut next = paged(&[2]).reopenable();
         show(&mut viewer, &mut next).unwrap();
-        assert!(next.kept);
+        assert!(!next.reopenable);
         show(&mut viewer, &mut next).unwrap();
     }
 

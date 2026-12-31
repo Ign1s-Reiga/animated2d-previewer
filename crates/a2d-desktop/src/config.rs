@@ -106,7 +106,8 @@ pub struct Place {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelConfig {
-    /// Path to the `.a2dpack` directory.
+    /// Path to the `.a2dpack` directory, or to whatever else the host opened (a
+    /// model's folder, a Unity bundle).
     pub package: PathBuf,
     /// Animation to start on. `None` uses the package's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,7 +263,7 @@ impl Config {
         }
         self.active = active.and_then(|a| self.models.iter().position(|m| m.package == a)).unwrap_or(0);
         report.note(format!(
-            "forgot {} remembered model(s) that no longer exist or are not packages: {}",
+            "forgot {} remembered model(s) that no longer exist: {}",
             forgotten.len(),
             forgotten.join(", ")
         ));
@@ -496,20 +497,16 @@ pub fn has_manifest(dir: &Path) -> bool {
     dir.join("manifest.json").is_file()
 }
 
-/// Whether a remembered entry is *definitely* never coming back as a package.
+/// Whether a remembered entry is *definitely* never coming back.
 ///
 /// Deliberately conservative, because a wrong "dead" deletes the user's
-/// per-model settings. True only for an absolute path that is
-///
-/// - a regular file (a raw bundle remembered by an older build),
-/// - missing while its parent directory exists and is not empty (deleted; an
-///   empty parent may be the mount point of a volume that is not mounted),
-/// - a directory with no `manifest.json`.
+/// per-model settings. True only for an absolute path that is missing while its
+/// parent directory exists and is not empty (deleted; an empty parent may be the
+/// mount point of a volume that is not mounted).
 ///
 /// Relative paths (they depend on the start directory), unreachable roots
-/// (an unmounted drive, a network share), permission errors, and packages
-/// whose manifest merely fails to parse are all left alone: the load warning
-/// is the right outcome for those.
+/// (an unmounted drive, a network share), permission errors, and what is there
+/// but cannot be read are all left alone: opening it says what is wrong.
 pub fn is_dead_entry(path: &Path) -> bool {
     use std::io::ErrorKind::NotFound;
 
@@ -517,8 +514,6 @@ pub fn is_dead_entry(path: &Path) -> bool {
         return false;
     }
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => true,
-        Ok(meta) if meta.is_dir() => matches!(path.join("manifest.json").try_exists(), Ok(false)),
         Ok(_) => false,
         // Deleted, as opposed to on a volume that is not mounted: the parent
         // must exist *and hold something*. An unmounted volume can leave its
@@ -624,7 +619,7 @@ mod tests {
         assert_eq!(config.active_model().unwrap().package, PathBuf::from("villain.a2dpack"));
         assert_eq!(report.len(), 1, "{report}");
         let text = report.to_string();
-        assert!(text.contains("forgot 2 remembered model(s) that no longer exist or are not packages"), "{text}");
+        assert!(text.contains("forgot 2 remembered model(s) that no longer exist"), "{text}");
         assert!(text.contains("also-gone.a2dpack") && text.contains("gone.a2dpack"), "{text}");
     }
 
@@ -643,7 +638,8 @@ mod tests {
     fn only_definitely_dead_entries_are_forgotten() {
         let dir = absolute_path(&scratch("dead"));
         let file = dir.join("bundle.bin");
-        let bare = dir.join("bare.a2dpack");
+        let bare = dir.join("folder");
+        let deleted = dir.join("deleted.a2dpack");
         let spine = dir.join("spine.a2dpack");
         let cubism = dir.join("cubism.a2dpack");
         let corrupt = dir.join("corrupt.a2dpack");
@@ -655,21 +651,21 @@ mod tests {
         std::fs::write(cubism.join("manifest.json"), manifest_of(a2d_pack::ModelType::Cubism)).unwrap();
         std::fs::write(corrupt.join("manifest.json"), "{ not valid, but present }").unwrap();
 
-        assert!(is_dead_entry(&file), "a regular file is not a package");
-        assert!(is_dead_entry(&bare), "a directory without a manifest is not a package");
-        assert!(is_dead_entry(&dir.join("deleted.a2dpack")), "missing under an existing parent is deleted");
+        assert!(!is_dead_entry(&file), "the host opens a Unity bundle");
+        assert!(!is_dead_entry(&bare), "the host opens a model's folder");
+        assert!(is_dead_entry(&deleted), "missing under an existing parent is deleted");
         assert!(!is_dead_entry(&cubism), "the host opens every model type");
         assert!(!is_dead_entry(&spine));
         assert!(!is_dead_entry(&corrupt), "a corrupt manifest is a real problem to warn about");
 
         let mut config = Config::default();
-        for p in [&file, &bare, &spine, &cubism, &corrupt] {
+        for p in [&file, &deleted, &bare, &spine, &cubism, &corrupt] {
             config.add_or_select(p);
         }
         let mut report = LoadReport::new();
         assert!(config.forget_dead_models(is_dead_entry, &mut report));
         let kept: Vec<_> = config.models.iter().map(|m| m.package.clone()).collect();
-        assert_eq!(kept, vec![spine, cubism, corrupt]);
+        assert_eq!(kept, vec![file, bare, spine, cubism, corrupt]);
         assert_eq!(report.len(), 1, "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }
