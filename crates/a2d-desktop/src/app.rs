@@ -712,6 +712,26 @@ fn global_cursor() -> Option<(i32, i32)> {
     None
 }
 
+/// `at`, or a place beside it if a window of `size` would hide another viewer there, or
+/// be hidden by one. A place that is `remembered` is left only for one that stands on
+/// that very spot.
+#[cfg(windows)]
+fn free_place(event_loop: &ActiveEventLoop, at: (i32, i32), size: winit::dpi::Size, remembered: bool) -> (i32, i32) {
+    let others = crate::composition::other_viewers();
+    if remembered && !others.iter().any(|other| other.0 == at) {
+        return at;
+    }
+    let on = |screen: &winit::monitor::MonitorHandle| {
+        let size: (u32, u32) = size.to_physical::<u32>(screen.scale_factor()).into();
+        let screen = (screen.position().into(), screen.size().into());
+        let middle = (at.0.saturating_add(size.0 as i32 / 2), at.1.saturating_add(size.1 as i32 / 2));
+        (edge::overlap((at, size), screen), edge::point_in_rect(middle, screen.0, screen.1), size)
+    };
+    let screen = event_loop.available_monitors().filter(|screen| on(screen).0).max_by_key(|screen| on(screen).1);
+    let area = screen.and_then(|screen| Some((on(&screen).2, crate::composition::work_area(&screen)?)));
+    area.map_or(at, |(size, area)| edge::beside((at, size), area, &others))
+}
+
 fn resize_direction(zone: EdgeZone) -> ResizeDirection {
     match zone {
         EdgeZone::North => ResizeDirection::North,
@@ -902,6 +922,9 @@ impl App {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
+            // One that is not seen is in nobody's way.
+            let class = if self.hidden { "Animated2D hidden viewer" } else { crate::composition::WINDOW_CLASS };
+            let attributes = attributes.with_class_name(class);
             attributes.with_no_redirection_bitmap(no_redirection_bitmap)
         };
         #[cfg(not(windows))]
@@ -919,7 +942,18 @@ impl App {
                     edge::overlap((*at, size.into()), (screen.position().into(), screen.size().into()))
                 })
         };
-        if let Some((x, y)) = position.filter(shows) {
+        let position = position.filter(shows);
+        // Characters without a place of their own would open on top of each other: all
+        // where the last window was, or where the system puts them, a little apart.
+        #[cfg(windows)]
+        let position = if self.hidden {
+            position
+        } else {
+            let remembered = own.is_some() && position.is_some();
+            let placed = || window.outer_position().ok().map(Into::into);
+            position.or_else(placed).map(|at| free_place(event_loop, at, inner_size, remembered))
+        };
+        if let Some((x, y)) = position {
             window.set_outer_position(PhysicalPosition::new(x, y));
             // The window was created on the primary monitor; moving it to one
             // with another scale factor makes Windows rescale it. A physical
