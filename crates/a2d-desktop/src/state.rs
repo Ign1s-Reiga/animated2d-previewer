@@ -6,8 +6,8 @@
 //! window — which on a headless machine is the difference between tested and
 //! not.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use a2d_core::Vec2;
 
@@ -85,6 +85,9 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewerState {
     models: Vec<ModelEntry>,
+    /// Those taken off the list, by index. They stay in `models`, so that every
+    /// index held elsewhere remains right.
+    removed: BTreeSet<usize>,
     active: usize,
     /// The model the config had active did not load, so another stands in for
     /// it until the user picks one.
@@ -119,6 +122,7 @@ impl Default for ViewerState {
     fn default() -> Self {
         ViewerState {
             models: Vec::new(),
+            removed: BTreeSet::new(),
             active: 0,
             stand_in: false,
             settings: BTreeMap::new(),
@@ -210,6 +214,7 @@ impl ViewerState {
     /// The index of a model in the list, which it joins at the end if it is new.
     pub(crate) fn list(&mut self, entry: ModelEntry) -> usize {
         if let Some(listed) = self.models.iter().position(|m| m.package == entry.package) {
+            self.removed.remove(&listed);
             return listed;
         }
         let index = self.models.len();
@@ -218,6 +223,20 @@ impl ViewerState {
         }
         self.models.push(entry);
         index
+    }
+
+    /// Takes a model off the list and forgets its settings. The active one stays.
+    pub(crate) fn remove_model(&mut self, index: usize) -> bool {
+        if index == self.active || index >= self.models.len() {
+            return false;
+        }
+        self.settings.remove(&index);
+        self.removed.insert(index)
+    }
+
+    /// Whether a model is still on the list.
+    pub(crate) fn is_listed(&self, index: usize) -> bool {
+        index < self.models.len() && !self.removed.contains(&index)
     }
 
     /// Replaces the active model's entry once it has been opened, which is when
@@ -287,7 +306,8 @@ impl ViewerState {
     /// Folds what changed since the last save into a config for saving, which
     /// may hold what another viewer saved in the meantime.
     ///
-    /// A reopenable model the config lacks is added, changed or not. Entries for
+    /// A reopenable model the config lacks is added, changed or not, but one that
+    /// another viewer took off the list only if it is on show here. Entries for
     /// models that did not load are left as they are. `config.active` moves only
     /// when the active model can be remembered and is not standing in for one
     /// that did not load, which may be back next time.
@@ -298,21 +318,31 @@ impl ViewerState {
         keep(&mut window.follow_cursor, start.follow_cursor, self.follow_cursor);
         keep(&mut window.half_rate, start.half_rate, self.half_rate);
         keep(&mut window.speed, start.speed, self.speed);
+        let saved_before = |package: &Path| self.start.models.iter().find(|m| m.package == package);
+        for model in self.removed.iter().filter_map(|i| self.models.get(*i)) {
+            if saved_before(&model.package).is_some() && !config.removed.contains(&model.package) {
+                config.forget_models(|package| package == model.package);
+                config.removed.push(model.package.clone());
+            }
+        }
         let mut active = config.active;
         // The active model goes last: a package listed under two spellings is
         // loaded twice, and what the user just set must win.
-        for i in (0..self.models.len()).filter(|i| *i != self.active).chain([self.active]) {
+        for i in (0..self.models.len()).filter(|i| *i != self.active && self.is_listed(*i)).chain([self.active]) {
             let Some(model) = self.models.get(i).filter(|m| m.reopenable) else { continue };
             let entry = if i == self.active { self.snapshot() } else { self.settings.get(&i).cloned() };
             let entry = entry.unwrap_or_else(|| ModelConfig::new(&model.package));
+            let before = saved_before(&model.package);
+            if i != self.active && before.is_some() && config.removed.contains(&model.package) {
+                continue;
+            }
             let known = config.models.len();
             let at = config.add_or_select(&model.package);
             let saved = &mut config.models[at];
             if at == known {
                 *saved = entry;
             } else {
-                let before = self.start.models.iter().find(|m| m.package == model.package).cloned();
-                let before = before.unwrap_or_else(|| ModelConfig::new(&model.package));
+                let before = before.cloned().unwrap_or_else(|| ModelConfig::new(&model.package));
                 // By name, so that a field added later cannot be left out.
                 let ModelConfig { package: _, animation, scale, offset, flip_x, place } = entry;
                 keep(&mut saved.animation, before.animation, animation);
@@ -469,15 +499,17 @@ impl ViewerState {
             self.settings.insert(self.active, current);
         }
         self.active = index;
+        self.removed.remove(&index); // what is on show is on the list
         self.stand_in = false;
         self.apply_settings();
         true
     }
 
-    /// The models beside `index`, in the order the next-model key goes from there.
-    pub(crate) fn others(&self, index: usize) -> impl Iterator<Item = usize> + use<> {
+    /// The listed models beside `index`, in the order the next-model key goes from
+    /// there.
+    pub(crate) fn others(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         let count = self.models.len();
-        (1..count).map(move |step| (index + step) % count)
+        (1..count).map(move |step| (index + step) % count).filter(|other| self.is_listed(*other))
     }
 
     pub fn select_animation(&mut self, index: usize) -> bool {
@@ -694,6 +726,78 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_model_leaves_the_list_and_the_config_until_it_is_opened_again() {
+        let names = |config: &Config| config.models.iter().map(|m| m.display_name()).collect::<Vec<_>>().join(" ");
+        let models = || ["hero", "villain", "rival"].map(|name| entry(name, &["idle", "walk"])).to_vec();
+        let start = Config {
+            models: ["hero", "villain", "rival"].map(|name| settled(name, "walk", 2.0)).to_vec(),
+            active: 2,
+            ..Config::default()
+        };
+        let mut s = ViewerState::from_config(&start, models());
+        assert!(!s.remove_model(2), "it is on show");
+        assert!(!s.remove_model(3), "there is none");
+        assert!(s.remove_model(0));
+        assert!(!s.remove_model(0));
+        assert_eq!((s.others(2).collect::<Vec<_>>(), s.active_index()), (vec![1], 2));
+
+        let mut file = start.clone();
+        s.save(false, |s| {
+            s.write_into(&mut file);
+            true
+        });
+        assert_eq!((names(&file), file.active), ("villain rival".to_string(), 1));
+        assert_eq!(file.removed, [PathBuf::from("hero.a2dpack")]);
+        assert_eq!(Config::from_json(&file.to_json().unwrap()).unwrap().0.removed, file.removed);
+        s.save(false, |_| unreachable!("nothing is new"));
+
+        // Another viewer had it on show and wrote it back: that is for good.
+        file.add_or_select(Path::new("hero.a2dpack"));
+        s.toggle_flip();
+        s.write_into(&mut file);
+        assert_eq!((names(&file), file.removed.len()), ("villain rival hero".to_string(), 0));
+
+        // Dropped on the window, then shown.
+        assert_eq!(s.list(entry("hero", &[])), 0);
+        assert!(s.is_listed(0));
+        s.remove_model(0);
+        assert!(s.select_model(0) && s.is_listed(0));
+        assert_eq!(s.scale(), 1.0, "its settings are gone");
+        s.write_into(&mut file);
+        assert_eq!((names(&file), file.active), ("villain rival hero".to_string(), 2));
+    }
+
+    #[test]
+    fn a_model_another_viewer_removed_comes_back_only_if_it_is_on_show_here() {
+        let start = Config {
+            models: ["hero", "villain", "rival"].map(|name| settled(name, "walk", 2.0)).to_vec(),
+            ..Config::default()
+        };
+        let models = || ["hero", "villain", "rival", "new"].map(|name| entry(name, &["idle", "walk"])).to_vec();
+        let mut other = ViewerState::from_config(&start, models()[..3].to_vec());
+        other.select_model(1);
+        other.remove_model(0);
+        other.remove_model(2);
+        let mut file = start.clone();
+        other.write_into(&mut file);
+        assert_eq!(file.models.len(), 1);
+        let lost = Config { models: file.models.clone(), ..Config::default() };
+
+        let left = |mut file: Config, show: usize| {
+            let mut s = ViewerState::from_config(&start, models());
+            s.select_model(show);
+            s.write_into(&mut file);
+            file.models.iter().map(|m| m.display_name()).collect::<Vec<_>>().join(" ")
+        };
+        let mut twice = file.clone();
+        other.write_into(&mut twice);
+        assert_eq!(twice, file, "removed in two viewers");
+        assert_eq!(left(file.clone(), 0), "villain new hero");
+        assert_eq!(left(file, 1), "villain new");
+        assert_eq!(left(lost, 1), "villain hero rival new", "nobody removed those");
+    }
+
+    #[test]
     fn a_model_that_failed_says_so_until_it_is_on_show() {
         let mut s = state();
         s.set_failed(1, true);
@@ -709,7 +813,8 @@ mod tests {
 
     /// What the next-model key does when the model opens.
     fn next_model(s: &mut ViewerState) -> bool {
-        s.others(s.active_index()).next().is_some_and(|index| s.select_model(index))
+        let next = s.others(s.active_index()).next();
+        next.is_some_and(|index| s.select_model(index))
     }
 
     fn state() -> ViewerState {

@@ -57,6 +57,11 @@ impl Switch {
         self.wanted = indexes.into_iter().collect();
     }
 
+    /// Does not show this one after all.
+    pub fn no_longer_want(&mut self, index: usize) {
+        self.wanted.retain(|wanted| *wanted != index);
+    }
+
     /// The character on its way, by index.
     pub fn wanted(&self) -> Option<usize> {
         self.wanted.front().copied()
@@ -392,6 +397,12 @@ mod tests {
         assert_eq!(bench.result(), Step::Failed(1));
         assert_eq!((bench.step(), bench.switch.wanted()), (None, None));
         assert_eq!(bench.shown(), (3, "d".into()));
+
+        // One taken off the list meanwhile is not shown in place of it.
+        bench.switch.want([1, 0]);
+        bench.switch.no_longer_want(0);
+        assert_eq!(bench.result(), Step::Failed(1));
+        assert_eq!((bench.step(), bench.switch.wanted()), (None, None));
     }
 
     #[test]
