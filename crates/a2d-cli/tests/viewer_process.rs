@@ -248,7 +248,7 @@ fn packages_of_both_families_are_remembered_and_reopened() {
 }
 
 #[test]
-fn a_folder_that_is_no_package_opens_but_is_not_remembered() {
+fn a_folder_that_is_no_package_is_remembered_and_reopened() {
     let (dir, package, config_dir) = prepare("folder");
     let Some(_) = run_or_skip(&package, &config_dir) else { return };
     std::fs::remove_file(dir.path().join("hero.png")).expect("the page should go");
@@ -259,8 +259,34 @@ fn a_folder_that_is_no_package_opens_but_is_not_remembered() {
     assert!(!stdout.contains("recorded at import"), "{stdout}");
     let (config, _) = Config::load_from(&config_dir.join("config.json"));
     let remembered: Vec<_> = config.models.iter().map(|m| &m.package).collect();
-    assert_eq!(remembered, [&package]);
-    assert_eq!(config.active_model().map(|m| &m.package), Some(&package), "the one to reopen");
+    let folder = dir.path().to_path_buf();
+    assert_eq!(remembered, [&package, &folder]);
+    assert_eq!(config.active_model().map(|m| &m.package), Some(&folder), "the one to reopen");
+
+    // With nothing named it is imported once more; then a package is opened beside it.
+    for named in [None, Some(package.as_path())] {
+        let Some(stdout) = run_or_skip_with(named, &config_dir, true) else { return };
+        assert!(presented_frames(&stdout) > 0, "{stdout}");
+        assert_eq!(stdout.matches("missing texture page").count(), named.is_none() as usize, "{stdout}");
+        assert!(!stdout.contains("forgot") && !stdout.contains("could not be"), "{stdout}");
+        let (after, _) = Config::load_from(&config_dir.join("config.json"));
+        assert_eq!(after.models.iter().map(|m| &m.package).collect::<Vec<_>>(), remembered);
+        assert_eq!(after.active_model().map(|m| m.package.as_path()), Some(named.unwrap_or(&folder)));
+    }
+
+    // The next start would not know the importer that was asked for here.
+    let chosen = dir.path().join("chosen");
+    let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let output = Command::new(env!("CARGO_BIN_EXE_animated2d"))
+        .args(["preview", "--game", "generic", "--hidden", "--exit-after", DRAW_FOR])
+        .arg(&folder)
+        .env(CONFIG_DIR_ENV, &chosen)
+        .output()
+        .expect("the animated2d binary should be runnable");
+    drop(guard);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (config, _) = Config::load_from(&chosen.join("config.json"));
+    assert_eq!(config.models, []);
 
     let output = run_viewer(Some(&dir.path().join("config")), &config_dir, true);
     let stderr = String::from_utf8_lossy(&output.stderr);

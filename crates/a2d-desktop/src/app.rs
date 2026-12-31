@@ -32,7 +32,7 @@ use crate::pacing::{FrameClock, PacingStats};
 use crate::state::{Action, ModelEntry, ViewerState};
 use crate::switch::{OpenPackage, Step, Switch};
 use crate::tray::{self, Tray, TrayCommand};
-use crate::viewer::{mark_kept, take_or_open, LoadedModel, Viewer, ViewerError};
+use crate::viewer::{take_or_open, LoadedModel, Viewer, ViewerError};
 
 /// Crossfade applied when the user switches animation by hand.
 const MANUAL_MIX: Duration = Duration::from_millis(150);
@@ -226,8 +226,7 @@ pub fn has_own_console_window() -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
     /// Packages to list. The first is the one shown and has to load; whatever
-    /// else has a readable manifest joins the model list, and is opened when
-    /// picked.
+    /// else is there joins the model list, and is opened when picked.
     /// Empty, with nothing preloaded, reopens the model that was last active.
     pub packages: Vec<PathBuf>,
     /// Quit automatically after this long.
@@ -252,6 +251,11 @@ pub struct RunOptions {
     /// The arguments that make this program show a package, up to its path.
     /// The tray's "Open in new window" starts the program again with them.
     pub relaunch: Vec<String>,
+}
+
+/// What a character is called that has no manifest, or has not been read yet.
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
 /// The command that shows `package` in a viewer of its own.
@@ -311,7 +315,8 @@ impl RunSummary {
 
 /// Runs the viewer until the user quits.
 ///
-/// Only the model on show is loaded. The others are listed from their manifests.
+/// Only the model on show is loaded. The others are listed by the name in their
+/// manifest, or else by their file name.
 ///
 /// The config supplies the remembered window placement and selection. The
 /// decoders and importers sit above this crate in the dependency order (spec
@@ -361,11 +366,12 @@ pub fn run_with(
     for path in paths {
         match Manifest::read_from(&path) {
             Ok(manifest) => entries.push(ModelEntry::unopened(path, manifest.display_name, true)),
+            // A model's folder, say, which `open` reads all the same, or tells what is wrong with it.
+            Err(_) if path.exists() => entries.push(ModelEntry::unopened(path.clone(), file_name(&path), true)),
             Err(e) => report.note(format!("{} could not be loaded: {e}", path.display())),
         }
     }
     let mut kept = preloaded;
-    mark_kept(&mut kept, entries.len());
 
     let shown = loop {
         // Another character in its place would pass for the one asked for.
@@ -1117,7 +1123,7 @@ impl App {
             // no second surface or composition as long as it has the first.
             let Active { surface, composition, window, viewer, .. } = active;
             drop((surface, composition));
-            let model = Some(viewer.into_model()).filter(|model| model.kept);
+            let model = Some(viewer.into_model()).filter(|model| !model.reopenable);
             self.lost = Some(Lost { window, composited, software, model });
             // Every device was lost soon after it was opened.
             if now.saturating_duration_since(next.since) >= PATIENCE {
@@ -1642,7 +1648,7 @@ impl App {
         let path = absolute_path(path);
         let name = match Manifest::read_from(&path) {
             Ok(manifest) => manifest.display_name,
-            Err(_) => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+            Err(_) => file_name(&path),
         };
         let index = self.state.list(ModelEntry::unopened(path, name, false));
         self.switch.want([index]);

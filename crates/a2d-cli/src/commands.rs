@@ -562,11 +562,20 @@ fn seed_report(recorded: &[String], report: &mut LoadReport, from_disk: bool) {
 /// The most files a folder may hold to be imported by the viewer.
 const MOST_FILES: usize = 2000;
 
+fn is_crowded(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|files| files.take(MOST_FILES + 1).count() > MOST_FILES)
+}
+
+/// Whether [`open_character`] makes the same model of `input` as was made of it
+/// with `game`, so that the next start can.
+fn reopens(input: &Path, game: Option<Importer>) -> bool {
+    game.is_none() && !is_crowded(input)
+}
+
 /// Opens a character for the viewer, whichever family it is of: a package, or
 /// anything else `import` takes, which is imported in memory.
 fn open_character(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, ViewerError> {
-    let is_package = is_package(path);
-    let package = if is_package {
+    let package = if is_package(path) {
         let package = Package::read_from(path)?;
         seed_report(&package.manifest.recorded_at_import(), report, true);
         package
@@ -575,7 +584,7 @@ fn open_character(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, V
         // that takes minutes, and the viewer can open nothing else meanwhile.
         // shortcut: this counts files and not bytes; tell a file's kind by its
         // first bytes in the importer if folders of large files get dropped.
-        if std::fs::read_dir(path).is_ok_and(|files| files.take(MOST_FILES + 1).count() > MOST_FILES) {
+        if is_crowded(path) {
             let message = format!("{} holds over {MOST_FILES} files; choose one of the character's", path.display());
             return Err(DecodeError::UnsupportedFormat(message).into());
         }
@@ -587,7 +596,7 @@ fn open_character(path: &Path, report: &mut LoadReport) -> Result<LoadedModel, V
         a2d_pack::ModelType::Spine => LoadedModel::from_package(path, &package, report)?,
         a2d_pack::ModelType::Cubism => cubism_loaded(path, &package, report)?.0,
     };
-    Ok(if is_package { model.reopenable() } else { model })
+    Ok(model.reopenable())
 }
 
 /// Turns a Cubism package into a viewer-ready model with its texture pages, and
@@ -644,17 +653,13 @@ fn preview_cubism(
     frames_dir: Option<&Path>,
     flags: ViewerFlags,
 ) -> Result<(), CliError> {
-    let from_disk = is_package(path);
-    seed_report(&package.manifest.recorded_at_import(), &mut report, from_disk);
+    seed_report(&package.manifest.recorded_at_import(), &mut report, is_package(path));
     if let Some(dir) = frames_dir {
         return render_cubism_frames(out, path, &package, dir, report);
     }
-    let (mut loaded, summary) = cubism_loaded(path, &package, &mut report)?;
+    let (loaded, summary) = cubism_loaded(path, &package, &mut report)?;
     drop(package); // Its files would stay in memory for as long as the window is open.
     write!(out, "{summary}")?;
-    if from_disk {
-        loaded = loaded.reopenable();
-    }
     run_viewer(out, Some(path), vec![loaded], report, flags)
 }
 
@@ -890,6 +895,8 @@ fn run_viewer(
     }
     writeln!(out)?;
 
+    let reopens = input.is_some_and(|input| reopens(input, flags.game));
+    let preloaded = preloaded.into_iter().map(|model| if reopens { model.reopenable() } else { model }).collect();
     let options = run_options(input, flags);
     let result = a2d_desktop::run_with(options, preloaded, open_character, &mut report);
     if input.is_none() && report.is_empty() && matches!(result, Err(ViewerError::NoModels)) {
@@ -1617,7 +1624,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_no_package_opens_with_its_import_notes_and_is_not_to_be_remembered() {
+    fn what_is_no_package_opens_with_its_import_notes_and_may_be_remembered() {
         let dir = std::env::temp_dir().join(format!("a2d-dropped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1627,7 +1634,7 @@ mod tests {
 
         let mut report = LoadReport::new();
         let loaded = open_character(&dir, &mut report).expect("opens");
-        assert!(!loaded.entry().reopenable);
+        assert!(loaded.entry().reopenable);
         assert!(report.to_string().contains("gone.physics3.json"), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1642,8 +1649,10 @@ mod tests {
         }
         let refusal = |path: &Path| open_character(path, &mut LoadReport::new()).unwrap_err().to_string();
         assert!(refusal(&dir).contains("holds over 2000 files"), "{}", refusal(&dir));
+        assert!(!reopens(&dir, None));
         std::fs::remove_file(dir.join("0")).unwrap();
         assert!(refusal(&dir).contains("no Spine skeleton found"), "{}", refusal(&dir));
+        assert!(reopens(&dir, None) && !reopens(&dir, Some(Importer::SpineBytes)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

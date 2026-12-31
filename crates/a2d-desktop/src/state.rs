@@ -26,12 +26,12 @@ pub struct ModelEntry {
     /// The animation the model opens on, when it names one. Selected on a
     /// fresh start and on a model switch; absent or unlisted means the first.
     pub default_animation: Option<String>,
-    /// Whether `package` is a package that opens, which the next start can list
-    /// again.
+    /// Whether the host can open `package` again from its path alone, so that the
+    /// next start can list it.
     ///
-    /// False for anything else the host made a model of (a raw bundle, say),
-    /// which has no manifest to list it by, and until it has been opened for
-    /// what was dropped on the window.
+    /// False for a model the host made with more than that (an importer the user
+    /// chose, say), and until it has been opened for what was dropped on the
+    /// window.
     pub reopenable: bool,
     /// Whether the last try to open it, or a window opened for it, failed.
     pub failed: bool,
