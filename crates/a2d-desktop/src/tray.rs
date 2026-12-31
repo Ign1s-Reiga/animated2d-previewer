@@ -8,7 +8,7 @@
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::config::SPEEDS;
+use crate::config::{HEIGHTS, SPEEDS};
 use crate::state::{ModelEntry, ViewerState};
 
 /// Why the tray could not be created.
@@ -44,6 +44,8 @@ pub enum TrayCommand {
     ToggleFlip,
     /// An index into [`SPEEDS`].
     SelectSpeed(usize),
+    /// An index into [`HEIGHTS`].
+    SelectHeight(usize),
     NextAnimation,
     SelectAnimation(usize),
     NextModel,
@@ -91,6 +93,9 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
     if let Some(rest) = id.strip_prefix("speed:") {
         return rest.parse().ok().map(TrayCommand::SelectSpeed);
     }
+    if let Some(rest) = id.strip_prefix("height:") {
+        return rest.parse().ok().map(TrayCommand::SelectHeight);
+    }
     None
 }
 
@@ -108,6 +113,10 @@ pub fn animation_id(index: usize) -> String {
 
 fn speed_id(index: usize) -> String {
     format!("speed:{index}")
+}
+
+fn height_id(index: usize) -> String {
+    format!("height:{index}")
 }
 
 /// Which of [`SPEEDS`] is in use. A config edited by hand may hold another.
@@ -199,6 +208,11 @@ impl Tray {
             speeds.push(item);
         }
         menu.append(&speed_menu)?;
+        let size_menu = Submenu::new("Size", true);
+        for (i, height) in HEIGHTS.iter().enumerate() {
+            size_menu.append(&MenuItem::with_id(height_id(i), format!("{height}% of screen height"), true, None))?;
+        }
+        menu.append(&size_menu)?;
         menu.append(&always_on_top)?;
         menu.append(&click_through)?;
         let follow_cursor = CheckMenuItem::with_id(ID_FOLLOW, "Follow cursor", true, state.follow_cursor(), None);
@@ -374,6 +388,7 @@ mod tests {
             assert_eq!(command_for(&open_id(i)), Some(TrayCommand::OpenModel(i)));
             assert_eq!(command_for(&animation_id(i)), Some(TrayCommand::SelectAnimation(i)));
             assert_eq!(command_for(&speed_id(i)), Some(TrayCommand::SelectSpeed(i)));
+            assert_eq!(command_for(&height_id(i)), Some(TrayCommand::SelectHeight(i)));
         }
     }
 

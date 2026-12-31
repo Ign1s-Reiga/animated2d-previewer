@@ -121,6 +121,18 @@ pub fn max_physical_size(max_logical: u32, min_logical: u32, scale_factor: f64, 
     wanted.min(max_texture).max(min)
 }
 
+/// The size of a window made `height` tall in its own proportions, and how far it
+/// has to move for the character to stay standing where it is: the middle of the
+/// lower edge keeps its place, unless there is not enough `room` above the window
+/// for it to grow into. No side gets shorter or longer than `limits`.
+pub fn standing(size: (u32, u32), height: u32, room: i32, limits: (f64, f64)) -> ((u32, u32), (i32, i32)) {
+    let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+    let factor = (f64::from(height) / h).max(limits.0 / w.min(h)).min(limits.1 / w.max(h));
+    let (width, height) = ((w * factor).round() as u32, (h * factor).round() as u32);
+    let up = (height as i32 - size.1 as i32).min(room.max(0));
+    ((width, height), ((size.0 as i32 - width as i32) / 2, -up))
+}
+
 /// Whether `point` lies inside the rectangle at `origin` of `size`, all in
 /// physical screen pixels. Right and bottom edges are exclusive.
 pub fn point_in_rect(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) -> bool {
@@ -146,6 +158,24 @@ pub fn clear_color(hovered: bool, click_through: bool, hidden: bool, alpha: wgpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_height_keeps_the_proportions_and_the_middle_of_the_lower_edge() {
+        for (size, height, room, expected) in [
+            ((400, 600), 300, 500, ((200, 300), (100, 300))),
+            ((400, 600), 900, 500, ((600, 900), (-100, -300))),
+            ((400, 600), 600, 500, ((400, 600), (0, 0))),
+            // As far up as the screen goes, and not at all from above its top.
+            ((400, 600), 900, 200, ((600, 900), (-100, -200))),
+            ((400, 600), 900, -50, ((600, 900), (-100, 0))),
+            ((400, 600), 300, -50, ((200, 300), (100, 300))),
+            // The shorter and the longer side stop at the limits, in proportion.
+            ((300, 600), 100, 500, ((64, 128), (118, 472))),
+            ((2000, 100), 1000, 5000, ((8000, 400), (-3000, -300))),
+        ] {
+            assert_eq!(standing(size, height, room, (64.0, 8000.0)), expected, "{size:?} to {height}, {room} above");
+        }
+    }
 
     #[test]
     fn rectangles_overlap_when_they_share_a_pixel() {

@@ -27,6 +27,9 @@ pub const MAX_WINDOW: u32 = 8192;
 /// The playback speeds the tray offers, slowest first.
 pub const SPEEDS: [f32; 6] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
 
+/// The window heights the tray offers, in percent of the screen's.
+pub const HEIGHTS: [u32; 6] = [20, 30, 40, 60, 80, 100];
+
 /// How the window itself should be set up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
