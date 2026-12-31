@@ -305,15 +305,24 @@ fn runtime_applies(timeline: &Timeline) -> bool {
     }
 }
 
-/// Unsupported timeline types, and timelines aimed at something that does
-/// not exist.
+/// Unsupported timeline types, timelines aimed at something that does not
+/// exist, and lengths and key times that cannot be one, which only damaged data
+/// has. Key times out of order are left alone: a few real exports hold some.
 ///
 /// An animation with no timelines is not reported: rigs do carry empty
 /// animations (a "stop" that keys nothing), and nothing about one was dropped
 /// or approximated.
 fn check_timelines(ir: &SpineIr, report: &mut LoadReport) {
     for animation in &ir.animations {
+        let (name, length) = (&animation.name, animation.duration);
+        if !(length.is_finite() && length >= 0.0) {
+            report.note(format!("animation {name:?} has a length of {length}"));
+        }
         for timeline in &animation.timelines {
+            if let Some(time) = timeline.times().into_iter().find(|t| !t.is_finite()) {
+                let kind = timeline.type_name();
+                report.note(format!("animation {name:?} has a key time of {time} in a timeline of type {kind}"));
+            }
             if !runtime_applies(timeline) {
                 report.warn(Degradation::UnsupportedTimeline {
                     animation: animation.name.clone(),
@@ -960,6 +969,32 @@ mod tests {
             } else {
                 assert_eq!(text, "Loaded cleanly.");
             }
+        }
+    }
+
+    #[test]
+    fn times_that_only_damaged_data_has_are_reported() {
+        let clean = run(&healthy(), &page_file());
+        for (duration, reported) in [(f32::NAN, true), (f32::INFINITY, true), (-1.0, true), (0.0, false)] {
+            let mut ir = healthy();
+            ir.animations[0].duration = duration;
+            let text = run(&ir, &page_file());
+            assert_eq!(text.contains(&format!("animation \"idle\" has a length of {duration}")), reported, "{text}");
+            assert_eq!(text == clean, !reported, "{text}");
+        }
+        for (times, reported) in [
+            (vec![f32::NAN], true),
+            (vec![0.0, f32::NAN, 1.0], true),
+            (vec![0.0, f32::INFINITY], true),
+            (vec![2.0, 1.0, 6.0, 1.0], false),
+        ] {
+            let mut ir = healthy();
+            let keys = times.iter().map(|&time| ScalarKey { time, value: 1.0, interp: Interpolation::Linear });
+            ir.animations[0].timelines.push(Timeline::SlotAlpha { slot: SlotId(0), keys: keys.collect() });
+            let text = run(&ir, &page_file());
+            assert_eq!(text.contains("animation \"idle\" has a key time of"), reported, "{text}");
+            assert_eq!(text.contains("in a timeline of type slot alpha"), reported, "{text}");
+            assert_eq!(text == clean, !reported, "{text}");
         }
     }
 
