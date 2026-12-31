@@ -42,6 +42,9 @@ pub enum EdgeZone {
     SouthWest,
 }
 
+/// A position and a size.
+type Rect = ((i32, i32), (u32, u32));
+
 /// The zone under `cursor`, or `None` for the interior, a pointer outside the
 /// window, an inert window, or any non-finite or degenerate input.
 ///
@@ -135,6 +138,43 @@ pub fn standing(size: (u32, u32), height: u32, room: i32, limits: (f64, f64)) ->
     ((width, height), ((size.0 as i32 - width as i32) / 2, -up))
 }
 
+/// Where a window that would open at `window` goes instead if it shares more than half
+/// the width of one of the `others` at any height, or if one shares that much of its
+/// own: to the side, where it shares the least, and of such places to the nearest. Only
+/// the middle of a window counts, no wider than it is high: that is where the character
+/// stands, and that much stays within `area`. All are positions and sizes in physical
+/// pixels.
+pub fn beside(window: Rect, area: Rect, others: &[Rect]) -> (i32, i32) {
+    let middle = |((x, _), (width, height)): Rect| {
+        let wide = width.min(height);
+        (i64::from(x) + i64::from((width - wide) / 2), i64::from(wide))
+    };
+    let shared =
+        |from: i64, len: i64, other: i64, other_len: i64| (from + len).min(other + other_len) - from.max(other);
+    let ((x, y), (_, height)) = window;
+    let (start, wide) = middle(window);
+    // In thousandths of the narrower one.
+    let covered = |start: i64| {
+        let level = others.iter().filter(|(at, size)| shared(y.into(), height.into(), at.1.into(), size.1.into()) > 0);
+        level
+            .map(|other| {
+                let (at, len) = middle(*other);
+                shared(start, wide, at, len).max(0) * 1000 / len.min(wide).max(1)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let half = (wide / 2).max(1);
+    if covered(start) <= 500 {
+        return (x, y);
+    }
+    let (left, right) = (i64::from(area.0 .0), i64::from(area.0 .0) + i64::from(area.1 .0) - wide);
+    let steps = i64::from(area.1 .0) / half + 1;
+    let places = (-steps..=steps).map(|step| start + step * half).chain([left, right]);
+    let best = places.filter(|at| (left..=right).contains(at)).min_by_key(|at| (covered(*at), at.abs_diff(start)));
+    (best.and_then(|best| i32::try_from(i64::from(x) + best - start).ok()).unwrap_or(x), y)
+}
+
 /// How far a window at `at` has to move for `frame` to stand at `spot` of `area`, a
 /// position and a size, all in physical pixels. The frame is the left, top, right
 /// and bottom of what counts in the window, from the window's corner. The spot is
@@ -175,6 +215,41 @@ pub fn clear_color(hovered: bool, click_through: bool, hidden: bool, alpha: wgpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_window_opens_beside_the_others() {
+        let area = ((0, 0), (1920, 1032));
+        let size = (480, 640);
+        let at = |x: i32| ((x, 300), size);
+        let open = |others: &[Rect]| beside(at(1200), area, others);
+        assert_eq!(open(&[]), (1200, 300));
+        assert_eq!(open(&[at(1440), at(960)]), (1200, 300), "half of it may be covered");
+        // One after another, all from the same place, until there is no free one left.
+        let mut others = Vec::new();
+        let places = std::iter::repeat_with(|| {
+            let (x, _) = open(&others);
+            others.push(at(x));
+            x
+        });
+        assert_eq!(places.take(7).collect::<Vec<_>>(), [1200, 720, 240, 960, 1440, 480, 0]);
+        others = [0, 240, 480, 720, 960, 1200, 1440].map(at).into();
+        assert_eq!(open(&others), (1200, 300), "covered wherever it goes");
+        // One above or below, a minimized one, and a screen narrower than the window.
+        assert_eq!(open(&[((1200, -340), size), ((1200, 940), size), ((-32000, -32000), (160, 28))]), (1200, 300));
+        assert_eq!(beside(at(1200), ((1100, 0), (400, 1032)), &[at(1200)]), (1200, 300));
+        // On a screen to the left of the main one.
+        assert_eq!(beside(at(-1900), ((-1920, 0), (1920, 1080)), &[at(-1900)]), (-1420, 300));
+        // A small one is as good as gone under a large one, and the other way round.
+        assert_eq!(open(&[((1359, 300), (162, 216))]), (720, 300));
+        assert_eq!(beside(((400, 0), (1000, 1000)), area, &[((660, 300), size)]), (920, 0));
+        assert_eq!(beside(((660, 300), size), area, &[((400, 0), (1000, 1000))]), (1440, 300));
+        // As wide as the screen: the characters stand beside each other, not the windows.
+        let wide = |x: i32| ((x, 20), (1920, 1000));
+        assert_eq!(beside(wide(0), area, &[wide(0)]), (-460, 20));
+        assert_eq!(beside(wide(0), area, &[wide(0), wide(-460)]), (460, 20));
+        let far = ((i32::MIN, i32::MIN), (u32::MAX, u32::MAX));
+        assert_eq!(beside(far, far, &[far]), (i32::MIN, i32::MIN));
+    }
 
     #[test]
     fn a_new_height_keeps_the_proportions_and_the_middle_of_the_lower_edge() {

@@ -1,6 +1,6 @@
 //! Windows-only FFI for the crate: a DirectComposition visual for the swapchain
-//! to present into, the global cursor query, the room beside the taskbar, and
-//! letting go of the console.
+//! to present into, the global cursor query, the room beside the taskbar, where the
+//! other viewers are, and letting go of the console.
 //!
 //! # Why this exists
 //!
@@ -25,15 +25,16 @@
 //! unsafe here is a COM call, the hand-off of a raw visual pointer to wgpu, the
 //! one `GetCursorPos` call in [`cursor_position`] (winit has no global pointer
 //! query), the one `GetMonitorInfoW` call in [`work_area`] (winit knows only the
-//! whole screen), or a console call (the standard library has none). No Win32
+//! whole screen), a call in [`other_viewers`] (winit knows only its own windows), or
+//! a console call (the standard library has none). No Win32
 //! type escapes: callers see [`Composition`] as an opaque guard and the rest as
 //! plain numbers.
 
 #![allow(unsafe_code)]
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::Interface;
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
@@ -42,6 +43,7 @@ use windows::Win32::System::Console::{
     FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, SetStdHandle, CONSOLE_MODE,
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect, GetWindowThreadProcessId};
 use winit::window::Window;
 
 /// The DirectComposition objects that keep a visual attached to a window.
@@ -90,6 +92,33 @@ pub fn work_area(screen: &winit::monitor::MonitorHandle) -> Option<((i32, i32), 
     unsafe { GetMonitorInfoW(HMONITOR(screen.hmonitor() as *mut _), &mut info) }.ok().ok()?;
     let area = info.rcWork;
     Some(((area.left, area.top), (area.right.abs_diff(area.left), area.bottom.abs_diff(area.top))))
+}
+
+/// The class of a visible viewer's window, by which others know it.
+pub const WINDOW_CLASS: &str = "Animated2D viewer";
+
+/// Where the windows of the other running viewers are, each a position and a size.
+pub fn other_viewers() -> Vec<((i32, i32), (u32, u32))> {
+    let class = HSTRING::from(WINDOW_CLASS);
+    let (mut found, mut window) = (Vec::new(), HWND::default());
+    // The search could go round for ever while windows change places.
+    for _ in 0..1000 {
+        // SAFETY: `class` outlives the call and ends with a zero. A handle to a window
+        // that is gone makes the call fail.
+        let Ok(next) = (unsafe { FindWindowExW(HWND::default(), window, &class, PCWSTR::null()) }) else { break };
+        window = next;
+        let (mut process, mut rect) = (0, RECT::default());
+        // SAFETY: both targets are live and writable for the duration of the calls,
+        // which fail for a window that is gone.
+        let known = unsafe {
+            GetWindowThreadProcessId(window, Some(&mut process));
+            GetWindowRect(window, &mut rect).is_ok()
+        };
+        if known && process != std::process::id() {
+            found.push(((rect.left, rect.top), (rect.right.abs_diff(rect.left), rect.bottom.abs_diff(rect.top))));
+        }
+    }
+    found
 }
 
 /// Whether no other program uses this one's console.

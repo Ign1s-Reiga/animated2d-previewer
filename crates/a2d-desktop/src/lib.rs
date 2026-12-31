@@ -67,7 +67,7 @@
 //!
 //! The `composition` module (Windows only) holds the crate's Win32 FFI, the one
 //! place it uses `unsafe`: the DirectComposition setup, the global cursor query,
-//! the room beside the taskbar and the console calls. Everything else is `deny(unsafe_code)`.
+//! the room beside the taskbar, where the other viewers are and the console calls. Everything else is `deny(unsafe_code)`.
 
 #![deny(unsafe_code)]
 
