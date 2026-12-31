@@ -1013,8 +1013,8 @@ fn masks_sharing_a_coverage_target_draw_as_each_does_alone() {
     // A second layer over the upper half blends into what the channel holds.
     let spans =
         [(0.0, 24.0, OPAQUE), (8.0, 40.0, HALF), (16.0, 48.0, QUARTER), (32.0, 64.0, OPAQUE), (4.0, 60.0, HALF)];
-    // One strip per mesh, so no mesh hides another. The first four masks fill
-    // one target, mask 0 is used again and mask 4 needs the next one.
+    // One strip per mesh, so no mesh hides another. Masks 0 and 3 do not meet and share a
+    // channel, as do 1 and 4, whose strips are apart, and mask 0 is used again.
     let strips = [(0, false), (1, true), (2, false), (3, false), (0, false), (4, false)];
     let frame = |renderer: &mut Renderer, only: Option<usize>| {
         let mut list = RenderList::new();
@@ -1042,6 +1042,69 @@ fn masks_sharing_a_coverage_target_draw_as_each_does_alone() {
 }
 
 #[test]
+fn more_masks_on_one_spot_than_there_are_channels_take_turns() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    // Each mask is narrower than the one before, and all of them lie on the middle. The
+    // fifth needs the target anew, and so does the first when it is used again after it.
+    let mut list = RenderList::new();
+    let ids: Vec<_> = (0..5)
+        .map(|i| {
+            let edge = i as f32 * 4.0;
+            textured(&mut list, &[(Vec2::new(edge, 0.0), Vec2::new(64.0 - edge, 64.0), OPAQUE)])
+        })
+        .collect();
+    let draws = [0, 1, 2, 3, 4, 0];
+    for (bit, &mask) in draws.iter().enumerate() {
+        // Every mesh adds a bit of its own.
+        let grey = (1 << bit) as f32 / 255.0;
+        let mut mesh = clipped(ids[mask], Vec2::ZERO, FULL, false);
+        (mesh.color, mesh.blend_mode) = (Rgba::new(grey, grey, grey, 1.0), BlendMode::Additive);
+        list.push_mesh(mesh);
+    }
+    let black = settings().with_clear_color(Rgba::new(0.0, 0.0, 0.0, 1.0));
+    let stats = renderer.render(target.view(), target.format(), black, &list).expect("render should succeed");
+    assert_eq!(stats.draw_calls, 12, "six meshes, five masks and the first of them again");
+    let image = target.read_pixels(&gpu).expect("read-back should succeed");
+    for x in 0..64 {
+        let inside = |mask: u32| (mask * 4..64 - mask * 4).contains(&x);
+        let want: u8 = draws.iter().zip(0..).filter(|(&mask, _)| inside(mask as u32)).map(|(_, bit)| 1 << bit).sum();
+        assert_eq!(pixel(&image, x, 32)[0], want, "column {x}");
+    }
+}
+
+#[test]
+fn masks_beside_each_other_share_a_channel_without_showing_each_other() {
+    let Some(gpu) = gpu() else { return };
+    let (mut renderer, target) = setup_masks(&gpu);
+    // Eight columns of 8 pixels, each a mask of its own, and every mesh as wide as the
+    // target. Row by row each mesh shows its own column only, and the last one all but.
+    for (masks, inverted) in [(8, false), (4, true)] {
+        let mut list = RenderList::new();
+        let ids: Vec<_> = (0..masks)
+            .map(|i| {
+                let x = i as f32 * 8.0;
+                textured(&mut list, &[(Vec2::new(x, 0.0), Vec2::new(x + 8.0, 64.0), OPAQUE)])
+            })
+            .collect();
+        for (i, &id) in ids.iter().enumerate() {
+            let y = i as f32 * 8.0;
+            let last = i + 1 == ids.len();
+            list.push_mesh(clipped(id, Vec2::new(0.0, y), Vec2::new(64.0, y + 8.0), inverted && last));
+        }
+        list.push_mesh(quad(Vec2::new(0.0, 0.0), Vec2::new(1.0, 64.0), Rgba::WHITE, BlendMode::Normal));
+        let image = render(&gpu, &mut renderer, &target, &list);
+        for row in 0..masks {
+            for x in 0..64 {
+                let own = x / 8 == row;
+                let shows = x == 0 || if inverted && row + 1 == masks { !own } else { own };
+                assert_alpha(&image, x, 63 - row * 8 - 4, if shows { 255 } else { 0 });
+            }
+        }
+    }
+}
+
+#[test]
 fn mask_layers_can_sample_different_pages() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, target) = setup_masks(&gpu);
@@ -1061,11 +1124,14 @@ fn an_outline_mask_and_a_textured_mask_share_a_frame() {
     let mut list = RenderList::new();
     let outline = list.push_mask(vec![Vec2::ZERO, Vec2::new(32.0, 0.0), LEFT, Vec2::new(0.0, 64.0)]);
     let soft = textured(&mut list, &[(Vec2::new(32.0, 0.0), FULL, HALF)]);
-    list.push_mesh(clipped(outline, Vec2::ZERO, Vec2::new(64.0, 32.0), false));
+    list.push_mesh(clipped(outline, Vec2::ZERO, Vec2::new(64.0, 16.0), false));
     list.push_mesh(clipped(soft, Vec2::new(0.0, 32.0), FULL, false));
+    list.push_mesh(clipped(outline, Vec2::new(0.0, 16.0), Vec2::new(64.0, 32.0), false));
     let image = render(&gpu, &mut renderer, &target, &list);
-    assert_alpha(&image, 8, 48, 255);
-    assert_alpha(&image, 48, 48, 0);
+    for y in [40, 56] {
+        assert_alpha(&image, 8, y, 255);
+        assert_alpha(&image, 48, y, 0);
+    }
     assert_alpha(&image, 8, 16, 0);
     assert_alpha(&image, 48, 16, 128);
 }

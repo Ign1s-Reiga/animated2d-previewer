@@ -176,7 +176,8 @@ impl Renderer {
 
         self.upload_geometry()?;
         // Only once the frame is sure to be submitted: a write waits for that.
-        self.gpu.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&settings.camera.transform(viewport)));
+        let transform = settings.camera.transform(viewport);
+        self.gpu.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&transform));
         self.ensure_depth(viewport);
 
         let depth_view = match &self.depth {
@@ -192,7 +193,7 @@ impl Renderer {
         // stencil can be cleared between outline masks. Textured masks add a
         // pass before it that rebuilds the coverage target. A model with no
         // clipping — the common case — is a single pass.
-        let runs = mask_runs(&self.geometry);
+        let runs = mask_runs(&self.geometry, &mask_areas(&self.geometry, transform, viewport));
         let mut first_pass = true;
 
         if runs.is_empty() {
@@ -229,8 +230,9 @@ impl Renderer {
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_pipeline(self.pipelines.coverage(&self.gpu));
                 // The first instance names the channel the mask is drawn into.
-                for (channel, &id) in (0u32..).zip(&run.textured) {
-                    let Some(shape) = self.geometry.mask(id) else { continue };
+                for &Held { mask, channel, area } in run.textured.iter().filter(|held| !is_empty(held.area)) {
+                    let Some(shape) = self.geometry.mask(mask) else { continue };
+                    set_scissor(&mut pass, area);
                     for layer in &shape.layers {
                         let Some(texture) = self.textures.resolve(layer.texture) else {
                             stats.missing_textures += 1;
@@ -286,15 +288,26 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
 
+            let whole = [0, 0, viewport.width, viewport.height];
+            let mut scissor = whole;
             for batch in &self.geometry.batches[run.range.clone()] {
                 let Some(texture) = self.textures.resolve(batch.texture) else {
                     stats.missing_textures += 1;
                     continue;
                 };
-                let channel = batch.mask.and_then(|id| run.textured.iter().position(|&held| held == id));
+                let held = batch.mask.and_then(|id| run.textured.iter().find(|held| held.mask == id));
+                // Beside its area the channel may hold another mask.
+                let area = held.map_or(whole, |held| held.area);
+                if is_empty(area) {
+                    continue;
+                }
+                if area != scissor {
+                    set_scissor(&mut pass, area);
+                    scissor = area;
+                }
                 let clip = if batch.mask.is_none() {
                     Clip::None
-                } else if channel.is_some() {
+                } else if held.is_some() {
                     Clip::Coverage { inverted: batch.clip_inverted }
                 } else {
                     // A dangling id has no shape: the stencil test then rejects everything.
@@ -304,7 +317,7 @@ impl Renderer {
                 let pipeline = self.pipelines.mesh(&self.gpu, format, batch.blend_mode, clip);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, texture.bind_group(), &[]);
-                let channel = channel.unwrap_or(0) as u32;
+                let channel = held.map_or(0, |held| held.channel);
                 pass.draw_indexed(batch.indices.clone(), 0, channel..channel + 1);
                 stats.draw_calls += 1;
             }
@@ -382,44 +395,116 @@ fn grown(len: usize, item_bytes: usize, max_bytes: u64) -> Result<usize, RenderE
     Ok(len.next_power_of_two().min(most))
 }
 
+/// Left, top, right and bottom in pixels of the target.
+type Area = [u32; 4];
+
+const NOWHERE: Area = [u32::MAX, u32::MAX, 0, 0];
+
+fn is_empty([left, top, right, bottom]: Area) -> bool {
+    left >= right || top >= bottom
+}
+
+fn set_scissor(pass: &mut wgpu::RenderPass<'_>, [left, top, right, bottom]: Area) {
+    pass.set_scissor_rect(left, top, right - left, bottom - top);
+}
+
+/// A textured mask in the coverage target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    mask: MaskId,
+    channel: u32,
+    area: Area,
+}
+
 /// A contiguous span of batches whose masks fit together: one outline (the
-/// stencil holds one) and a textured one per channel of the coverage target.
+/// stencil holds one) and as many textured ones as the coverage target has room
+/// for. Masks share a channel where their areas do not meet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MaskRun {
     outline: Option<MaskId>,
-    /// The position is the channel.
-    textured: Vec<MaskId>,
+    textured: Vec<Held>,
     range: std::ops::Range<usize>,
 }
 
 /// Channels of the coverage target.
-const CHANNELS: usize = 4;
+const CHANNELS: u32 = 4;
 
 impl MaskRun {
-    /// Makes room for `mask`, or says there is none.
-    fn fit(&mut self, mask: MaskId, textured: bool) -> bool {
-        if !textured {
+    /// Makes room for `mask`, or says there is none. A textured one comes with its area.
+    fn fit(&mut self, mask: MaskId, area: Option<Area>) -> bool {
+        let Some(area) = area else {
             return *self.outline.get_or_insert(mask) == mask;
-        }
-        if self.textured.contains(&mask) {
+        };
+        if self.textured.iter().any(|held| held.mask == mask) {
             return true;
         }
-        let free = self.textured.len() < CHANNELS;
-        if free {
-            self.textured.push(mask);
-        }
-        free
+        let meets = |held: &Held| (0..2).all(|i| held.area[i] < area[i + 2] && area[i] < held.area[i + 2]);
+        let free = (0..CHANNELS).find(|&c| !self.textured.iter().any(|held| held.channel == c && meets(held)));
+        self.textured.extend(free.map(|channel| Held { mask, channel, area }));
+        free.is_some()
     }
+}
+
+/// Where each of the masks matters, in the order of the geometry's: where a mesh it
+/// clips can show, which is not beside the mask unless the clipping is inverted.
+/// Nowhere for an outline, which has no channel.
+fn mask_areas(geometry: &FrameGeometry, transform: [f32; 4], viewport: Viewport) -> Vec<Area> {
+    let [scale_x, scale_y, move_x, move_y] = transform;
+    let size = [viewport.width, viewport.height];
+    let around = |indices: &std::ops::Range<u32>| -> Area {
+        let (mut from, mut to, mut finite) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2], true);
+        for &index in &geometry.indices[indices.start as usize..indices.end as usize] {
+            // A vertex that is not there could be anywhere too.
+            let [x, y] = geometry.vertices.get(index as usize).map_or([f32::NAN; 2], |vertex| vertex.position);
+            let at = [
+                (x * scale_x + move_x + 1.0) / 2.0 * size[0] as f32,
+                (1.0 - y * scale_y - move_y) / 2.0 * size[1] as f32,
+            ];
+            for i in 0..2 {
+                (from[i], to[i]) = (from[i].min(at[i]), to[i].max(at[i]));
+                finite &= at[i].is_finite();
+            }
+        }
+        if !finite {
+            return [0, 0, size[0], size[1]];
+        }
+        // One pixel more on each side, for rounding on the GPU. A cast stops at 0, and
+        // without triangles the start comes out behind the end.
+        let start = |i: usize| ((from[i].floor() - 1.0) as u32).min(size[i]);
+        let end = |i: usize| ((to[i].ceil() + 1.0) as u32).min(size[i]);
+        [start(0), start(1), end(0), end(1)]
+    };
+    let masks: Vec<_> = geometry.masks.iter().map(|s| (!s.layers.is_empty()).then(|| around(&s.indices))).collect();
+    let mut areas = vec![NOWHERE; masks.len()];
+    for batch in &geometry.batches {
+        let Some(at) = batch.mask.and_then(|id| geometry.masks.binary_search_by_key(&id, |s| s.id).ok()) else {
+            continue;
+        };
+        let Some(mask) = masks[at] else { continue };
+        let mut shows = around(&batch.indices);
+        if !batch.clip_inverted {
+            shows = [shows[0].max(mask[0]), shows[1].max(mask[1]), shows[2].min(mask[2]), shows[3].min(mask[3])];
+        }
+        if !is_empty(shows) {
+            let area = areas[at];
+            areas[at] = [area[0].min(shows[0]), area[1].min(shows[1]), area[2].max(shows[2]), area[3].max(shows[3])];
+        }
+    }
+    areas
 }
 
 /// Splits batches into runs where a mask no longer fits. An unmasked batch
 /// fits in any run, because it reads neither the stencil nor the coverage.
-fn mask_runs(geometry: &FrameGeometry) -> Vec<MaskRun> {
+/// `areas` has one for each of the geometry's masks.
+fn mask_runs(geometry: &FrameGeometry, areas: &[Area]) -> Vec<MaskRun> {
     let mut runs: Vec<MaskRun> = Vec::new();
     for (i, batch) in geometry.batches.iter().enumerate() {
         // A dangling id counts as an outline, whose stencil test rejects it.
-        let mask = batch.mask.map(|id| (id, geometry.mask(id).is_some_and(|s| !s.layers.is_empty())));
-        let fits = |run: &mut MaskRun| mask.is_none_or(|(id, textured)| run.fit(id, textured));
+        let mask = batch.mask.map(|id| {
+            let at = geometry.masks.binary_search_by_key(&id, |s| s.id).ok();
+            (id, at.filter(|&at| !geometry.masks[at].layers.is_empty()).map(|at| areas[at]))
+        });
+        let fits = |run: &mut MaskRun| mask.is_none_or(|(id, area)| run.fit(id, area));
         if !runs.last_mut().is_some_and(fits) {
             let mut run = MaskRun { range: i..i, ..Default::default() };
             fits(&mut run);
@@ -496,8 +581,16 @@ mod tests {
         geometry_of(0, masks)
     }
 
+    /// All masks of `geometry_of` lie on each other.
+    const SAME: Area = [0, 0, 9, 9];
+
     fn run(outline: Option<u32>, textured: &[u32], range: std::ops::Range<usize>) -> MaskRun {
-        MaskRun { outline: outline.map(MaskId), textured: textured.iter().copied().map(MaskId).collect(), range }
+        let held = |(channel, &id)| Held { mask: MaskId(id), channel, area: SAME };
+        MaskRun { outline: outline.map(MaskId), textured: (0..).zip(textured).map(held).collect(), range }
+    }
+
+    fn mask_runs(geometry: &FrameGeometry) -> Vec<MaskRun> {
+        super::mask_runs(geometry, &vec![SAME; geometry.masks.len()])
     }
 
     #[test]
@@ -534,6 +627,55 @@ mod tests {
     fn four_textured_masks_share_a_pass_and_a_fifth_starts_a_new_one() {
         let runs = mask_runs(&geometry_of(5, &[Some(0), Some(1), None, Some(2), Some(3), Some(4), Some(0)]));
         assert_eq!(runs, [run(None, &[0, 1, 2, 3], 0..5), run(None, &[4, 0], 5..7)]);
+    }
+
+    #[test]
+    fn masks_that_do_not_meet_share_a_channel() {
+        // 1 touches 0 without a pixel in common, 3 is above 2, and 4 meets them all.
+        let areas = [[0, 0, 4, 9], [4, 0, 9, 9], [2, 0, 6, 5], [2, 5, 6, 9], [3, 4, 5, 6], NOWHERE];
+        let geometry = geometry_of(6, &[Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(0)]);
+        let runs = super::mask_runs(&geometry, &areas);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let channels: Vec<_> = runs[0].textured.iter().map(|held| (held.mask.0, held.channel, held.area)).collect();
+        let expected =
+            [0, 0, 1, 1, 2, 0].into_iter().zip(areas).zip(0..).map(|((channel, area), id)| (id, channel, area));
+        assert_eq!(channels, expected.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_mask_matters_only_where_the_meshes_it_clips_can_show() {
+        // A target of 200 by 100 pixels, 10 to a unit, with the origin in the middle.
+        let viewport = Viewport::new(200, 100);
+        // The vertices: three for each mask, then three for each mesh.
+        let areas = |change: &dyn Fn(&mut FrameGeometry)| {
+            let mut geometry = geometry_of(2, &[Some(0), Some(1)]);
+            change(&mut geometry);
+            mask_areas(&geometry, Camera::new(Vec2::ZERO, 10.0).transform(viewport), viewport)
+        };
+        let own = [99, 39, 111, 51];
+        assert_eq!(areas(&|_| {}), [own, own]);
+        // A larger mask or a larger mesh changes nothing, unless the mesh shows beside the mask.
+        assert_eq!(areas(&|g| g.vertices[1].position[0] = 5.0), [own, own]);
+        assert_eq!(areas(&|g| g.vertices[10].position[0] = 5.0), [own, own]);
+        let beside = |g: &mut FrameGeometry| {
+            g.vertices[10].position[0] = 5.0;
+            g.batches[1].clip_inverted = true;
+        };
+        assert_eq!(areas(&beside), [own, [99, 39, 151, 51]]);
+        // Two meshes under one mask.
+        assert_eq!(areas(&|g| (beside(g), g.batches[0].mask = Some(MaskId(1))).1), [NOWHERE, [99, 39, 151, 51]]);
+        // Coordinates that are no numbers could be anywhere, and huge ones end at the edge.
+        assert_eq!(areas(&|g| g.vertices[1].position[0] = f32::NAN), [own, own]);
+        assert_eq!(areas(&|g| (beside(g), g.vertices[10].position[0] = f32::NAN).1), [own, [0, 0, 200, 100]]);
+        assert_eq!(areas(&|g| (beside(g), g.vertices[10].position[0] = 1e9).1), [own, [99, 39, 200, 51]]);
+        assert_eq!(areas(&|g| (beside(g), g.vertices.truncate(11)).1), [own, [0, 0, 200, 100]]);
+        // A mesh out of sight on each side, one beside its mask, and a mask without triangles.
+        for (axis, by) in [(0, 50.0), (0, -50.0), (1, 50.0), (1, -50.0), (0, 2.0), (1, -2.0)] {
+            assert_eq!(areas(&|g| g.vertices[6..9].iter_mut().for_each(|v| v.position[axis] += by)), [NOWHERE, own]);
+        }
+        assert_eq!(areas(&|g| g.masks[0].indices = 0..0), [NOWHERE, own]);
+        // An outline has none.
+        assert_eq!(areas(&|g| g.masks[0].layers.clear()), [NOWHERE, own]);
     }
 
     #[test]

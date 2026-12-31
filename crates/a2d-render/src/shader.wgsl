@@ -25,7 +25,8 @@ struct Camera {
 @group(1) @binding(0) var page: texture_2d<f32>;
 @group(1) @binding(1) var page_sampler: sampler;
 
-// Coverage of up to four textured masks, one per linear channel, target-sized.
+// Coverage of the textured masks, target-sized, in four linear channels. A channel can
+// hold several masks and is good for one only within that mask's area (the scissor).
 @group(2) @binding(0) var mask_coverage: texture_2d<f32>;
 
 struct VertexIn {
