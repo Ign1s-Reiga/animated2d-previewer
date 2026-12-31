@@ -535,7 +535,7 @@ fn switching_models_replaces_the_pages_and_the_placeholder() {
     let packages = [two_page_package(1, true), one_page];
     let mut viewer = a2d_desktop::Viewer::new(gpu.clone(), loaded(packages[0].clone())).expect("viewer");
     viewer.pose_at("idle", 0.0).expect("idle should exist");
-    let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO);
+    let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO, false);
     for (model, a, b) in [(0, GREEN, YELLOW), (1, BLUE, MAGENTA), (0, GREEN, YELLOW)] {
         // Read anew, as the viewer does: a model gives up its pixels once shown.
         let mut next = loaded(packages[model].clone());

@@ -1189,7 +1189,7 @@ impl App {
 
         // The viewer applies these in `update` through `viewer::step_model`
         // (scale, look target, update), then `render` emits.
-        let camera = active.viewer.camera(viewport, scale, offset);
+        let camera = active.viewer.camera(viewport, scale, offset, flip);
         active.viewer.set_frame_inputs(crate::viewer::FrameInputs { pointer, follow, flip_x: flip, camera, viewport });
 
         match active.viewer.update(dt, paused) {
@@ -1355,9 +1355,10 @@ impl App {
     /// origin): plays a reaction when the model has one for it.
     fn click(&mut self, at: Vec2) {
         let viewport = self.viewport();
-        let (scale, offset, paused) = (self.state.scale(), self.state.offset(), self.state.is_paused());
+        let (scale, offset, flip) = (self.state.scale(), self.state.offset(), self.state.flip_x());
+        let paused = self.state.is_paused();
         let Some(active) = &mut self.active else { return };
-        let camera = active.viewer.camera(viewport, scale, offset);
+        let camera = active.viewer.camera(viewport, scale, offset, flip);
         match active.viewer.react_to_click(&camera, viewport, at, REACTION_MIX, paused) {
             Ok(_) => {}
             Err(e) => self.report.note(format!("reaction could not start: {e}")),
