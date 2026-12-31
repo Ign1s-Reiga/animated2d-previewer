@@ -335,25 +335,30 @@ impl Timeline {
 
     /// Time of the last keyframe, or 0 when the timeline is empty.
     pub fn last_time(&self) -> f32 {
-        fn last<T>(keys: &[T], time: impl Fn(&T) -> f32) -> f32 {
-            keys.last().map(time).unwrap_or(0.0)
+        self.times().last().copied().unwrap_or(0.0)
+    }
+
+    /// The time of every keyframe.
+    pub fn times(&self) -> Vec<f32> {
+        fn all<T>(keys: &[T], time: impl Fn(&T) -> f32) -> Vec<f32> {
+            keys.iter().map(time).collect()
         }
         match self {
-            Timeline::BoneRotate { keys, .. } => last(keys, |k| k.time),
+            Timeline::BoneRotate { keys, .. } => all(keys, |k| k.time),
             Timeline::BoneTranslate { keys, .. }
             | Timeline::BoneScale { keys, .. }
-            | Timeline::BoneShear { keys, .. } => last(keys, |k| k.time),
-            Timeline::SlotColor { keys, .. } => last(keys, |k| k.time),
-            Timeline::SlotTwoColor { keys, .. } => last(keys, |k| k.time),
-            Timeline::SlotAlpha { keys, .. } => last(keys, |k| k.time),
-            Timeline::SlotAttachment { keys, .. } => last(keys, |k| k.time),
-            Timeline::Deform { keys, .. } => last(keys, |k| k.time),
-            Timeline::DrawOrder { keys } => last(keys, |k| k.time),
-            Timeline::Event { keys } => last(keys, |k| k.time),
-            Timeline::IkConstraint { keys, .. } => last(keys, |k| k.time),
-            Timeline::TransformConstraint { keys, .. } => last(keys, |k| k.time),
-            Timeline::PathPosition { keys, .. } | Timeline::PathSpacing { keys, .. } => last(keys, |k| k.time),
-            Timeline::PathMix { keys, .. } => last(keys, |k| k.time),
+            | Timeline::BoneShear { keys, .. } => all(keys, |k| k.time),
+            Timeline::SlotColor { keys, .. } => all(keys, |k| k.time),
+            Timeline::SlotTwoColor { keys, .. } => all(keys, |k| k.time),
+            Timeline::SlotAlpha { keys, .. } => all(keys, |k| k.time),
+            Timeline::SlotAttachment { keys, .. } => all(keys, |k| k.time),
+            Timeline::Deform { keys, .. } => all(keys, |k| k.time),
+            Timeline::DrawOrder { keys } => all(keys, |k| k.time),
+            Timeline::Event { keys } => all(keys, |k| k.time),
+            Timeline::IkConstraint { keys, .. } => all(keys, |k| k.time),
+            Timeline::TransformConstraint { keys, .. } => all(keys, |k| k.time),
+            Timeline::PathPosition { keys, .. } | Timeline::PathSpacing { keys, .. } => all(keys, |k| k.time),
+            Timeline::PathMix { keys, .. } => all(keys, |k| k.time),
         }
     }
 
