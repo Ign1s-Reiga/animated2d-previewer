@@ -24,8 +24,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId, WindowLevel};
 
 use crate::config::{
-    absolute_path, has_manifest, is_dead_entry, Config, Place, CENTER, CONFIG_VERSION, HEIGHTS, MAX_WINDOW, MIN_WINDOW,
-    SPOTS,
+    absolute_path, has_manifest, is_dead_entry, Config, Place, WindowConfig, CENTER, CONFIG_VERSION, HEIGHTS,
+    MAX_WINDOW, MIN_WINDOW, SPOTS,
 };
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
@@ -1402,8 +1402,9 @@ impl App {
     }
 
     /// Moves the window for the character in it to stand at `spot` of its screen, or
-    /// of the next one. It works with click-through on.
-    fn move_to(&self, spot: (f32, f32), next_screen: bool) {
+    /// of the next one, after giving it `size` (logical) if there is one. It works
+    /// with click-through on.
+    fn move_to(&self, spot: (f32, f32), next_screen: bool, size: Option<(u32, u32)>) {
         let Some(active) = self.active.as_ref().filter(|_| self.window_place().is_some()) else { return };
         let window = &active.window;
         let Some(mut screen) = window.current_monitor() else { return };
@@ -1420,6 +1421,15 @@ impl App {
         };
         #[cfg(not(windows))]
         let area = (screen.position().into(), screen.size().into());
+        // The screen is chosen by now: a window larger than its screen can be on
+        // another one once it has shrunk.
+        if let Some((width, height)) = size {
+            // A maximized window would get the size back that it had before.
+            window.set_maximized(false);
+            // shortcut: on X11 the size changes only later, so the character ends off
+            // the middle; center it again on `Resized` if that matters.
+            let _ = window.request_inner_size(LogicalSize::new(width, height));
+        }
         // Windows rescales a window that arrives on a screen with another scale
         // factor, so the first step may not be the last.
         for _ in 0..4 {
@@ -1476,10 +1486,10 @@ impl App {
             TrayCommand::SelectHeight(index) => self.select_height(index),
             TrayCommand::MoveTo(index) => {
                 if let Some((_, spot)) = SPOTS.get(index) {
-                    self.move_to(*spot, false);
+                    self.move_to(*spot, false, None);
                 }
             }
-            TrayCommand::NextScreen => self.move_to(CENTER, true),
+            TrayCommand::NextScreen => self.move_to(CENTER, true, None),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
             TrayCommand::NextModel => {
@@ -1494,6 +1504,9 @@ impl App {
             TrayCommand::ResetPlacement => {
                 self.state.set_scale(1.0);
                 self.state.set_offset(Vec2::ZERO);
+                // A button still held would drag the window back.
+                self.state.end_press();
+                self.move_to(CENTER, false, Some(WindowConfig::default().size));
             }
         }
         if let Some(tray) = &mut self.tray {
