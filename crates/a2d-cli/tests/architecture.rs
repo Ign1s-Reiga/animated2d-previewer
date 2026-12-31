@@ -83,36 +83,37 @@ fn sources_of(name: &str) -> Vec<(PathBuf, String)> {
 }
 
 #[test]
-fn core_depends_on_no_other_workspace_crate() {
-    // `a2d-core` is the bottom of the graph. Anything it needed from above
-    // would invert the whole dependency direction.
-    assert!(dependencies_of("a2d-core").is_empty(), "a2d-core must not depend on any other a2d crate");
-}
-
-#[test]
 fn dependency_direction_is_one_way() {
-    // Each entry: the crate, and what it must never depend on.
-    let forbidden: [(&str, &[&str]); 6] = [
+    // Each crate and what it may depend on: the table in CLAUDE.md §3.
+    let allowed: [(&str, &[&str]); 9] = [
+        ("a2d-core", &[]),
+        // Decoders normalise into IR; they do not discover assets.
+        ("a2d-spine", &["a2d-core"]),
+        ("a2d-cubism", &["a2d-core"]),
+        ("a2d-unity", &["a2d-core"]),
+        // The package format is below the importers that write it.
+        ("a2d-pack", &["a2d-core"]),
+        ("a2d-import", &["a2d-core", "a2d-unity", "a2d-spine", "a2d-cubism", "a2d-pack"]),
+        // The runtime consumes IR only.
+        ("a2d-runtime", &["a2d-core"]),
         // The renderer is source-format-neutral: it may not learn about any
         // decoder, importer, or Unity.
-        ("a2d-render", &["a2d-import", "a2d-spine", "a2d-cubism", "a2d-unity"]),
-        // The runtime consumes IR only.
-        ("a2d-runtime", &["a2d-import", "a2d-unity", "a2d-render", "a2d-spine", "a2d-cubism"]),
-        // Decoders normalise into IR; they do not discover assets.
-        ("a2d-spine", &["a2d-import", "a2d-unity", "a2d-render", "a2d-runtime"]),
-        ("a2d-cubism", &["a2d-import", "a2d-unity", "a2d-render", "a2d-runtime"]),
-        // The package format is below the importers that write it.
-        ("a2d-pack", &["a2d-import", "a2d-unity", "a2d-render", "a2d-runtime"]),
+        ("a2d-render", &["a2d-core"]),
         // The desktop host loads packages; it never touches raw assets.
-        ("a2d-desktop", &["a2d-import", "a2d-unity", "a2d-spine", "a2d-cubism"]),
+        ("a2d-desktop", &["a2d-core", "a2d-runtime", "a2d-render", "a2d-pack"]),
     ];
 
-    for (crate_name, banned) in forbidden {
-        let deps = dependencies_of(crate_name);
-        for name in banned {
+    // `a2d-cli` ties everything together; any other crate needs a row above.
+    let folders = std::fs::read_dir(workspace_root().join("crates")).expect("the crates folder").flatten();
+    let crates = folders.filter(|folder| folder.path().join("Cargo.toml").exists()).count();
+    assert_eq!(crates, allowed.len() + 1, "a crate is missing from the table");
+
+    for (crate_name, allowed) in allowed {
+        for used in dependencies_of(crate_name) {
             assert!(
-                !deps.contains(*name),
-                "{crate_name} must not depend on {name} (CLAUDE.md §3 dependency direction)"
+                allowed.contains(&used.as_str()),
+                "{crate_name} must not depend on {used} (CLAUDE.md §3). \
+                 If you need something from it, move the type into a2d-core."
             );
         }
     }
