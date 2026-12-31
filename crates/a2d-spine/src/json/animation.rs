@@ -248,7 +248,7 @@ fn read_attachment_keys(value: &Value, context: &str, report: &mut LoadReport) -
         f.finish(report);
         keys.push(AttachmentKey { time, name });
     }
-    sort_by_time(&mut keys, |k| k.time);
+    sort_by_time(&mut keys, &format!("{context}.attachment"), report, |k| k.time);
     keys
 }
 
@@ -281,7 +281,7 @@ fn read_ik_timelines(
             f.finish(report);
             raw.push(RawKey { time, value: RawIk { mix, softness, bend_positive: bend, compress, stretch }, curve });
         }
-        sort_by_time(&mut raw, |k| k.time);
+        sort_by_time(&mut raw, &context, report, |k| k.time);
         let keys = raw
             .iter()
             .enumerate()
@@ -339,7 +339,7 @@ fn read_transform_timelines(
             f.finish(report);
             raw.push(RawKey { time, value: mix, curve });
         }
-        sort_by_time(&mut raw, |k| k.time);
+        sort_by_time(&mut raw, &context, report, |k| k.time);
         let keys = raw
             .iter()
             .enumerate()
@@ -413,7 +413,7 @@ fn read_path_timelines(
                 kf.finish(report);
                 raw.push(RawKey { time, value: mix, curve });
             }
-            sort_by_time(&mut raw, |k| k.time);
+            sort_by_time(&mut raw, &context, report, |k| k.time);
             let keys = raw
                 .iter()
                 .enumerate()
@@ -545,7 +545,7 @@ fn read_deform_keys(
         f.finish(report);
         raw.push(RawKey { time, value: (offset, values), curve });
     }
-    sort_by_time(&mut raw, |k| k.time);
+    sort_by_time(&mut raw, context, report, |k| k.time);
     Ok(raw
         .iter()
         .enumerate()
@@ -584,7 +584,7 @@ fn read_draw_order(
         f.finish(report);
         keys.push(DrawOrderKey { time, order });
     }
-    sort_by_time(&mut keys, |k| k.time);
+    sort_by_time(&mut keys, &format!("{context}.drawOrder"), report, |k| k.time);
     anim.timelines.push(Timeline::DrawOrder { keys });
     Ok(())
 }
@@ -692,7 +692,7 @@ fn read_events(value: &Value, context: &str, ir: &SpineIr, anim: &mut Animation,
         f.finish(report);
         keys.push(key);
     }
-    sort_by_time(&mut keys, |k| k.time);
+    sort_by_time(&mut keys, &format!("{context}.events"), report, |k| k.time);
     anim.timelines.push(Timeline::Event { keys });
 }
 
@@ -724,7 +724,7 @@ fn read_scalar_keys(
         f.finish(report);
         raw.push(RawKey { time, value: found.unwrap_or(default), curve });
     }
-    sort_by_time(&mut raw, |k| k.time);
+    sort_by_time(&mut raw, context, report, |k| k.time);
     Ok(raw)
 }
 
@@ -744,7 +744,7 @@ fn read_vec2_keys(
         f.finish(report);
         raw.push(RawKey { time, value: v, curve });
     }
-    sort_by_time(&mut raw, |k| k.time);
+    sort_by_time(&mut raw, context, report, |k| k.time);
     Ok(raw)
 }
 
@@ -765,7 +765,7 @@ fn read_color_keys(
         f.finish(report);
         raw.push(RawKey { time, value: color, curve });
     }
-    sort_by_time(&mut raw, |k| k.time);
+    sort_by_time(&mut raw, context, report, |k| k.time);
     Ok(raw)
 }
 
@@ -787,7 +787,7 @@ fn read_two_color_keys(
         f.finish(report);
         raw.push(RawKey { time, value: (light, dark), curve });
     }
-    sort_by_time(&mut raw, |k| k.time);
+    sort_by_time(&mut raw, context, report, |k| k.time);
     Ok(raw)
 }
 
@@ -909,8 +909,15 @@ fn array_of(value: &Value) -> &[Value] {
 /// Sorts keyframes by time, stably.
 ///
 /// Exports are normally already sorted, but a hand-edited or tool-merged file
-/// may not be, and every timeline lookup binary searches.
-fn sort_by_time<T>(keys: &mut [T], time: impl Fn(&T) -> f32) {
+/// may not be, and every timeline lookup binary searches. Keys of a damaged file
+/// whose time is no number, or infinite, are dropped: they have no place in the
+/// order, and as the last key they would give the animation its length.
+fn sort_by_time<T>(keys: &mut Vec<T>, context: &str, report: &mut LoadReport, time: impl Fn(&T) -> f32) {
+    let all = keys.len();
+    keys.retain(|key| time(key).is_finite());
+    if keys.len() < all {
+        report.note(format!("{context}: dropped {} keys without a usable time", all - keys.len()));
+    }
     keys.sort_by(|a, b| time(a).partial_cmp(&time(b)).unwrap_or(std::cmp::Ordering::Equal));
 }
 
@@ -1299,6 +1306,34 @@ mod tests {
         let (anim, report) = decode(json!({"idle": {"events": [{"time": 0, "name": "explode"}]}}), SpineFamily::V3);
         assert!(anim.timelines.is_empty());
         assert!(report.to_string().contains("explode"), "{report}");
+    }
+
+    /// The standard sort may panic where the comparison is no order, as with times
+    /// that are no numbers.
+    #[test]
+    fn keys_without_a_usable_time_are_dropped_and_reported() {
+        let mut state = 1u32;
+        let mut scrambled = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 16
+        };
+        for _ in 0..50 {
+            let mut keys: Vec<_> = (0..40)
+                .map(|_| if scrambled() % 4 == 0 { json!({"time": "NaN"}) } else { json!({"time": scrambled() % 100}) })
+                .collect();
+            keys.extend([json!({"time": 1e39}), json!({"time": 100}), json!({"time": "NaN"})]);
+            let usable = keys.iter().filter(|k| k["time"].is_u64()).count();
+            let (anim, report) = decode(json!({"idle": {"bones": {"torso": {"rotate": keys}}}}), SpineFamily::V3);
+            let times = match &anim.timelines[0] {
+                Timeline::BoneRotate { keys, .. } => keys.iter().map(|k| k.time).collect::<Vec<_>>(),
+                other => panic!("expected a rotate timeline, got {other:?}"),
+            };
+            assert!(times.is_sorted() && times.iter().all(|t| t.is_finite()), "{times:?}");
+            assert_eq!(times.len(), usable);
+            assert_eq!(anim.duration, 100.0);
+            let dropped = format!("dropped {} keys without a usable time", 43 - usable);
+            assert!(report.to_string().contains(&dropped), "{report}");
+        }
     }
 
     #[test]
