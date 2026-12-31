@@ -129,8 +129,8 @@ impl AtlasRegion {
         let (rw, rh) = self.packed_size();
         let u0 = self.xy.0 as f32 / pw;
         let v0 = self.xy.1 as f32 / ph;
-        let u1 = (self.xy.0 + rw) as f32 / pw;
-        let v1 = (self.xy.1 + rh) as f32 / ph;
+        let u1 = self.xy.0.saturating_add(rw) as f32 / pw;
+        let v1 = self.xy.1.saturating_add(rh) as f32 / ph;
 
         // Corners of the packed rectangle, then rotated so that index 0 is the
         // un-rotated image's bottom-left regardless of packing orientation.
@@ -272,6 +272,14 @@ mod tests {
             r.corner_uvs(&page()).expect("sized page"),
             [Vec2::new(0.50, 0.25), Vec2::new(0.50, 0.10), Vec2::new(0.10, 0.10), Vec2::new(0.10, 0.25)]
         );
+    }
+
+    #[test]
+    fn a_region_far_off_the_page_does_not_overflow() {
+        let mut r = region("a", -1);
+        r.xy = (u32::MAX, u32::MAX - 1);
+        let [bl, .., tl] = r.corner_uvs(&page()).unwrap();
+        assert!(bl.y >= tl.y && tl.x > 1.0, "{bl:?} {tl:?}");
     }
 
     #[test]

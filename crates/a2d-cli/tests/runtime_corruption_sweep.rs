@@ -54,6 +54,15 @@ fn drive(model: &mut dyn AnimatedModel) -> usize {
             let _ = model.update(Duration::from_secs_f32(dt));
             draw(model);
         }
+        // As on a click: once, with another queued behind it.
+        let _ = model.play_animation(name, PlayOptions::once());
+        let _ = model.play_animation(name, PlayOptions { queued: true, ..PlayOptions::default() });
+        for dt in [1.0 / 60.0, 0.5] {
+            let _ = model.update(Duration::from_secs_f32(dt));
+            draw(model);
+        }
+        // As for finding the size of a character that is opened.
+        let _ = model.pose_at(name, 0.5);
     }
     let _ = model.bounds();
     for (x, y) in [(0.0, 0.0), (0.5, 0.5), (-0.5, 0.25), (100.0, -100.0)] {
