@@ -760,10 +760,19 @@ fn render_cubism_pose(
 
     let covered = image.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
     writeln!(out, "Wrote:     {}", path.display())?;
-    writeln!(out, "Draws:     {} calls, {} triangles", stats.draw_calls, stats.triangles)?;
+    let left_out = left_out(stats.skipped_meshes);
+    writeln!(out, "Draws:     {} calls, {} triangles{left_out}", stats.draw_calls, stats.triangles)?;
     writeln!(out, "Coverage:  {:.1}% of the frame", covered as f64 * 100.0 / (EXPORT_SIZE * EXPORT_SIZE) as f64)?;
     print_report(out, report)?;
     Ok(())
+}
+
+/// What to say about a frame that lacks some of the model.
+fn left_out(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        _ => format!(", {count} meshes or masks left out as damaged"),
+    }
 }
 
 /// How `preview` opens the interactive viewer. Ignored when rendering frames.
@@ -981,11 +990,12 @@ Rendered frames:"
 
         writeln!(
             out,
-            "  t={time:<5}  {:>3} draws  {:>5} tris  fingerprint {:016x}  ->  {}",
+            "  t={time:<5}  {:>3} draws  {:>5} tris  fingerprint {:016x}  ->  {}{}",
             stats.draw_calls,
             stats.triangles,
             image.fingerprint(),
-            path.display()
+            path.display(),
+            left_out(stats.skipped_meshes)
         )?;
     }
 

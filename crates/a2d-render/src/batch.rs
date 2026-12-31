@@ -85,7 +85,8 @@ pub struct FrameGeometry {
     pub batches: Vec<DrawBatch>,
     /// Masks, in the order the render list declared them.
     pub masks: Vec<MaskShape>,
-    /// Meshes dropped for being malformed. Non-zero means an emitter bug.
+    /// Meshes and masks left out: malformed, which is an emitter bug, or reaching
+    /// out of all bounds, as those of a damaged model may.
     pub skipped_meshes: usize,
 }
 
@@ -113,6 +114,16 @@ impl FrameGeometry {
     }
 }
 
+/// How far from the origin a vertex may be, on each axis. Zoomed in, one farther
+/// out can overflow to infinity on the GPU, and on that Windows' software renderer
+/// hangs until the device is lost.
+const FARTHEST: f32 = 1e30;
+
+/// A NaN does no harm there, so it does not count.
+fn out_of_reach(vertices: &[Vec2]) -> bool {
+    vertices.iter().any(|v| v.x.abs() > FARTHEST || v.y.abs() > FARTHEST)
+}
+
 /// Builds frame geometry from a render list, reusing `out`'s allocations.
 ///
 /// Meshes are drawn in `z_order`, stably, so an emitter that pushed out of
@@ -126,6 +137,10 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
     // Masks first, so their geometry is in the buffer before any batch that
     // references one.
     for (i, mask) in list.masks().iter().enumerate() {
+        if out_of_reach(&mask.vertices) {
+            out.skipped_meshes += 1;
+            continue; // what it clips is then not drawn
+        }
         let start = out.indices.len() as u32;
         append_mask(mask, out);
         let end = out.indices.len() as u32;
@@ -154,9 +169,9 @@ pub fn build(list: &RenderList, out: &mut FrameGeometry) {
         if mesh.indices.is_empty() || mesh.vertices.is_empty() {
             continue;
         }
-        if !mesh.is_well_formed() {
-            // Emitting this would read out of bounds on the GPU. Drop it and
-            // count it, so the caller can surface an emitter bug.
+        if !mesh.is_well_formed() || out_of_reach(&mesh.vertices) {
+            // Emitting this would read out of bounds on the GPU, or hang it. Drop
+            // it and count it, so the caller can surface an emitter bug.
             out.skipped_meshes += 1;
             continue;
         }
@@ -461,6 +476,32 @@ mod tests {
         let g = build_list(&list);
         assert_eq!(g.skipped_meshes, 0);
         assert_eq!(g.triangle_count(), 16);
+    }
+
+    #[test]
+    fn what_reaches_out_of_all_bounds_is_not_drawn_and_the_rest_is() {
+        for (far, fits) in
+            [(1e30, true), (2e30, false), (f32::INFINITY, false), (f32::NEG_INFINITY, false), (f32::NAN, true)]
+        {
+            for corner in [Vec2::new(far, 0.0), Vec2::new(0.0, far)] {
+                let mut list = RenderList::new();
+                let outline = list.push_mask(vec![Vec2::ZERO, corner, Vec2::new(0.0, 1.0)]);
+                let near = list.push_mask(vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]);
+                for (z, mask) in [(0, Some(outline)), (1, Some(near)), (2, None), (3, None)] {
+                    let mut mesh = RenderMesh { clipping_mask: mask, ..quad(z, z) };
+                    if z == 2 {
+                        mesh.vertices[1] = corner;
+                    }
+                    list.push_mesh(mesh);
+                }
+                let g = build_list(&list);
+                let shown = |b: &&DrawBatch| b.mask.is_none_or(|id| g.mask(id).is_some());
+                let shown: Vec<_> = g.batches.iter().filter(shown).map(|b| b.texture.0).collect();
+                assert_eq!(shown, if fits { vec![0, 1, 2, 3] } else { vec![1, 3] }, "{corner:?}");
+                assert_eq!(g.skipped_meshes, if fits { 0 } else { 2 });
+                assert!(!g.vertices.iter().any(|v| v.position.iter().any(|x| x.abs() > FARTHEST)));
+            }
+        }
     }
 
     #[test]

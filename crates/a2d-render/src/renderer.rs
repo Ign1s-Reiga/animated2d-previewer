@@ -47,7 +47,7 @@ pub struct FrameStats {
     /// Batches whose texture id resolved to nothing at all. Non-zero means the
     /// caller uploaded fewer pages than the model references.
     pub missing_textures: usize,
-    /// Meshes the batcher refused as malformed.
+    /// Meshes and masks the batcher left out, as malformed or out of all bounds.
     pub skipped_meshes: usize,
 }
 
