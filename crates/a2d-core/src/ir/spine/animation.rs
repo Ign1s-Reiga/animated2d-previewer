@@ -403,11 +403,25 @@ impl Animation {
 
 /// Finds the index of the last keyframe at or before `time`.
 ///
-/// Returns `None` when `time` precedes the first key. Keys are required to be
-/// sorted by time; decoders sort them, so this can binary search. Where a damaged
-/// file breaks that, as with a time that is no number, some key or `None` comes back.
+/// Returns `None` when `time` precedes the first key. Keys are meant to be sorted
+/// by time, but the binary decoders keep the order of the file, and a few real
+/// exports hold some that are not. So the first key is asked about on its own.
 pub fn search_keys<T>(keys: &[T], time: f32, key_time: impl Fn(&T) -> f32) -> Option<usize> {
-    keys.partition_point(|key| key_time(key) <= time).checked_sub(1)
+    if keys.is_empty() || time < key_time(&keys[0]) {
+        return None;
+    }
+    // Upper bound: first index with key_time > time.
+    let (mut lo, mut hi) = (0usize, keys.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if key_time(&keys[mid]) <= time {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    // Nothing is found where a damaged file holds a time that is no number.
+    lo.checked_sub(1)
 }
 
 #[cfg(test)]
@@ -458,6 +472,14 @@ mod tests {
         assert_eq!(search_keys(&scalar_keys(&[f32::NAN]), 1.0, |k| k.time), None);
         assert_eq!(search_keys(&scalar_keys(&[f32::NAN, f32::NAN, 2.0]), 1.0, |k| k.time), None);
         assert_eq!(search_keys(&scalar_keys(&[0.0, 1.0]), f32::NAN, |k| k.time), None);
+    }
+
+    /// A few real exports hold keys that are not sorted. Nothing shows before the
+    /// time of the first one, whatever comes after it.
+    #[test]
+    fn key_search_waits_for_the_first_key_where_later_ones_are_earlier() {
+        let keys = scalar_keys(&[2.0, 1.0, 6.0, 1.0]);
+        assert_eq!(search_keys(&keys, 1.5, |k| k.time), None);
     }
 
     #[test]
