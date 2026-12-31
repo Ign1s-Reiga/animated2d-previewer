@@ -355,7 +355,10 @@ impl LoadedModel {
     ///
     /// Who reacts: a model with hit areas only when the click hits one; a
     /// model without any, when the point lies inside a triangle of the meshes
-    /// it emits now. The reaction is a random one of
+    /// it emits now. On such a triangle beside the hit areas, a model at rest
+    /// does with the next update what it would do by itself later: in 271 real
+    /// models the areas cover only about an eighth of the character. The
+    /// reaction is a random one of
     /// [`reaction_candidates`], never the one played last, played once and then
     /// followed by the resting animation. An animation that hands back to the
     /// resting one by the source's own word goes through that hand-back (its
@@ -378,14 +381,15 @@ impl LoadedModel {
             return Ok(None);
         }
         let hit = self.model.hit_test(point.x, point.y).map(|h| h.0);
-        if self.model.has_hit_areas() {
-            if hit.is_none() {
-                return Ok(None);
-            }
-        } else {
+        let areas = self.model.has_hit_areas();
+        if !areas || hit.is_none() {
             let mut list = RenderList::new();
             self.model.emit(&mut list);
-            if !point_on_character(&list, point) {
+            let on_character = point_on_character(&list, point);
+            if on_character && areas {
+                self.idle.hasten();
+            }
+            if !on_character || areas {
                 return Ok(None);
             }
         }
@@ -2034,9 +2038,20 @@ mod tests {
     fn a_model_with_hit_areas_reacts_only_when_a_click_hits_one() {
         let (model, log) = emotions();
         let mut lm = resting(model, &log, true, None, true);
-        // On the body but on no hit area: nothing, even though a body is there.
+        // On the body but on no hit area: no reaction, but the idle timer runs out.
+        lm.update(FRAME, false).unwrap();
+        assert_eq!(lm.react(OUTSIDE, MIX, false).unwrap(), None);
+        assert_eq!(lm.update(FRAME, false).unwrap(), None, "beside the character");
         assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
         assert!(log.lock().unwrap().played.is_empty());
+        let due = lm.update(FRAME, false).unwrap().expect("a variation at once");
+        lm.start_idle_variation(&due, Some("idle"), MIX).unwrap();
+        // Not once more when it is over.
+        assert_eq!(lm.react(INSIDE, MIX, false).unwrap(), None);
+        assert_eq!(lm.update(FRAME, false).unwrap(), None);
+        log.lock().unwrap().next = Some("idle".into());
+        assert_eq!(lm.update(FRAME, false).unwrap(), None, "back at rest");
+        assert_eq!(lm.update(FRAME, false).unwrap(), None);
 
         let (model, log) = emotions();
         let mut lm = resting(model, &log, true, Some("Head"), false);

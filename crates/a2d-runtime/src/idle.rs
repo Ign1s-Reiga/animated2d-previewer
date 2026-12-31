@@ -193,6 +193,11 @@ impl IdleDirector {
         chosen
     }
 
+    /// Lets the timer run out, so that the next update returns what is due then.
+    pub fn hasten(&mut self) {
+        self.next_at = self.elapsed;
+    }
+
     /// Restarts the timer, e.g. after the user interacts with the character.
     pub fn reset(&mut self) {
         self.schedule_next();
