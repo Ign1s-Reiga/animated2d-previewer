@@ -954,7 +954,7 @@ fn render_frames(
     // One camera fitted from the setup pose and then held. Refitting per frame
     // would cancel out the very movement the frames exist to show.
     viewer.pose_at(&animation, 0.0)?;
-    let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO);
+    let camera = viewer.camera(viewport, 1.0, a2d_core::Vec2::ZERO, false);
 
     std::fs::create_dir_all(frames_dir).map_err(|e| DecodeError::io(frames_dir.display().to_string(), e))?;
 

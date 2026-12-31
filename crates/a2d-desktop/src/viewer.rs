@@ -652,20 +652,9 @@ impl Viewer {
         Ok(())
     }
 
-    /// A camera framing the active model inside `viewport`.
-    ///
-    /// `scale` multiplies the fitted zoom and `offset` shifts the character, so
-    /// the user's remembered placement is applied on top of a sensible default
-    /// rather than replacing it.
-    pub fn camera(&self, viewport: Viewport, scale: f32, offset: Vec2) -> Camera {
-        let mut camera = Camera::fit(self.active().framing, viewport, 0.1);
-        camera.pixels_per_unit *= scale.max(f32::MIN_POSITIVE);
-        // The offset is in logical pixels, so it converts to model units
-        // through the zoom — otherwise the character would drift as it scales.
-        if camera.pixels_per_unit > 0.0 {
-            camera.center -= Vec2::new(offset.x, offset.y) / camera.pixels_per_unit;
-        }
-        camera
+    /// A camera framing the active model inside `viewport`; see [`frame_camera`].
+    pub fn camera(&self, viewport: Viewport, scale: f32, offset: Vec2, flip_x: bool) -> Camera {
+        frame_camera(self.active().framing, viewport, scale, offset, flip_x)
     }
 
     /// Stores this frame's host inputs for the active model. The next
@@ -710,6 +699,28 @@ impl Viewer {
         let settings = FrameSettings::new(viewport, camera).with_clear_color(clear);
         self.renderer.render(view, format, settings, &self.list)
     }
+}
+
+/// A camera showing `framing`, the box of a model that is not mirrored, inside
+/// `viewport`.
+///
+/// `scale` multiplies the fitted zoom and `offset` shifts the character, so
+/// the user's remembered placement is applied on top of a sensible default
+/// rather than replacing it.
+fn frame_camera(framing: Aabb, viewport: Viewport, scale: f32, offset: Vec2, flip_x: bool) -> Camera {
+    let mut camera = Camera::fit(framing, viewport, 0.1);
+    // A model is mirrored about its own zero line, which need not run through
+    // the middle of its box: it has to be looked for on the other side.
+    if flip_x {
+        camera.center.x = -camera.center.x;
+    }
+    camera.pixels_per_unit *= scale.max(f32::MIN_POSITIVE);
+    // The offset is in logical pixels, so it converts to model units
+    // through the zoom — otherwise the character would drift as it scales.
+    if camera.pixels_per_unit > 0.0 {
+        camera.center -= Vec2::new(offset.x, offset.y) / camera.pixels_per_unit;
+    }
+    camera
 }
 
 /// A pointer position from a screen position and the client area's origin on
@@ -1079,6 +1090,24 @@ mod tests {
         assert_eq!(look_target(false, &camera, viewport, cursor), None);
         assert!(look_target(true, &camera, viewport, cursor).is_some());
         assert_eq!(look_target(true, &camera, viewport, None), None);
+    }
+
+    #[test]
+    fn a_mirrored_character_stays_in_its_place_in_the_window() {
+        // Its box is all on one side of the line it is mirrored about.
+        let framing = Aabb::new(Vec2::new(10.0, 0.0), Vec2::new(30.0, 40.0));
+        let viewport = Viewport::new(400, 500);
+        for offset in [Vec2::ZERO, Vec2::new(25.0, -10.0)] {
+            let place = |flip_x: bool| {
+                let camera = frame_camera(framing, viewport, 1.5, offset, flip_x);
+                let sides = if flip_x { (-framing.max.x, -framing.min.x) } else { (framing.min.x, framing.max.x) };
+                let ndc = |x, y| camera.model_to_ndc(Vec2::new(x, y), viewport);
+                (ndc(sides.0, framing.min.y), ndc(sides.1, framing.max.y))
+            };
+            let (plain, mirrored) = (place(false), place(true));
+            assert!((plain.0 - mirrored.0).length() < 1e-5, "{plain:?} {mirrored:?}");
+            assert!((plain.1 - mirrored.1).length() < 1e-5, "{plain:?} {mirrored:?}");
+        }
     }
 
     fn inputs(pointer: Option<Vec2>, follow: bool, flip_x: bool) -> FrameInputs {
