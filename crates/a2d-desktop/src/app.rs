@@ -111,6 +111,9 @@ const REFRESH_CHECK: u64 = 128;
 /// alone, and opening it takes several.
 const IDLE_WAKE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 50 } else { 250 });
 
+/// How often changed settings are saved.
+const AUTOSAVE: Duration = Duration::from_secs(5);
+
 /// When to wake next if the viewer should sleep instead of drawing: while the
 /// window is minimized, or the picture of a paused character is `still` the
 /// right one. A hidden (scripted) run counts as visible; it draws straight from
@@ -425,6 +428,7 @@ pub fn run_with(
         active_since: None,
         frames: 0,
         saved: false,
+        autosave_at: started + AUTOSAVE,
         backend: "none".to_string(),
         alpha_mode: "none".to_string(),
         failure: None,
@@ -770,6 +774,8 @@ struct App {
     /// Whether settings have already been written, so the belt-and-braces save
     /// after the loop does not overwrite them with a torn-down state.
     saved: bool,
+    /// When to look for changed settings again.
+    autosave_at: Instant,
     /// Backend and alpha mode of the surface in use, for the run summary.
     backend: String,
     alpha_mode: String,
@@ -1532,26 +1538,60 @@ impl App {
         self.rebuild_tray();
     }
 
+    /// Saves on the way out, also where nothing changed: the viewer that closed
+    /// last is the one to reopen.
     fn save_config(&mut self, report: &mut LoadReport) {
+        if !self.saved {
+            self.saved = true;
+            self.write_config(true, report);
+        }
+    }
+
+    /// Saves now and then, so that little is lost where the viewer is ended
+    /// instead of quit, as when the system shuts down.
+    fn autosave(&mut self) {
+        let now = Instant::now();
+        if now >= self.autosave_at {
+            self.autosave_at = now + AUTOSAVE;
+            let mut report = LoadReport::new();
+            self.write_config(false, &mut report);
+            self.report.absorb(report);
+        }
+    }
+
+    fn write_config(&mut self, quitting: bool, report: &mut LoadReport) {
         // With `keep_file` the user was told at load that nothing is saved.
-        if self.saved || self.config.keep_file {
+        if self.config.keep_file {
             return;
         }
-        self.saved = true;
-        // What another viewer saved since this one started stays.
-        let (mut config, reloaded) = self.config.reload();
-        report.absorb(reloaded);
-        if let Some(place) = self.window_place() {
-            self.state.set_place(place);
-            config.window.position = place.position.or(config.window.position);
-            config.window.size = place.size;
-            config.window.size_is_physical = false;
-            config.version = CONFIG_VERSION;
-        }
-        self.state.write_into(&mut config);
-        if let Err(e) = config.save() {
-            report.note(format!("settings could not be saved: {e}"));
-        }
+        let place = self.window_place();
+        self.state.set_window(place);
+        let known = &mut self.config;
+        self.state.save(quitting, |state| {
+            // What another viewer saved since this one last did stays.
+            let (mut config, reloaded) = known.reload();
+            report.absorb(reloaded);
+            if let Some(place) = place.filter(|_| quitting) {
+                config.window.position = place.position.or(config.window.position);
+                config.window.size = place.size;
+                config.window.size_is_physical = false;
+                config.version = CONFIG_VERSION;
+            }
+            state.write_into(&mut config);
+            match config.save() {
+                Ok(()) => {
+                    *known = config;
+                    true
+                }
+                Err(e) => {
+                    // Until then it is tried again.
+                    if quitting {
+                        report.note(format!("settings could not be saved: {e}"));
+                    }
+                    false
+                }
+            }
+        });
     }
 }
 
@@ -1738,6 +1778,7 @@ impl ApplicationHandler<MenuFrame> for App {
         if let Some(active) = self.active.as_ref().filter(|_| self.asleep) {
             ask_for_loss(active.viewer.gpu());
         }
+        self.autosave();
         match self.recover() {
             Ok(false) => {}
             Ok(true) => {

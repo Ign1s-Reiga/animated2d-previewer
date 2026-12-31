@@ -27,9 +27,10 @@
 //! every system, on Linux with a virtual screen.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use a2d_desktop::{Config, Place, CONFIG_DIR_ENV};
 
@@ -287,6 +288,38 @@ fn a_second_run_restores_what_the_first_one_saved() {
 }
 
 #[test]
+fn a_viewer_that_is_ended_instead_of_quit_has_saved_its_settings() {
+    let (_dir, package, config_dir) = prepare("ended");
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // It quits by itself only in case this test cannot end it.
+    let mut viewer = Command::new(env!("CARGO_BIN_EXE_animated2d"))
+        .arg("preview")
+        .arg(&package)
+        .args(["--hidden", "--exit-after", "300"])
+        .env(CONFIG_DIR_ENV, &config_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the animated2d binary should be runnable");
+    let started = Instant::now();
+    let (mut saved, mut exited, mut closed_at) = (false, None, None);
+    while !saved && exited.is_none() && started.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+        let (config, _) = Config::load_from(&config_dir.join("config.json"));
+        saved = config.active_model().is_some_and(|m| m.package == package && m.place.is_some());
+        closed_at = config.window.position;
+        exited = viewer.try_wait().expect("the viewer should be there to ask");
+    }
+    let _ = viewer.kill();
+    let _ = viewer.wait();
+    if exited.is_some() && std::env::var("A2D_REQUIRE_GPU").is_err() {
+        return eprintln!("skipping: this machine cannot open a viewer window");
+    }
+    assert!(saved && exited.is_none(), "saved: {saved}, exited: {exited:?}");
+    assert_eq!(closed_at, None, "a new viewer would open on top of the running one");
+}
+
+#[test]
 fn quitting_keeps_what_another_viewer_saved_meanwhile() {
     let (dir, package, config_dir) = prepare("shared");
     let config_file = config_dir.join("config.json");
@@ -306,7 +339,7 @@ fn quitting_keeps_what_another_viewer_saved_meanwhile() {
         move || {
             while std::fs::read_to_string(&config_file).map_or(true, |text| text.contains("gone.a2dpack")) {
                 assert!(!quit.load(Ordering::Relaxed), "the viewer never forgot the deleted package");
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
             }
             let (mut config, _) = Config::load_from(&config_file);
             config.models[0].scale = 2.5;
