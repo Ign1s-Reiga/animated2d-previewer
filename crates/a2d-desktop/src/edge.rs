@@ -133,6 +133,21 @@ pub fn standing(size: (u32, u32), height: u32, room: i32, limits: (f64, f64)) ->
     ((width, height), ((size.0 as i32 - width as i32) / 2, -up))
 }
 
+/// How far a window at `at` has to move for `frame` to stand at `spot` of `area`, a
+/// position and a size, all in physical pixels. The frame is the left, top, right
+/// and bottom of what counts in the window, from the window's corner. The spot is
+/// the share of the free room that stays at its left and above it: 0 puts it at
+/// the left or upper edge, 1 at the right or lower one, also where it is larger
+/// than the area.
+pub fn to_spot(at: (i32, i32), frame: [f32; 4], area: ((i32, i32), (u32, u32)), spot: (f32, f32)) -> (i32, i32) {
+    let [left, top, right, bottom] = frame;
+    let step = |at: i32, from: f32, to: f32, start: i32, len: u32, share: f32| {
+        let goal = start as f32 + (len as f32 - (to - from)) * share;
+        (goal - from).round() as i32 - at
+    };
+    (step(at.0, left, right, area.0 .0, area.1 .0, spot.0), step(at.1, top, bottom, area.0 .1, area.1 .1, spot.1))
+}
+
 /// Whether `point` lies inside the rectangle at `origin` of `size`, all in
 /// physical screen pixels. Right and bottom edges are exclusive.
 pub fn point_in_rect(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) -> bool {
@@ -175,6 +190,29 @@ mod tests {
         ] {
             assert_eq!(standing(size, height, room, (64.0, 8000.0)), expected, "{size:?} to {height}, {room} above");
         }
+    }
+
+    #[test]
+    fn a_spot_puts_the_frame_and_not_the_window_at_the_edge() {
+        // A narrow character in the middle of a wide window, on a screen left of
+        // the main one with a bar along its lower edge.
+        let (at, frame) = ((-500, 300), [150.0, 10.0, 250.0, 290.0]);
+        let area = ((-1280, 200), (1280, 680));
+        for (spot, stands_at) in [
+            ((0.0, 0.0), (-1280, 200)),
+            ((1.0, 0.0), (-100, 200)),
+            ((0.5, 0.5), (-690, 400)),
+            ((0.0, 1.0), (-1280, 600)),
+            ((1.0, 1.0), (-100, 600)),
+        ] {
+            let (x, y) = to_spot(at, frame, area, spot);
+            assert_eq!((at.0 + x + 150, at.1 + y + 10), stands_at, "{spot:?}");
+            assert_eq!(to_spot((at.0 + x, at.1 + y), frame, area, spot), (0, 0), "{spot:?} is where it stays");
+        }
+        // Taller than the screen: the feet stay on it, or the head.
+        let tall = [0.0, 0.0, 100.0, 1000.0];
+        assert_eq!(to_spot((0, 0), tall, area, (0.0, 1.0)), (-1280, -120));
+        assert_eq!(to_spot((0, 0), tall, area, (0.0, 0.0)), (-1280, 200));
     }
 
     #[test]

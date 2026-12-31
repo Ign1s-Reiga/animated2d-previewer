@@ -24,7 +24,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId, WindowLevel};
 
 use crate::config::{
-    absolute_path, has_manifest, is_dead_entry, Config, Place, CONFIG_VERSION, HEIGHTS, MAX_WINDOW, MIN_WINDOW,
+    absolute_path, has_manifest, is_dead_entry, Config, Place, CENTER, CONFIG_VERSION, HEIGHTS, MAX_WINDOW, MIN_WINDOW,
+    SPOTS,
 };
 use crate::edge::{self, EdgeZone};
 use crate::pacing::{FrameClock, PacingStats};
@@ -1400,6 +1401,42 @@ impl App {
         }
     }
 
+    /// Moves the window for the character in it to stand at `spot` of its screen, or
+    /// of the next one. It works with click-through on.
+    fn move_to(&self, spot: (f32, f32), next_screen: bool) {
+        let Some(active) = self.active.as_ref().filter(|_| self.window_place().is_some()) else { return };
+        let window = &active.window;
+        let Some(mut screen) = window.current_monitor() else { return };
+        if next_screen {
+            let screens: Vec<_> = window.available_monitors().collect();
+            let after = screens.iter().position(|s| *s == screen).map_or(0, |i| i + 1);
+            screen = screens.into_iter().cycle().nth(after).unwrap_or(screen);
+        }
+        // Nothing comes back for a screen that is gone, and asking winit for its
+        // size would panic.
+        #[cfg(windows)]
+        let Some(area) = crate::composition::work_area(&screen) else {
+            return;
+        };
+        #[cfg(not(windows))]
+        let area = (screen.position().into(), screen.size().into());
+        // Windows rescales a window that arrives on a screen with another scale
+        // factor, so the first step may not be the last.
+        for _ in 0..4 {
+            let (Ok(at), Ok(inside)) = (window.outer_position(), window.inner_position()) else { return };
+            let size = window.inner_size();
+            let viewport =
+                Viewport { width: size.width, height: size.height, scale_factor: window.scale_factor() as f32 };
+            let flip = self.state.flip_x();
+            let camera = active.viewer.camera(viewport, self.state.scale(), self.state.offset(), flip);
+            let step = edge::to_spot(inside.into(), active.viewer.frame(&camera, viewport, flip), area, spot);
+            if step == (0, 0) {
+                break;
+            }
+            window.set_outer_position(PhysicalPosition::new(at.x + step.0, at.y + step.1));
+        }
+    }
+
     fn handle_command(&mut self, command: TrayCommand, event_loop: &ActiveEventLoop) {
         match command {
             TrayCommand::Quit => {
@@ -1437,6 +1474,12 @@ impl App {
             }
             TrayCommand::SelectSpeed(index) => self.state.select_speed(index),
             TrayCommand::SelectHeight(index) => self.select_height(index),
+            TrayCommand::MoveTo(index) => {
+                if let Some((_, spot)) = SPOTS.get(index) {
+                    self.move_to(*spot, false);
+                }
+            }
+            TrayCommand::NextScreen => self.move_to(CENTER, true),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
             TrayCommand::NextModel => {

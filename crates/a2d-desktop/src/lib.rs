@@ -30,9 +30,9 @@
 //! | `R` | reset size and position |
 //! | `Esc` | quit |
 //!
-//! Every key above is also in the tray menu; the mouse actions (moving,
-//! clicking, scaling, resizing, dropping) are not. The tray stays reachable
-//! when click-through is on and the window receives no mouse events.
+//! Every key above is also in the tray menu, with a choice of sizes and places
+//! for the window; clicking, scaling and dropping are not. The tray stays
+//! reachable when click-through is on and the window receives no mouse events.
 //!
 //! A click is a press released before the pointer has moved about 4 logical
 //! pixels; past that it is a drag. A model that declares hit areas reacts only
@@ -61,8 +61,8 @@
 //! background. Other platforms use the ordinary surface path unchanged.
 //!
 //! The `composition` module (Windows only) holds the crate's Win32 FFI, the one
-//! place it uses `unsafe`: the DirectComposition setup, the global cursor query
-//! and the console calls. Everything else is `deny(unsafe_code)`.
+//! place it uses `unsafe`: the DirectComposition setup, the global cursor query,
+//! the room beside the taskbar and the console calls. Everything else is `deny(unsafe_code)`.
 
 #![deny(unsafe_code)]
 

@@ -657,6 +657,12 @@ impl Viewer {
         frame_camera(self.active().framing, viewport, scale, offset, flip_x)
     }
 
+    /// Where the active model's frame is in the window, as that `camera` shows it:
+    /// left, top, right and bottom in physical pixels, no further than the edges.
+    pub(crate) fn frame(&self, camera: &Camera, viewport: Viewport, flip_x: bool) -> [f32; 4] {
+        frame_in_window(self.active().framing, camera, viewport, flip_x)
+    }
+
     /// Stores this frame's host inputs for the active model. The next
     /// [`update`](Viewer::update) applies them through [`step_model`], before
     /// evaluating, so the pose agrees with what is drawn.
@@ -721,6 +727,20 @@ fn frame_camera(framing: Aabb, viewport: Viewport, scale: f32, offset: Vec2, fli
         camera.center -= Vec2::new(offset.x, offset.y) / camera.pixels_per_unit;
     }
     camera
+}
+
+/// See [`Viewer::frame`]. The whole window where there is no box.
+fn frame_in_window(framing: Aabb, camera: &Camera, viewport: Viewport, flip_x: bool) -> [f32; 4] {
+    let (width, height) = (viewport.width as f32, viewport.height as f32);
+    if framing.is_empty() {
+        return [0.0, 0.0, width, height];
+    }
+    let (left, right) = if flip_x { (-framing.max.x, -framing.min.x) } else { (framing.min.x, framing.max.x) };
+    let low = camera.model_to_ndc(Vec2::new(left, framing.min.y), viewport);
+    let high = camera.model_to_ndc(Vec2::new(right, framing.max.y), viewport);
+    let x = |ndc: f32| ((ndc + 1.0) / 2.0 * width).clamp(0.0, width);
+    let y = |ndc: f32| ((1.0 - ndc) / 2.0 * height).clamp(0.0, height);
+    [x(low.x), y(high.y), x(high.x), y(low.y)]
 }
 
 /// A pointer position from a screen position and the client area's origin on
@@ -1108,6 +1128,26 @@ mod tests {
             assert!((plain.0 - mirrored.0).length() < 1e-5, "{plain:?} {mirrored:?}");
             assert!((plain.1 - mirrored.1).length() < 1e-5, "{plain:?} {mirrored:?}");
         }
+    }
+
+    #[test]
+    fn the_frame_in_the_window_is_what_the_camera_shows() {
+        let framing = Aabb::new(Vec2::new(10.0, 0.0), Vec2::new(30.0, 40.0));
+        let viewport = Viewport::new(1000, 500);
+        let frame = |scale: f32, offset: Vec2, flip_x: bool| {
+            let camera = frame_camera(framing, viewport, scale, offset, flip_x);
+            frame_in_window(framing, &camera, viewport, flip_x)
+        };
+        let same =
+            |a: [f32; 4], b: [f32; 4]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01), "{a:?} {b:?}");
+        // 90% of the height, and in the middle of a window much wider than that.
+        for flip_x in [false, true] {
+            same(frame(1.0, Vec2::ZERO, flip_x), [387.5, 25.0, 612.5, 475.0]);
+            same(frame(1.0, Vec2::new(100.0, 0.0), flip_x), [487.5, 25.0, 712.5, 475.0]);
+        }
+        same(frame(2.0, Vec2::ZERO, false), [275.0, 0.0, 725.0, 500.0]); // cut off at the window's edges
+        let whole = frame_in_window(Aabb::EMPTY, &Camera::default(), viewport, false);
+        assert_eq!(whole, [0.0, 0.0, 1000.0, 500.0]);
     }
 
     fn inputs(pointer: Option<Vec2>, follow: bool, flip_x: bool) -> FrameInputs {

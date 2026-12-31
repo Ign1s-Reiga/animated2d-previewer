@@ -8,7 +8,7 @@
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::config::{HEIGHTS, SPEEDS};
+use crate::config::{HEIGHTS, SPEEDS, SPOTS};
 use crate::state::{ModelEntry, ViewerState};
 
 /// Why the tray could not be created.
@@ -46,6 +46,10 @@ pub enum TrayCommand {
     SelectSpeed(usize),
     /// An index into [`HEIGHTS`].
     SelectHeight(usize),
+    /// An index into [`SPOTS`].
+    MoveTo(usize),
+    /// To the middle of the next screen.
+    NextScreen,
     NextAnimation,
     SelectAnimation(usize),
     NextModel,
@@ -64,6 +68,7 @@ const ID_FOLLOW: &str = "follow-cursor";
 const ID_HALF_RATE: &str = "half-rate";
 const ID_FLIP: &str = "mirror";
 const ID_RESET: &str = "reset-placement";
+const ID_SCREEN: &str = "next-screen";
 
 /// Maps a menu id back to the command it stands for.
 ///
@@ -79,6 +84,7 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
         ID_HALF_RATE => return Some(TrayCommand::ToggleHalfRate),
         ID_FLIP => return Some(TrayCommand::ToggleFlip),
         ID_RESET => return Some(TrayCommand::ResetPlacement),
+        ID_SCREEN => return Some(TrayCommand::NextScreen),
         _ => {}
     }
     if let Some(rest) = id.strip_prefix("model:") {
@@ -95,6 +101,9 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
     }
     if let Some(rest) = id.strip_prefix("height:") {
         return rest.parse().ok().map(TrayCommand::SelectHeight);
+    }
+    if let Some(rest) = id.strip_prefix("spot:") {
+        return rest.parse().ok().map(TrayCommand::MoveTo);
     }
     None
 }
@@ -117,6 +126,10 @@ fn speed_id(index: usize) -> String {
 
 fn height_id(index: usize) -> String {
     format!("height:{index}")
+}
+
+fn spot_id(index: usize) -> String {
+    format!("spot:{index}")
 }
 
 /// Which of [`SPEEDS`] is in use. A config edited by hand may hold another.
@@ -213,6 +226,12 @@ impl Tray {
             size_menu.append(&MenuItem::with_id(height_id(i), format!("{height}% of screen height"), true, None))?;
         }
         menu.append(&size_menu)?;
+        let position_menu = Submenu::new("Position", true);
+        for (i, (name, _)) in SPOTS.iter().enumerate() {
+            position_menu.append(&MenuItem::with_id(spot_id(i), name, true, None))?;
+        }
+        position_menu.append(&MenuItem::with_id(ID_SCREEN, "Next screen", true, None))?;
+        menu.append(&position_menu)?;
         menu.append(&always_on_top)?;
         menu.append(&click_through)?;
         let follow_cursor = CheckMenuItem::with_id(ID_FOLLOW, "Follow cursor", true, state.follow_cursor(), None);
@@ -364,6 +383,7 @@ mod tests {
         assert_eq!(command_for(ID_HALF_RATE), Some(TrayCommand::ToggleHalfRate));
         assert_eq!(command_for(ID_FLIP), Some(TrayCommand::ToggleFlip));
         assert_eq!(command_for(ID_RESET), Some(TrayCommand::ResetPlacement));
+        assert_eq!(command_for(ID_SCREEN), Some(TrayCommand::NextScreen));
     }
 
     #[test]
@@ -389,6 +409,7 @@ mod tests {
             assert_eq!(command_for(&animation_id(i)), Some(TrayCommand::SelectAnimation(i)));
             assert_eq!(command_for(&speed_id(i)), Some(TrayCommand::SelectSpeed(i)));
             assert_eq!(command_for(&height_id(i)), Some(TrayCommand::SelectHeight(i)));
+            assert_eq!(command_for(&spot_id(i)), Some(TrayCommand::MoveTo(i)));
         }
     }
 
