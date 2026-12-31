@@ -56,6 +56,8 @@ pub enum TrayCommand {
     SelectModel(usize),
     /// Shows this model in a second viewer.
     OpenModel(usize),
+    /// Takes a model off the list.
+    RemoveModel(usize),
     ResetPlacement,
 }
 
@@ -93,6 +95,9 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
     if let Some(rest) = id.strip_prefix("open:") {
         return rest.parse().ok().map(TrayCommand::OpenModel);
     }
+    if let Some(rest) = id.strip_prefix("remove:") {
+        return rest.parse().ok().map(TrayCommand::RemoveModel);
+    }
     if let Some(rest) = id.strip_prefix("animation:") {
         return rest.parse().ok().map(TrayCommand::SelectAnimation);
     }
@@ -114,6 +119,10 @@ pub fn model_id(index: usize) -> String {
 
 pub fn open_id(index: usize) -> String {
     format!("open:{index}")
+}
+
+fn remove_id(index: usize) -> String {
+    format!("remove:{index}")
 }
 
 pub fn animation_id(index: usize) -> String {
@@ -149,8 +158,9 @@ pub struct Tray {
     speeds: Vec<CheckMenuItem>,
     /// One per model, or none when there is no choice to make.
     models: Vec<CheckMenuItem>,
-    /// Those that can be opened in a new window, by model index.
-    opens: Vec<(usize, MenuItem)>,
+    /// The items to open one in a new window or to take it off the list, by
+    /// model index.
+    others: Vec<(usize, MenuItem)>,
     /// One per animation of the model the tray was built for, so the check mark
     /// can follow what is showing rather than only what was picked.
     animations: Vec<CheckMenuItem>,
@@ -173,24 +183,31 @@ impl Tray {
 
         // Models, when there is a choice to make.
         let mut model_items = Vec::new();
-        let mut open_items = Vec::new();
-        if state.models().len() > 1 {
+        let mut other_items = Vec::new();
+        if state.others(state.active_index()).next().is_some() {
             let models = Submenu::new("Model", true);
             let open = Submenu::new("Open in new window", true);
+            let remove = Submenu::new("Remove from list", true);
             for (i, entry) in state.models().iter().enumerate() {
                 let active = i == state.active_index();
                 let item = CheckMenuItem::with_id(model_id(i), entry.label(), true, active, None);
+                model_items.push(item.clone());
+                if !state.is_listed(i) {
+                    continue;
+                }
                 models.append(&item)?;
-                model_items.push(item);
                 if entry.reopenable && !active {
-                    let item = MenuItem::with_id(open_id(i), entry.label(), true, None);
-                    open.append(&item)?;
-                    open_items.push((i, item));
+                    for (menu, id) in [(&open, open_id(i)), (&remove, remove_id(i))] {
+                        let item = MenuItem::with_id(id, entry.label(), true, None);
+                        menu.append(&item)?;
+                        other_items.push((i, item));
+                    }
                 }
             }
             menu.append(&models)?;
-            if !open_items.is_empty() {
+            if !other_items.is_empty() {
                 menu.append(&open)?;
+                menu.append(&remove)?;
             }
         }
 
@@ -264,7 +281,7 @@ impl Tray {
             flip,
             speeds,
             models: model_items,
-            opens: open_items,
+            others: other_items,
             animations: animation_items,
         })
     }
@@ -299,7 +316,7 @@ impl Tray {
         if let Some(item) = self.models.get(index) {
             item.set_text(model.label());
         }
-        if let Some((_, item)) = self.opens.iter().find(|(i, _)| *i == index) {
+        for (_, item) in self.others.iter().filter(|(i, _)| *i == index) {
             item.set_text(model.label());
         }
     }
@@ -406,6 +423,7 @@ mod tests {
         for i in [0usize, 1, 7, 1000] {
             assert_eq!(command_for(&model_id(i)), Some(TrayCommand::SelectModel(i)));
             assert_eq!(command_for(&open_id(i)), Some(TrayCommand::OpenModel(i)));
+            assert_eq!(command_for(&remove_id(i)), Some(TrayCommand::RemoveModel(i)));
             assert_eq!(command_for(&animation_id(i)), Some(TrayCommand::SelectAnimation(i)));
             assert_eq!(command_for(&speed_id(i)), Some(TrayCommand::SelectSpeed(i)));
             assert_eq!(command_for(&height_id(i)), Some(TrayCommand::SelectHeight(i)));

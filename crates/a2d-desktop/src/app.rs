@@ -1602,6 +1602,12 @@ impl App {
             }
             TrayCommand::SelectModel(index) => self.switch.want([index]),
             TrayCommand::OpenModel(index) => self.open_model(index),
+            TrayCommand::RemoveModel(index) => {
+                if self.state.remove_model(index) {
+                    self.switch.no_longer_want(index);
+                    self.rebuild_tray();
+                }
+            }
             TrayCommand::ResetPlacement => {
                 self.state.set_scale(1.0);
                 self.state.set_offset(Vec2::ZERO);

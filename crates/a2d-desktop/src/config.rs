@@ -158,6 +158,10 @@ pub struct Config {
     /// Index into `models`. Out-of-range values are clamped on load.
     #[serde(default)]
     pub active: usize,
+    /// Packages the user took off the list, so that a viewer still open does not
+    /// write them back. One that is opened again leaves it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<PathBuf>,
     /// Set on load when the file could be neither used nor copied. Saving is
     /// then refused, so that what the user had is not replaced.
     #[serde(skip)]
@@ -171,6 +175,7 @@ impl Default for Config {
             window: WindowConfig::default(),
             models: Vec::new(),
             active: 0,
+            removed: Vec::new(),
             keep_file: false,
         }
     }
@@ -197,6 +202,7 @@ impl Config {
             return at;
         }
         self.models.push(ModelConfig::new(package));
+        self.removed.retain(|p| p != package);
         self.active = self.models.len() - 1;
         self.active
     }
@@ -239,29 +245,37 @@ impl Config {
         }
     }
 
+    /// Drops the remembered models `which` picks, and returns their paths. The
+    /// active selection follows its model, or falls back to the first.
+    pub fn forget_models(&mut self, which: impl Fn(&Path) -> bool) -> Vec<String> {
+        let active = self.active_model().map(|m| m.package.clone());
+        let mut forgotten = Vec::new();
+        self.models.retain(|m| {
+            let forget = which(&m.package);
+            if forget {
+                forgotten.push(m.package.display().to_string());
+            }
+            !forget
+        });
+        if !forgotten.is_empty() {
+            self.active = active.and_then(|a| self.models.iter().position(|m| m.package == a)).unwrap_or(0);
+        }
+        forgotten
+    }
+
     /// Drops remembered models that `is_dead` says can never be opened again.
     ///
     /// A dead entry would otherwise be reported as unloadable on every start,
     /// forever. The predicate must be conservative (see [`is_dead_entry`]):
     /// forgetting loses the model's scale, offset and animation. An entry that
-    /// is merely unreachable or fails to load stays, with its warning. The
-    /// active selection follows its model, or falls back to the first. Reports
+    /// is merely unreachable or fails to load stays, with its warning. Reports
     /// once, naming every path. Returns whether anything was dropped, i.e.
     /// whether the config needs saving.
     pub fn forget_dead_models(&mut self, is_dead: impl Fn(&Path) -> bool, report: &mut LoadReport) -> bool {
-        let active = self.active_model().map(|m| m.package.clone());
-        let mut forgotten = Vec::new();
-        self.models.retain(|m| {
-            let dead = is_dead(&m.package);
-            if dead {
-                forgotten.push(m.package.display().to_string());
-            }
-            !dead
-        });
+        let forgotten = self.forget_models(is_dead);
         if forgotten.is_empty() {
             return false;
         }
-        self.active = active.and_then(|a| self.models.iter().position(|m| m.package == a)).unwrap_or(0);
         report.note(format!(
             "forgot {} remembered model(s) that no longer exist: {}",
             forgotten.len(),
@@ -319,6 +333,8 @@ impl Config {
             }
         }
         self.models = merged;
+        // Rewritten to the path of one that was taken off the list, it is on it again.
+        self.removed.retain(|p| self.models.iter().all(|m| m.package != *p));
         // An out-of-range pointer is `sanitize`'s to repair, not ours.
         if let Some(at) = new_active {
             self.active = at;
@@ -602,6 +618,7 @@ mod tests {
                 ModelConfig::new("villain.a2dpack"),
             ],
             active: 1,
+            removed: Vec::new(),
             keep_file: false,
         }
     }
@@ -733,9 +750,11 @@ mod tests {
         let mut config = Config {
             models: vec![ModelConfig::new(here.clone()), settled("hero.a2dpack", 4.0)],
             active: 1,
+            removed: vec![here.clone(), "other.a2dpack".into()],
             ..Config::default()
         };
         assert!(config.migrate_relative_entries(|p| p == here));
+        assert_eq!(config.removed, [PathBuf::from("other.a2dpack")], "what is listed is not removed");
         assert_eq!(config.models.len(), 1);
         assert_eq!((config.active, config.models[0].scale), (0, 4.0));
 
