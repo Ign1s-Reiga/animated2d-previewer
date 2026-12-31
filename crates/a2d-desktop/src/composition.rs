@@ -1,5 +1,5 @@
 //! Windows-only FFI for the crate: a DirectComposition visual for the swapchain
-//! to present into, and the global cursor query.
+//! to present into, the global cursor query, and letting go of the console.
 //!
 //! # Why this exists
 //!
@@ -21,18 +21,23 @@
 //! # Scope of the unsafe code
 //!
 //! This is the only module in the crate allowed to use `unsafe`. Everything
-//! unsafe here is a COM call, the hand-off of a raw visual pointer to wgpu, or
-//! the one `GetCursorPos` call in [`cursor_position`] (winit has no global
-//! pointer query). No Win32 type escapes: callers see [`Composition`] as an
-//! opaque guard and the cursor as a plain pair of integers.
+//! unsafe here is a COM call, the hand-off of a raw visual pointer to wgpu, the
+//! one `GetCursorPos` call in [`cursor_position`] (winit has no global pointer
+//! query), or a console call (the standard library has none). No Win32 type
+//! escapes: callers see [`Composition`] as an opaque guard and the cursor as a
+//! plain pair of integers.
 
 #![allow(unsafe_code)]
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::System::Console::{
+    FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, SetStdHandle, CONSOLE_MODE,
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use winit::window::Window;
 
@@ -71,6 +76,42 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     // and `GetCursorPos` takes no other pointers.
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
     Some((point.x, point.y))
+}
+
+/// Whether no other program uses this one's console.
+fn has_own_console() -> bool {
+    // SAFETY: the buffer is live and writable for the duration of the call, and
+    // its length goes with it. The answer is a count, also where it is too short.
+    unsafe { GetConsoleProcessList(&mut [0]) == 1 }
+}
+
+/// Whether this program has a console to itself, and one with a window.
+pub fn has_own_console_window() -> bool {
+    // SAFETY: takes no arguments.
+    has_own_console() && !unsafe { GetConsoleWindow() }.is_invalid()
+}
+
+/// Lets go of the console, which closes its window, unless another program uses it.
+pub fn leave_own_console() {
+    if !has_own_console() {
+        return;
+    }
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // A console handle dies with the console, and a file opened later may get
+        // the same number: what is printed would then go into that file. Files and
+        // pipes stay.
+        // SAFETY: `mode` is live and writable for the duration of the call, and the
+        // others take no pointers. The standard library asks for the handle anew at
+        // every use, and takes none for a closed stream.
+        unsafe {
+            let mut mode = CONSOLE_MODE::default();
+            if GetStdHandle(stream).is_ok_and(|handle| GetConsoleMode(handle, &mut mode).is_ok()) {
+                let _ = SetStdHandle(stream, HANDLE::default());
+            }
+        }
+    }
+    // SAFETY: takes no arguments.
+    let _ = unsafe { FreeConsole() };
 }
 
 /// Makes a wgpu surface that presents through a DirectComposition visual

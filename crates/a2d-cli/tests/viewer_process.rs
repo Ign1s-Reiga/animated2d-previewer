@@ -287,20 +287,36 @@ fn a_second_run_restores_what_the_first_one_saved() {
     assert_eq!(second.window.size, first.window.size);
 }
 
+/// The names of the programs that `id` started and that still run.
+#[cfg(windows)]
+fn children_of(id: u32) -> String {
+    let query = format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={id}').Name");
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &query])
+        .stdin(Stdio::null())
+        .output()
+        .expect("PowerShell should be runnable");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 #[test]
 fn a_viewer_that_is_ended_instead_of_quit_has_saved_its_settings() {
     let (_dir, package, config_dir) = prepare("ended");
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // It quits by itself only in case this test cannot end it.
-    let mut viewer = Command::new(env!("CARGO_BIN_EXE_animated2d"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_animated2d"));
+    command
         .arg("preview")
         .arg(&package)
         .args(["--hidden", "--exit-after", "300"])
         .env(CONFIG_DIR_ENV, &config_dir)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the animated2d binary should be runnable");
+        .stderr(Stdio::null());
+    // CREATE_NO_WINDOW: a console of its own, as from Explorer, but out of sight.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let mut viewer = command.spawn().expect("the animated2d binary should be runnable");
     let started = Instant::now();
     let (mut saved, mut exited, mut closed_at) = (false, None, None);
     while !saved && exited.is_none() && started.elapsed() < Duration::from_secs(60) {
@@ -310,6 +326,8 @@ fn a_viewer_that_is_ended_instead_of_quit_has_saved_its_settings() {
         closed_at = config.window.position;
         exited = viewer.try_wait().expect("the viewer should be there to ask");
     }
+    #[cfg(windows)]
+    let children = children_of(viewer.id());
     let _ = viewer.kill();
     let _ = viewer.wait();
     if exited.is_some() && std::env::var("A2D_REQUIRE_GPU").is_err() {
@@ -317,6 +335,8 @@ fn a_viewer_that_is_ended_instead_of_quit_has_saved_its_settings() {
     }
     assert!(saved && exited.is_none(), "saved: {saved}, exited: {exited:?}");
     assert_eq!(closed_at, None, "a new viewer would open on top of the running one");
+    #[cfg(windows)]
+    assert!(!children.contains("conhost"), "an empty console window would stay open beside the character");
 }
 
 #[test]
@@ -454,6 +474,44 @@ fn reopening_with_nothing_remembered_says_how_to_open_a_character() {
     assert!(!output.status.success(), "there is nothing to reopen");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("animated2d preview <input>"), "{stdout}");
+}
+
+/// Explorer gives the program a console window of its own, which closes with it.
+#[cfg(windows)]
+#[test]
+fn only_a_failed_start_from_explorer_waits_until_it_is_read() {
+    let empty = temp_dir("explorer");
+    // Both have a console of their own, whose window is hidden here, and nobody
+    // who presses Enter. The second one's output goes to files.
+    let script = r#"
+        $folder = '"' + $env:A2D_TEST_FOLDER + '"'
+        $viewer = Start-Process $env:A2D_TEST_VIEWER $folder -WindowStyle Hidden -PassThru
+        $waits = -not $viewer.WaitForExit(5000)
+        if ($waits) { $viewer.Kill() }
+        $files = @{ RedirectStandardOutput = "$env:A2D_TEST_FOLDER\out"; RedirectStandardError = "$env:A2D_TEST_FOLDER\err" }
+        $viewer = Start-Process $env:A2D_TEST_VIEWER $folder -WindowStyle Hidden -PassThru @files
+        $ends = $viewer.WaitForExit(30000)
+        if (-not $ends) { $viewer.Kill() }
+        "input $(-not [Console]::IsInputRedirected), waits $waits, ends $ends" |
+            Set-Content "$env:A2D_TEST_FOLDER\result"
+    "#;
+    // The script needs a console it could type into, to hand it on. This test may
+    // have none.
+    let in_a_console =
+        "Start-Process powershell '-NoProfile -Command iex $env:A2D_TEST_SCRIPT' -WindowStyle Hidden -Wait";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", in_a_console])
+        .env("A2D_TEST_SCRIPT", script)
+        .env("A2D_TEST_VIEWER", env!("CARGO_BIN_EXE_animated2d"))
+        .env("A2D_TEST_FOLDER", empty.path())
+        .env(CONFIG_DIR_ENV, empty.path())
+        .output()
+        .expect("PowerShell should be runnable");
+    let result = std::fs::read_to_string(empty.path().join("result")).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(result.trim(), "input True, waits True, ends True", "{stderr}");
+    let said = std::fs::read_to_string(empty.path().join("err")).unwrap_or_default();
+    assert!(said.contains("error:") && !said.contains("Press Enter"), "{said}");
 }
 
 #[test]

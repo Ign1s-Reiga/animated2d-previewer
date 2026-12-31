@@ -193,6 +193,19 @@ fn shortcut(key: Key<&str>, held: ModifiersState) -> Option<TrayCommand> {
     })
 }
 
+/// Whether this program has a console window to itself, as it does when started
+/// from Explorer. The window closes with the program.
+pub fn has_own_console_window() -> bool {
+    #[cfg(windows)]
+    {
+        crate::composition::has_own_console_window()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// How to run the viewer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
@@ -1625,6 +1638,9 @@ impl ApplicationHandler<MenuFrame> for App {
         self.clock.reset();
         self.active_since = Some(now);
         self.deadline = self.exit_after.map(|d| now + d);
+        // An empty window beside the character, which would end it when closed.
+        #[cfg(windows)]
+        crate::composition::leave_own_console();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _frame: MenuFrame) {
