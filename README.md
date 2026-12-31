@@ -127,6 +127,7 @@ animated2d import   <input> -o <out.a2dpack> # 正規化済みパッケージを
 animated2d validate <package.a2dpack>        # パッケージを検査する
 animated2d preview  <input>                  # デスクトップビューアで開く（パッケージでも可）
 animated2d preview                           # 最後に表示したキャラクターを開き直す
+                                             # （どちらも preview は省略可。Windows では実行ファイルのダブルクリックや、ファイル・フォルダー 1 つのドロップでも開きます）
 animated2d preview  <input> -o <dir>         # 0.0 / 0.25 / 0.5 / 1.0 秒を PNG に描画
 ```
 

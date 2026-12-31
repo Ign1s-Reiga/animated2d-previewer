@@ -5,7 +5,7 @@
 //! buildable offline.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A parsed command line.
 ///
@@ -59,7 +59,8 @@ where
     S: Into<String>,
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
-    let Some(first) = args.first() else { return Ok(Command::Help) };
+    // A double click on the program.
+    let Some(first) = args.first() else { return preview(&args) };
 
     match first.as_str() {
         "help" | "--help" | "-h" => return Ok(Command::Help),
@@ -93,23 +94,27 @@ where
             reject_extra(split.game, split.output)?;
             Ok(Command::Validate { package: one_path(split.positional, "validate <package>")? })
         }
-        "preview" => {
-            let split = split_flags(rest)?;
-            // Without a path the viewer reopens its last character. Rendering
-            // frames and choosing an importer are about one given input.
-            let reopen = split.positional.is_empty() && split.output.is_none() && split.game.is_none();
-            // `-o` names a directory to write the rendered frames into.
-            Ok(Command::Preview {
-                package: if reopen { None } else { Some(one_path(split.positional, "preview <input>")?) },
-                out: split.output,
-                exit_after: split.exit_after,
-                hidden: split.hidden,
-                game: split.game,
-            })
-        }
+        "preview" => preview(rest),
         other if other.starts_with('-') => Err(err(format!("unknown option `{other}`; try `animated2d help`"))),
-        other => Err(err(format!("unknown command `{other}`; try `animated2d help`"))),
+        // A file or folder dropped on the program.
+        path if Path::new(path).exists() => preview(&args),
+        other => Err(err(format!("unknown command `{other}`, and no such file or folder; try `animated2d help`"))),
     }
+}
+
+fn preview(args: &[String]) -> Result<Command, ArgError> {
+    let split = split_flags(args)?;
+    // Without a path the viewer reopens its last character. Rendering
+    // frames and choosing an importer are about one given input.
+    let reopen = split.positional.is_empty() && split.output.is_none() && split.game.is_none();
+    // `-o` names a directory to write the rendered frames into.
+    Ok(Command::Preview {
+        package: if reopen { None } else { Some(one_path(split.positional, "preview <input>")?) },
+        out: split.output,
+        exit_after: split.exit_after,
+        hidden: split.hidden,
+        game: split.game,
+    })
 }
 
 /// Flags and positional arguments, separated.
@@ -230,6 +235,9 @@ COMMANDS:
     preview  <input> [-o <dir>]             open the viewer, or render frames to <dir>;
                                             takes a package or whatever import does
     preview                                 reopen the character the viewer last showed
+                                            (`preview` may be left out of both; on
+                                            Windows a double click on the program, or
+                                            one file or folder dropped on it, works)
     help                                    show this text
     version                                 show the version
 
@@ -260,8 +268,10 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_shows_help() {
-        assert_eq!(parse(Vec::<String>::new()).unwrap(), Command::Help);
+    fn no_arguments_and_a_path_alone_open_the_viewer() {
+        let here = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(parse_ok(&[]), parse_ok(&["preview"]));
+        assert_eq!(parse_ok(&[here, "--hidden"]), parse_ok(&["preview", here, "--hidden"]));
     }
 
     #[test]
