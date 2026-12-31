@@ -18,7 +18,7 @@ use a2d_render::{
 };
 use a2d_runtime::{pick_reaction, reaction_candidates, GenericSpineModel, IdleDirector, Rng};
 
-use crate::click::point_on_character;
+use crate::click::{point_on_character, Shown};
 use crate::config::absolute_path;
 use crate::state::ModelEntry;
 
@@ -61,6 +61,8 @@ pub struct LoadedModel {
     /// Texture pages, ready for the GPU. Unless `kept`, a model gives up the
     /// pixels once they are uploaded.
     pages: Vec<PreparedPage>,
+    /// Where each page shows anything. `None` for one without an image.
+    shown: Vec<Option<Shown>>,
     /// The pages that have no image, by name. A placeholder has their slot.
     missing: Vec<String>,
     idle: IdleDirector,
@@ -220,17 +222,18 @@ impl LoadedModel {
         // Several at once, and here rather than at the upload, so that a thread
         // which only reads a model does this work too.
         let prepared = a2d_core::parallel_map(&pages, |(name, image, premultiplied, sampler)| {
-            image.as_ref().map(|image| PreparedPage::new(name, image, *premultiplied, *sampler))
+            let page = PreparedPage::new(name, image.as_ref()?, *premultiplied, *sampler);
+            Some(page.map(|page| (page, image.as_ref().map(Shown::of))))
         });
         let mut missing = Vec::new();
         let slots = pages.into_iter().zip(prepared).map(|((name, ..), prepared)| {
             prepared.and_then(|page| page.map_err(|e| report.note(e.to_string())).ok()).unwrap_or_else(|| {
                 let page = PreparedPage::placeholder(&name);
                 missing.push(name);
-                page
+                (page, None)
             })
         });
-        let pages = slots.collect();
+        let (pages, shown) = slots.unzip();
         model.absorb_degradations(report);
         let seed = model.display_name().bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
         let mut rng = Rng::new(launch_seed(seed));
@@ -245,6 +248,7 @@ impl LoadedModel {
             inputs: None,
             framing,
             pages,
+            shown,
             missing,
             idle,
             follow: Follow::default(),
@@ -354,8 +358,8 @@ impl LoadedModel {
     /// Reacts to a click at `point` (model space, as `hit_test` takes it).
     ///
     /// Who reacts: a model with hit areas only when the click hits one; a
-    /// model without any, when the point lies inside a triangle of the meshes
-    /// it emits now. On such a triangle beside the hit areas, a model at rest
+    /// model without any, when the point lies on a visible part of what it
+    /// emits now. On such a part beside the hit areas, a model at rest
     /// does with the next update what it would do by itself later: in 271 real
     /// models the areas cover only about an eighth of the character. The
     /// reaction is a random one of
@@ -385,7 +389,7 @@ impl LoadedModel {
         if !areas || hit.is_none() {
             let mut list = RenderList::new();
             self.model.emit(&mut list);
-            let on_character = point_on_character(&list, point);
+            let on_character = point_on_character(&list, &self.shown, point);
             if on_character && areas {
                 self.idle.hasten();
             }
@@ -634,7 +638,8 @@ impl Viewer {
     /// Whether `cursor` (physical pixels from the client origin) is on the character
     /// as last drawn; see [`point_on_character`].
     pub fn is_on_character(&self, camera: &Camera, viewport: Viewport, cursor: Vec2) -> bool {
-        cursor_to_model(camera, viewport, Some(cursor)).is_some_and(|point| point_on_character(&self.list, point))
+        cursor_to_model(camera, viewport, Some(cursor))
+            .is_some_and(|point| point_on_character(&self.list, &self.model.shown, point))
     }
 
     /// Restarts the active model's idle timer, so a variation does not fire
@@ -1855,6 +1860,7 @@ mod tests {
         let model = LoadedModel::from_package(Path::new("m"), &package, &mut report).unwrap();
         assert_eq!(model.pages.iter().map(PreparedPage::label).collect::<Vec<_>>(), names);
         assert_eq!(model.missing_pages(), names[..2]);
+        assert_eq!(model.shown.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, true]);
         let notes: Vec<_> = report.warnings().iter().map(ToString::to_string).collect();
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].starts_with("texture page \"broken.png\" could not be decoded"), "{notes:?}");
