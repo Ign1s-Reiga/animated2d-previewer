@@ -177,7 +177,7 @@ Rust, cargo workspace. Rendering via `wgpu`. Desktop shell via `winit` + `tray-i
 | `a2d-spine` | `formats/spine/` | version detect, v2/v3/v4 decoders, normalize → Generic Spine IR | core |
 | `a2d-cubism` | `formats/cubism/` | moc3/motion3/physics decode, normalize → Generic Cubism model | core |
 | `a2d-unity` | (support) | Unity serialized file / AssetBundle object graph reading | core |
-| `a2d-import` | `importers/` | generic + unity_cubism + spine_bytes + unity_spine + cubism_files importers | core, unity, spine, cubism |
+| `a2d-import` | `importers/` | generic + unity_cubism + spine_bytes + unity_spine + cubism_files importers | core, unity, spine, cubism, pack |
 | `a2d-pack` | (support) | `.a2dpack` read/write, manifest, deterministic serialization | core |
 | `a2d-runtime` | `runtime/` | skeleton/param evaluation, timelines, constraints, mixing | core |
 | `a2d-render` | `renderer/` | wgpu device, texture cache, batching, clipping/masks | core |

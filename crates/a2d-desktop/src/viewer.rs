@@ -573,10 +573,6 @@ impl Viewer {
         &self.model
     }
 
-    pub fn active_mut(&mut self) -> &mut LoadedModel {
-        &mut self.model
-    }
-
     /// Starts an animation on the active model.
     ///
     /// An animation the source hands back from (an emotion, say) plays once and

@@ -140,12 +140,6 @@ impl Renderer {
         &self.pipelines
     }
 
-    /// The geometry built for the most recent frame. Exposed for tests and for
-    /// diagnostics; the renderer does not read it back.
-    pub fn last_geometry(&self) -> &FrameGeometry {
-        &self.geometry
-    }
-
     /// Draws `list` into `view`.
     ///
     /// `format` must match the view's texture format, which the caller knows

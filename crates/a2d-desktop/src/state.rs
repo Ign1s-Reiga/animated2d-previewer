@@ -113,8 +113,6 @@ pub struct ViewerState {
     /// The config this was built from, with what this run has saved since, to
     /// tell what has changed.
     start: Config,
-    /// Set whenever something changed that the config should remember.
-    dirty: bool,
 }
 
 impl Default for ViewerState {
@@ -139,7 +137,6 @@ impl Default for ViewerState {
             place: None,
             window: None,
             start: Config::default(),
-            dirty: false,
         }
     }
 }
@@ -200,7 +197,6 @@ impl ViewerState {
             .filter_map(|(i, m)| Some((i, config.models.iter().find(|c| c.package == m.package)?.clone())))
             .collect();
         state.apply_settings();
-        state.dirty = false;
         state
     }
 
@@ -393,9 +389,8 @@ impl ViewerState {
     /// changed what [`ViewerState::shown_index`] says, so the tray can follow.
     ///
     /// Called every frame, so the common case -- nothing changed -- compares
-    /// strings and allocates nothing. Not a user choice: it neither marks the
-    /// config dirty nor moves the pick, which is what Tab continues from and
-    /// what is remembered.
+    /// strings and allocates nothing. Not a user choice: it does not move the
+    /// pick, which is what Tab continues from and what is remembered.
     pub fn note_shown(&mut self, name: Option<&str>) -> bool {
         let Some(name) = name else { return false };
         if self.shown_name() == Some(name) {
@@ -463,15 +458,6 @@ impl ViewerState {
         self.drag.is_some()
     }
 
-    /// Whether anything changed that the config should be told about.
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
-    }
-
     // ------------------------------------------------------------ selection
 
     /// Selects a model by index. Out-of-range indices are ignored.
@@ -485,7 +471,6 @@ impl ViewerState {
         self.active = index;
         self.stand_in = false;
         self.apply_settings();
-        self.dirty = true;
         true
     }
 
@@ -504,7 +489,6 @@ impl ViewerState {
         }
         self.animation = index;
         self.shown = None;
-        self.dirty = true;
         true
     }
 
@@ -516,7 +500,6 @@ impl ViewerState {
         };
         self.animation = at;
         self.shown = None;
-        self.dirty = true;
         true
     }
 
@@ -543,10 +526,8 @@ impl ViewerState {
 
     /// Sets the scale, clamped into the usable range.
     pub fn set_scale(&mut self, scale: f32) {
-        let clamped = if scale.is_finite() { scale.clamp(MIN_SCALE, MAX_SCALE) } else { self.scale };
-        if clamped != self.scale {
-            self.scale = clamped;
-            self.dirty = true;
+        if scale.is_finite() {
+            self.scale = scale.clamp(MIN_SCALE, MAX_SCALE);
         }
     }
 
@@ -558,27 +539,23 @@ impl ViewerState {
     }
 
     pub fn set_offset(&mut self, offset: Vec2) {
-        if offset.is_finite() && offset != self.offset {
+        if offset.is_finite() {
             self.offset = offset;
-            self.dirty = true;
         }
     }
 
     pub fn toggle_flip(&mut self) -> bool {
         self.flip_x = !self.flip_x;
-        self.dirty = true;
         self.flip_x
     }
 
     pub fn toggle_follow_cursor(&mut self) -> bool {
         self.follow_cursor = !self.follow_cursor;
-        self.dirty = true;
         self.follow_cursor
     }
 
     pub fn toggle_half_rate(&mut self) -> bool {
         self.half_rate = !self.half_rate;
-        self.dirty = true;
         self.half_rate
     }
 
@@ -586,13 +563,11 @@ impl ViewerState {
     pub fn select_speed(&mut self, index: usize) {
         if let Some(speed) = SPEEDS.get(index) {
             self.speed = *speed;
-            self.dirty = true;
         }
     }
 
     pub fn toggle_always_on_top(&mut self) -> bool {
         self.always_on_top = !self.always_on_top;
-        self.dirty = true;
         self.always_on_top
     }
 
@@ -605,7 +580,6 @@ impl ViewerState {
         if self.click_through {
             self.drag = None;
         }
-        self.dirty = true;
         self.click_through
     }
 
@@ -779,7 +753,6 @@ mod tests {
         let models = vec![with_default(entry("hero", &["emote", "idle", "walk"]), "idle")];
         let s = ViewerState::from_config(&Config::default(), models);
         assert_eq!(s.animation_name(), Some("idle"));
-        assert!(!s.is_dirty());
     }
 
     #[test]
@@ -859,7 +832,6 @@ mod tests {
         assert_eq!(s.active_model().unwrap().display_name, "hero");
         assert_eq!(s.animation_name(), Some("idle"));
         assert!(!s.is_paused());
-        assert!(!s.is_dirty());
     }
 
     #[test]
@@ -930,6 +902,7 @@ mod tests {
     fn out_of_range_selections_are_ignored() {
         let mut s = state();
         assert!(!s.select_model(9));
+        assert!(!s.select_model(0), "it is on show already");
         assert!(!s.select_animation(9));
         assert_eq!(s.active_index(), 0);
         assert_eq!(s.animation_index(), 0);
@@ -1122,7 +1095,6 @@ mod tests {
         let mut s = ViewerState::default();
         assert!(!s.half_rate());
         assert!(s.toggle_half_rate());
-        assert!(s.is_dirty());
         let mut config = Config::default();
         s.write_into(&mut config);
         let (config, _) = Config::from_json(&config.to_json().unwrap()).unwrap();
@@ -1134,9 +1106,9 @@ mod tests {
         let mut s = ViewerState::default();
         assert_eq!(s.speed(), 1.0);
         s.select_speed(SPEEDS.len());
-        assert_eq!((s.speed(), s.is_dirty()), (1.0, false));
+        assert_eq!(s.speed(), 1.0);
         s.select_speed(1);
-        assert_eq!((s.speed(), s.is_dirty()), (0.5, true));
+        assert_eq!(s.speed(), 0.5);
         let mut config = Config::default();
         s.write_into(&mut config);
         let (config, _) = Config::from_json(&config.to_json().unwrap()).unwrap();
@@ -1170,27 +1142,6 @@ mod tests {
     }
 
     #[test]
-    fn changes_mark_the_state_dirty_so_settings_get_saved() {
-        let mut s = state();
-        assert!(!s.is_dirty());
-        s.set_scale(2.0);
-        assert!(s.is_dirty());
-        s.clear_dirty();
-        assert!(!s.is_dirty());
-        next_model(&mut s);
-        assert!(s.is_dirty());
-    }
-
-    #[test]
-    fn a_no_op_change_does_not_mark_the_state_dirty() {
-        let mut s = state();
-        s.set_scale(1.0);
-        assert!(!s.is_dirty(), "setting the value it already had is not a change");
-        s.select_model(0);
-        assert!(!s.is_dirty());
-    }
-
-    #[test]
     fn state_is_restored_from_a_config() {
         let mut config =
             Config { window: WindowConfig { always_on_top: false, ..Default::default() }, ..Default::default() };
@@ -1208,7 +1159,6 @@ mod tests {
         assert_eq!(s.offset(), Vec2::new(5.0, -5.0));
         assert!(s.flip_x());
         assert!(!s.always_on_top());
-        assert!(!s.is_dirty(), "restoring is not a change");
     }
 
     #[test]
@@ -1638,14 +1588,12 @@ mod tests {
     fn the_shown_animation_follows_a_handover_while_the_pick_stays() {
         let mut s = emotion_state();
         s.select_animation_by_name("smile");
-        s.clear_dirty();
         assert_eq!(s.shown_name(), Some("smile"));
         assert!(!s.note_shown(Some("smile")), "nothing changed");
         assert!(s.note_shown(Some("idle")), "the emotion handed back to the default");
         assert_eq!(s.shown_name(), Some("idle"));
         assert_eq!(s.shown_index(), 0);
         assert_eq!(s.animation_name(), Some("smile"), "the pick is the user's");
-        assert!(!s.is_dirty(), "following playback is not a choice to remember");
         assert!(!s.note_shown(Some("idle")));
         assert!(!s.note_shown(Some("no such animation")));
         assert!(!s.note_shown(None));

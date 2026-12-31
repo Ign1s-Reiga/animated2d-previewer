@@ -122,12 +122,6 @@ impl Affine2 {
         self.c.atan2(self.a)
     }
 
-    /// Rotation of the local `+Y` axis, in radians.
-    #[inline]
-    pub fn rotation_y_rad(self) -> f32 {
-        self.d.atan2(self.b)
-    }
-
     /// Lengths of the local `+X` and `+Y` axes.
     #[inline]
     pub fn scale(self) -> Vec2 {
