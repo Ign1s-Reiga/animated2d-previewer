@@ -102,11 +102,29 @@ fn read_quad(arr: &[Value], at: usize) -> Option<[f32; 4]> {
     Some([as_f32(arr.get(at)?)?, as_f32(arr.get(at + 1)?)?, as_f32(arr.get(at + 2)?)?, as_f32(arr.get(at + 3)?)?])
 }
 
+/// Moves `v1` about a millionth away from an equal `v0` where the curve between
+/// them leaves that value and comes back, and says whether it did.
+///
+/// The IR states a curve in steps from one value to the next, and an empty step
+/// cannot say how far such a curve swings out.
+pub fn keep_apart(raw: &RawCurve, component: usize, v0: f32, v1: &mut f32) -> bool {
+    let RawCurve::Absolute(quads) = raw else { return false };
+    let Some(q) = quads.get(component) else { return false };
+    let swings = q[1] != v0 || q[3] != v0;
+    let moved = v0 + v0.abs().max(1.0) / (1 << 20) as f32;
+    if !swings || !moved.is_finite() || (*v1 - v0).abs() > f32::EPSILON {
+        return false;
+    }
+    *v1 = moved;
+    true
+}
+
 /// Converts a raw curve into the IR's normalised form for one component.
 ///
 /// `(t0, v0)` is this keyframe and `(t1, v1)` the next. When the two keyframes
-/// share a time or a value there is nothing to ease between, so the result is
-/// linear — dividing by that span would produce infinities.
+/// share a time there is nothing to ease between, and when they share a value
+/// the curve stays on it (see [`keep_apart`]), so the result is linear —
+/// dividing by that span would produce infinities.
 pub fn resolve(raw: &RawCurve, component: usize, t0: f32, v0: f32, t1: f32, v1: f32) -> Interpolation {
     match raw {
         RawCurve::Linear => Interpolation::Linear,
@@ -120,8 +138,7 @@ pub fn resolve(raw: &RawCurve, component: usize, t0: f32, v0: f32, t1: f32, v1: 
                 return Interpolation::Linear;
             }
             if dv.abs() <= f32::EPSILON {
-                // The value does not change across the span; easing is a no-op,
-                // and normalising by `dv` would divide by zero.
+                // Normalising by `dv` would divide by zero; see `keep_apart`.
                 return Interpolation::Linear;
             }
             let bezier = Bezier::new((q[0] - t0) / dt, (q[1] - v0) / dv, (q[2] - t0) / dt, (q[3] - v0) / dv);
@@ -155,6 +172,39 @@ mod tests {
         let (raw, report) = read(&json!({"time": 0.0}), SpineFamily::V3, 1);
         assert_eq!(raw, RawCurve::Linear);
         assert!(report.is_empty());
+    }
+
+    #[test]
+    fn a_curve_that_comes_back_to_its_value_still_swings_out() {
+        for v in [0.0, 0.5, 1.0, -3.0, 5000.0] {
+            // Both handles two above the value: three quarters of that half-way.
+            let raw = RawCurve::Absolute(vec![[1.25, v + 2.0, 1.75, v + 2.0]]);
+            let mut next = v;
+            assert!(keep_apart(&raw, 0, v, &mut next));
+            assert!(next != v && (next - v).abs() <= v.abs().max(1.0) * 1e-6, "{v} {next}");
+            let half = a2d_core::math::lerp(v, next, resolve(&raw, 0, 1.0, v, 2.0, next).apply(0.5));
+            assert!((half - (v + 1.5)).abs() < 2e-3, "{v}: {half}");
+        }
+    }
+
+    #[test]
+    fn values_are_kept_as_they_are_where_no_curve_needs_them_apart() {
+        let flat = RawCurve::Absolute(vec![[0.25, 1.0, 0.75, 1.0]]);
+        let swing = RawCurve::Absolute(vec![[0.25, 3.0, 0.75, 3.0]]);
+        let shared = RawCurve::Normalized(Bezier::new(0.25, 3.0, 0.75, 3.0));
+        for (raw, component, to) in
+            [(&flat, 0, 1.0), (&swing, 0, 2.0), (&swing, 1, 1.0), (&shared, 0, 1.0), (&RawCurve::Stepped, 0, 1.0)]
+        {
+            let mut next = to;
+            assert!(!keep_apart(raw, component, 1.0, &mut next), "{raw:?}");
+            assert_eq!(next, to, "{raw:?}");
+        }
+        // Nor where the step would leave the finite numbers.
+        for v in [f32::MAX, f32::INFINITY] {
+            let mut next = v;
+            assert!(!keep_apart(&swing, 0, v, &mut next));
+            assert_eq!(next, v);
+        }
     }
 
     #[test]

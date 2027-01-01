@@ -14,24 +14,24 @@ use a2d_core::{DecodeError, Degradation, Interpolation, LoadReport, Rgb, Rgba, V
 use serde_json::Value;
 
 use crate::detect::SpineFamily;
-use crate::json::curve::{read_raw_curve, resolve, RawCurve};
+use crate::json::curve::{keep_apart, read_raw_curve, resolve, RawCurve};
 use crate::json::fields::Fields;
 
-/// The mixes and flags one IK keyframe carries.
-#[derive(Clone, Copy)]
-struct RawIk {
-    mix: f32,
-    softness: f32,
-    bend_positive: bool,
-    compress: bool,
-    stretch: bool,
+/// The values of an IK key. The first two have a curve, the flags are discrete.
+#[derive(Clone)]
+pub(crate) struct RawIk {
+    pub mix: f32,
+    pub softness: f32,
+    pub bend_positive: bool,
+    pub compress: bool,
+    pub stretch: bool,
 }
 
 /// A keyframe as read, before its curve has been resolved.
-struct RawKey<V> {
-    time: f32,
-    value: V,
-    curve: RawCurve,
+pub(crate) struct RawKey<V> {
+    pub time: f32,
+    pub value: V,
+    pub curve: RawCurve,
 }
 
 /// Decodes every animation in the `animations` object.
@@ -121,7 +121,7 @@ fn read_bone_timelines(
         if let Some(keys) = f.get("rotate") {
             // Spine 3.x names the value `angle`; 4.x names it `value`.
             let raw = read_scalar_keys(keys, &context, family, 1, &["angle", "value"], 0.0, report)?;
-            let mut keys = resolve_scalar(&raw);
+            let mut keys = resolve_scalar(raw);
             // Spine 3.x interpolates rotation along the shortest arc; the IR
             // (4.x shape) interpolates key values directly, so unwrap.
             // 2.x is believed to wrap too, but that is unverified, so the 2.x
@@ -138,7 +138,7 @@ fn read_bone_timelines(
         ] {
             if let Some(keys) = f.get(key) {
                 let raw = read_vec2_keys(keys, &context, family, default, report)?;
-                anim.timelines.push(make.build(bone, Axes::Both, resolve_vec2(&raw)));
+                anim.timelines.push(make.build(bone, Axes::Both, resolve_vec2(raw)));
             }
         }
         // Spine 4.x single-axis channels.
@@ -152,7 +152,7 @@ fn read_bone_timelines(
         ] {
             if let Some(keys) = f.get(key) {
                 let raw = read_scalar_keys(keys, &context, family, 1, &["value"], default, report)?;
-                let resolved = resolve_scalar(&raw);
+                let resolved = resolve_scalar(raw);
                 let keys = resolved
                     .into_iter()
                     .map(|k| {
@@ -216,13 +216,13 @@ fn read_slot_timelines(
         {
             if let Some(keys) = f.get(key) {
                 let raw = read_color_keys(keys, &context, family, channels, report)?;
-                anim.timelines.push(Timeline::SlotColor { slot, channels, keys: resolve_color(&raw, channels) });
+                anim.timelines.push(Timeline::SlotColor { slot, channels, keys: resolve_color(raw, channels) });
             }
         }
 
         if let Some(keys) = f.get("alpha") {
             let raw = read_scalar_keys(keys, &context, family, 1, &["value", "color"], 0.0, report)?;
-            anim.timelines.push(Timeline::SlotAlpha { slot, keys: resolve_scalar(&raw) });
+            anim.timelines.push(Timeline::SlotAlpha { slot, keys: resolve_scalar(raw) });
         }
 
         // `twoColor` is the 3.x spelling of `rgba2`.
@@ -231,7 +231,7 @@ fn read_slot_timelines(
         {
             if let Some(keys) = f.get(key) {
                 let raw = read_two_color_keys(keys, &context, family, channels, report)?;
-                anim.timelines.push(Timeline::SlotTwoColor { slot, channels, keys: resolve_two_color(&raw, channels) });
+                anim.timelines.push(Timeline::SlotTwoColor { slot, channels, keys: resolve_two_color(raw, channels) });
             }
         }
         f.finish(report);
@@ -283,25 +283,7 @@ fn read_ik_timelines(
             raw.push(RawKey { time, value: RawIk { mix, softness, bend_positive: bend, compress, stretch }, curve });
         }
         sort_by_time(&mut raw, &context, report, |k| k.time);
-        let keys = raw
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                let next = raw.get(i + 1);
-                IkKey {
-                    time: k.time,
-                    mix: k.value.mix,
-                    softness: k.value.softness,
-                    bend_positive: k.value.bend_positive,
-                    compress: k.value.compress,
-                    stretch: k.value.stretch,
-                    interp: [
-                        resolve_one(&k.curve, 0, k.time, k.value.mix, next.map(|n| (n.time, n.value.mix))),
-                        resolve_one(&k.curve, 1, k.time, k.value.softness, next.map(|n| (n.time, n.value.softness))),
-                    ],
-                }
-            })
-            .collect();
+        let keys = resolve_ik(raw);
         anim.timelines
             .push(Timeline::IkConstraint { constraint: a2d_core::ir::ids::IkConstraintId(index as u16), keys });
     }
@@ -347,23 +329,7 @@ fn read_transform_timelines(
             raw.push(RawKey { time, value: mix, curve });
         }
         sort_by_time(&mut raw, &context, report, |k| k.time);
-        let keys = raw
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                let next = raw.get(i + 1);
-                TransformKey {
-                    time: k.time,
-                    mix_rotate: k.value[0],
-                    mix_x: k.value[1],
-                    mix_y: k.value[2],
-                    mix_scale_x: k.value[3],
-                    mix_scale_y: k.value[4],
-                    mix_shear_y: k.value[5],
-                    interp: resolve_each(k, next),
-                }
-            })
-            .collect();
+        let keys = resolve_transform(raw);
         anim.timelines.push(Timeline::TransformConstraint {
             constraint: a2d_core::ir::ids::TransformConstraintId(index as u16),
             keys,
@@ -392,7 +358,7 @@ fn read_path_timelines(
             if let Some(keys) = f.get(key) {
                 match read_scalar_keys(keys, &context, family, 1, &["position", "spacing", "value"], 0.0, report) {
                     Ok(raw) => {
-                        let resolved = resolve_scalar(&raw);
+                        let resolved = resolve_scalar(raw);
                         anim.timelines.push(if make == 0 {
                             Timeline::PathPosition { constraint: id, keys: resolved }
                         } else {
@@ -418,20 +384,7 @@ fn read_path_timelines(
                 raw.push(RawKey { time, value: mix, curve });
             }
             sort_by_time(&mut raw, &context, report, |k| k.time);
-            let keys = raw
-                .iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    let next = raw.get(i + 1);
-                    PathMixKey {
-                        time: k.time,
-                        mix_rotate: k.value[0],
-                        mix_x: k.value[1],
-                        mix_y: k.value[2],
-                        interp: resolve_each(k, next),
-                    }
-                })
-                .collect();
+            let keys = resolve_path_mix(raw);
             anim.timelines.push(Timeline::PathMix { constraint: id, keys });
         }
         f.finish(report);
@@ -810,7 +763,8 @@ fn read_hex(f: &mut Fields<'_>, key: &'static str, default: Rgba, context: &str,
 
 // ---------------------------------------------------------------- curve resolution
 
-fn resolve_scalar(raw: &[RawKey<f32>]) -> Vec<ScalarKey> {
+pub(crate) fn resolve_scalar(raw: Vec<RawKey<f32>>) -> Vec<ScalarKey> {
+    let raw = separate(raw, |v| [v]);
     raw.iter()
         .enumerate()
         .map(|(i, k)| ScalarKey {
@@ -821,7 +775,8 @@ fn resolve_scalar(raw: &[RawKey<f32>]) -> Vec<ScalarKey> {
         .collect()
 }
 
-fn resolve_vec2(raw: &[RawKey<Vec2>]) -> Vec<Vec2Key> {
+pub(crate) fn resolve_vec2(raw: Vec<RawKey<Vec2>>) -> Vec<Vec2Key> {
+    let raw = separate(raw, |v| [&mut v.x, &mut v.y]);
     raw.iter()
         .enumerate()
         .map(|(i, k)| {
@@ -836,7 +791,8 @@ fn resolve_vec2(raw: &[RawKey<Vec2>]) -> Vec<Vec2Key> {
         .collect()
 }
 
-fn resolve_color(raw: &[RawKey<Rgba>], channels: ColorChannels) -> Vec<ColorKey> {
+pub(crate) fn resolve_color(raw: Vec<RawKey<Rgba>>, channels: ColorChannels) -> Vec<ColorKey> {
+    let raw = separate(raw, |v| [&mut v.r, &mut v.g, &mut v.b, &mut v.a]);
     raw.iter()
         .enumerate()
         .map(|(i, k)| {
@@ -855,7 +811,12 @@ fn resolve_color(raw: &[RawKey<Rgba>], channels: ColorChannels) -> Vec<ColorKey>
         .collect()
 }
 
-fn resolve_two_color(raw: &[RawKey<(Rgba, Rgb)>], channels: ColorChannels) -> Vec<TwoColorKey> {
+pub(crate) fn resolve_two_color(raw: Vec<RawKey<(Rgba, Rgb)>>, channels: ColorChannels) -> Vec<TwoColorKey> {
+    let raw = if channels.has_alpha() {
+        separate(raw, |(l, d)| [&mut l.r, &mut l.g, &mut l.b, &mut l.a, &mut d.r, &mut d.g, &mut d.b])
+    } else {
+        separate(raw, |(l, d)| [&mut l.r, &mut l.g, &mut l.b, &mut d.r, &mut d.g, &mut d.b])
+    };
     let light_components = channels.component_count();
     raw.iter()
         .enumerate()
@@ -880,6 +841,82 @@ fn resolve_two_color(raw: &[RawKey<(Rgba, Rgb)>], channels: ColorChannels) -> Ve
             TwoColorKey { time: k.time, light: k.value.0, dark: k.value.1, interp_light, interp_dark }
         })
         .collect()
+}
+
+pub(crate) fn resolve_ik(raw: Vec<RawKey<RawIk>>) -> Vec<IkKey> {
+    let raw = separate(raw, |v| [&mut v.mix, &mut v.softness]);
+    raw.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let next = raw.get(i + 1);
+            IkKey {
+                time: k.time,
+                mix: k.value.mix,
+                softness: k.value.softness,
+                bend_positive: k.value.bend_positive,
+                compress: k.value.compress,
+                stretch: k.value.stretch,
+                interp: [
+                    resolve_one(&k.curve, 0, k.time, k.value.mix, next.map(|n| (n.time, n.value.mix))),
+                    resolve_one(&k.curve, 1, k.time, k.value.softness, next.map(|n| (n.time, n.value.softness))),
+                ],
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn resolve_transform(raw: Vec<RawKey<[f32; 6]>>) -> Vec<TransformKey> {
+    let raw = separate(raw, |v| v.each_mut());
+    raw.iter()
+        .enumerate()
+        .map(|(i, k)| TransformKey {
+            time: k.time,
+            mix_rotate: k.value[0],
+            mix_x: k.value[1],
+            mix_y: k.value[2],
+            mix_scale_x: k.value[3],
+            mix_scale_y: k.value[4],
+            mix_shear_y: k.value[5],
+            interp: resolve_each(k, raw.get(i + 1)),
+        })
+        .collect()
+}
+
+pub(crate) fn resolve_path_mix(raw: Vec<RawKey<[f32; 3]>>) -> Vec<PathMixKey> {
+    let raw = separate(raw, |v| v.each_mut());
+    raw.iter()
+        .enumerate()
+        .map(|(i, k)| PathMixKey {
+            time: k.time,
+            mix_rotate: k.value[0],
+            mix_x: k.value[1],
+            mix_y: k.value[2],
+            interp: resolve_each(k, raw.get(i + 1)),
+        })
+        .collect()
+}
+
+/// Puts a key in front of each one that a curve only reaches by [`keep_apart`]:
+/// at the same time, with the moved values. The curve runs to that key, and from
+/// its time on the values are again exactly as written, which matters for a zero
+/// that turns something off. `values` lists a key's values in the order of their
+/// curves.
+fn separate<V: Clone, const N: usize>(raw: Vec<RawKey<V>>, values: impl Fn(&mut V) -> [&mut f32; N]) -> Vec<RawKey<V>> {
+    let mut keys: Vec<RawKey<V>> = Vec::with_capacity(raw.len());
+    for next in raw {
+        if let Some(key) = keys.last_mut() {
+            let mut end = next.value.clone();
+            let mut moved = false;
+            for (c, (v0, v1)) in values(&mut key.value).into_iter().zip(values(&mut end)).enumerate() {
+                moved |= keep_apart(&key.curve, c, *v0, v1);
+            }
+            if moved {
+                keys.push(RawKey { time: next.time, value: end, curve: RawCurve::Linear });
+            }
+        }
+        keys.push(next);
+    }
+    keys
 }
 
 /// One curve for each value of a key.
@@ -948,6 +985,47 @@ pub(crate) fn draw_order_from_offsets(setup_len: usize, moves: &[(SlotId, i32)])
     }
     let mut fill = (0..n).filter(|i| !moved[*i]).filter_map(SlotId::from_index);
     Some(result.into_iter().map(|s| s.or_else(|| fill.next()).unwrap_or(SlotId(0))).collect())
+}
+
+/// For the tests of both decoders: the time of every key and its values, in the
+/// order of their curves.
+#[cfg(test)]
+pub(crate) fn key_values(timeline: &Timeline) -> Vec<(f32, Vec<f32>)> {
+    match timeline {
+        Timeline::BoneRotate { keys, .. } | Timeline::SlotAlpha { keys, .. } => {
+            keys.iter().map(|k| (k.time, vec![k.value])).collect()
+        }
+        Timeline::BoneTranslate { keys, .. } => keys.iter().map(|k| (k.time, vec![k.value.x, k.value.y])).collect(),
+        Timeline::SlotColor { keys, channels, .. } => {
+            keys.iter().map(|k| (k.time, k.value.to_array()[..channels.component_count()].to_vec())).collect()
+        }
+        Timeline::SlotTwoColor { keys, channels, .. } => keys
+            .iter()
+            .map(|k| (k.time, [&k.light.to_array()[..channels.component_count()], &k.dark.to_array()].concat()))
+            .collect(),
+        Timeline::IkConstraint { keys, .. } => keys.iter().map(|k| (k.time, vec![k.mix, k.softness])).collect(),
+        Timeline::TransformConstraint { keys, .. } => keys
+            .iter()
+            .map(|k| (k.time, vec![k.mix_rotate, k.mix_x, k.mix_y, k.mix_scale_x, k.mix_scale_y, k.mix_shear_y]))
+            .collect(),
+        Timeline::PathMix { keys, .. } => keys.iter().map(|k| (k.time, vec![k.mix_rotate, k.mix_x, k.mix_y])).collect(),
+        other => panic!("no values for {other:?}"),
+    }
+}
+
+/// For the same tests: `timeline` was written with two keys whose values are all
+/// 1, a second apart, where only the curve of value `swing` leaves that 1.
+#[cfg(test)]
+pub(crate) fn assert_kept_apart(timeline: &Timeline, swing: usize) {
+    let keys = key_values(timeline);
+    assert_eq!(keys.iter().map(|k| k.0).collect::<Vec<_>>(), [0.0, 1.0, 1.0], "{timeline:?}");
+    let swing = swing % keys[0].1.len();
+    for (i, (_, values)) in keys.iter().enumerate() {
+        for (c, v) in values.iter().enumerate() {
+            let moved = i == 1 && c == swing;
+            assert!((*v != 1.0) == moved && (v - 1.0).abs() < 1e-5, "key {i} value {c}: {timeline:?}");
+        }
+    }
 }
 
 #[cfg(test)]
