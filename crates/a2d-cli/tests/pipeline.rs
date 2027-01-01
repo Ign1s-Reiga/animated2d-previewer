@@ -359,22 +359,22 @@ fn import_notes_do_not_hide_a_real_problem_and_stay_out_of_the_problems() {
 
 #[test]
 fn data_dropped_by_a_real_decoder_is_a_failing_import_warning_not_information() {
-    // A top-level key the decoder does not know (a newer exporter's `physics`
-    // constraints, say) is dropped, and the dropped data leaves nothing in the
+    // A top-level key the decoder does not know (a newer exporter's section,
+    // say) is dropped, and the dropped data leaves nothing in the
     // model for `validate` to find. It must still fail validation.
     let dir = temp_dir("validate-unknown-key");
     let mut fixture = Fixture::spine_json();
     assert!(fixture.skeleton.trim_start().starts_with('{'));
-    fixture.skeleton = fixture.skeleton.replacen('{', "{ \"physics\": [],", 1);
+    fixture.skeleton = fixture.skeleton.replacen('{', "{ \"sliders\": [],", 1);
     fixture.write_to(dir.path());
     let package_dir = dir.path().join("hero.a2dpack");
     let text = capture(|out| a2d_cli::import(out, dir.path(), &package_dir, None).map_err(|e| e.to_string()));
-    assert!(text.contains("ignored unknown key `physics`"), "{text}");
+    assert!(text.contains("ignored unknown key `sliders`"), "{text}");
 
     let package = a2d_pack::Package::read_from(&package_dir).expect("the package should read");
     assert!(package.manifest.import_notes.is_empty(), "nothing here is information: {:?}", package.manifest);
     assert!(
-        package.manifest.import_warnings.iter().any(|w| w.contains("physics")),
+        package.manifest.import_warnings.iter().any(|w| w.contains("sliders")),
         "{:?}",
         package.manifest.import_warnings
     );
@@ -382,7 +382,7 @@ fn data_dropped_by_a_real_decoder_is_a_failing_import_warning_not_information() 
     let (code, text) = validate_exit_code(&package_dir);
     assert_eq!(code, Some(1), "{text}");
     let problems = text.split("Problems:").nth(1).expect("a Problems section");
-    assert!(problems.contains("recorded at import:") && problems.contains("physics"), "{text}");
+    assert!(problems.contains("recorded at import:") && problems.contains("sliders"), "{text}");
 }
 
 #[test]
