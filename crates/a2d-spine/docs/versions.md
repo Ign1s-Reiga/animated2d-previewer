@@ -113,6 +113,10 @@ below are stored and not yet played.
 - **Constraint key curves:** 4.x has a curve per value (IK 2, transform 6, path mix 3), 3.x one.
   The IR holds one per value, and each value is played along its own. A package of a 4.x source
   made before the decoders kept them has the first one for all; import again to get them.
+- **Curves that come back to their value:** a 4.x curve between two equal values can swing out
+  and return. The IR states a curve in steps from one value to the next, so the decoders put a
+  key in front of the second one, at the same time and about a millionth away. A package made
+  before that holds such a value still; import again to get it.
 - **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
   skeleton's reference scale (100 where none is stated).
 

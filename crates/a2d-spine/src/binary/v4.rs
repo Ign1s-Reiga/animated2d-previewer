@@ -52,16 +52,19 @@ use a2d_core::ir::ids::{
 };
 use a2d_core::ir::spine::{
     Animation, Attachment, AttachmentKey, AttachmentKind, Axes, Bone, BoneLocal, BoundingBoxAttachment,
-    ClippingAttachment, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventData, EventKey, IkConstraint, IkKey,
-    LinkedMesh, MeshAttachment, PathAttachment, PathConstraint, PathMixKey, PathPositionMode, PathRotateMode,
-    PathSpacingMode, PointAttachment, RegionAttachment, ScalarKey, Sequence, SkeletonMetadata, Skin, SkinEntry, Slot,
-    SpineIr, Timeline, TransformConstraint, TransformInherit, TransformKey, TwoColorKey, Vec2Key, VertexData,
+    ClippingAttachment, ColorChannels, DeformKey, DrawOrderKey, EventData, EventKey, IkConstraint, LinkedMesh,
+    MeshAttachment, PathAttachment, PathConstraint, PathPositionMode, PathRotateMode, PathSpacingMode, PointAttachment,
+    RegionAttachment, ScalarKey, Sequence, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, Timeline,
+    TransformConstraint, TransformInherit, Vec2Key, VertexData,
 };
 use a2d_core::{BlendMode, DecodeError, Degradation, Interpolation, LoadReport, ModelKind, Rgb, Rgba, Vec2};
 
 use super::StringTable;
 use crate::detect::SpineDetection;
-use crate::json::animation::{count_draw_order_key, draw_order_from_offsets};
+use crate::json::animation::{
+    count_draw_order_key, draw_order_from_offsets, resolve_color, resolve_ik, resolve_path_mix, resolve_scalar,
+    resolve_transform, resolve_two_color, resolve_vec2, RawIk, RawKey,
+};
 use crate::json::attachment::parse_vertices;
 use crate::json::curve::{resolve, RawCurve};
 use crate::reader::BinaryReader;
@@ -763,57 +766,33 @@ fn read_curve(r: &mut BinaryReader<'_>, components: usize) -> Result<RawCurve, D
     }
 }
 
-/// Reads a one-value timeline in the interleaved 4.x layout.
-fn read_scalar_keys(r: &mut BinaryReader<'_>, what: &str) -> Result<Vec<ScalarKey>, DecodeError> {
-    let frames = read_frame_header(r, 1, what)?;
-    if frames == 0 {
-        return Ok(Vec::new());
-    }
-    let mut keys = Vec::with_capacity(frames);
-    let mut time = r.f32()?;
-    let mut value = r.f32()?;
-    for frame in 0..frames {
-        if frame + 1 == frames {
-            keys.push(ScalarKey { time, value, interp: Interpolation::Linear });
-            break;
+/// Reads a timeline in the interleaved 4.x layout, whose keys carry `components`
+/// values with a curve each.
+fn read_keys<V>(
+    r: &mut BinaryReader<'_>,
+    components: usize,
+    what: &str,
+    read: impl Fn(&mut BinaryReader<'_>) -> Result<V, DecodeError>,
+) -> Result<Vec<RawKey<V>>, DecodeError> {
+    let frames = read_frame_header(r, components, what)?;
+    let mut keys: Vec<RawKey<V>> = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let (time, value) = (r.f32()?, read(r)?);
+        if let Some(previous) = keys.last_mut() {
+            previous.curve = read_curve(r, components)?;
         }
-        let time2 = r.f32()?;
-        let value2 = r.f32()?;
-        let raw = read_curve(r, 1)?;
-        keys.push(ScalarKey { time, value, interp: resolve(&raw, 0, time, value, time2, value2) });
-        time = time2;
-        value = value2;
+        keys.push(RawKey { time, value, curve: RawCurve::Linear });
     }
     Ok(keys)
 }
 
-/// Reads a two-value timeline (translate, scale, shear) in the same layout.
+fn read_scalar_keys(r: &mut BinaryReader<'_>, what: &str) -> Result<Vec<ScalarKey>, DecodeError> {
+    Ok(resolve_scalar(read_keys(r, 1, what, |r| r.f32())?))
+}
+
+/// Reads a two-value timeline (translate, scale, shear).
 fn read_vec2_keys(r: &mut BinaryReader<'_>, what: &str) -> Result<Vec<Vec2Key>, DecodeError> {
-    let frames = read_frame_header(r, 2, what)?;
-    if frames == 0 {
-        return Ok(Vec::new());
-    }
-    let mut keys = Vec::with_capacity(frames);
-    let mut time = r.f32()?;
-    let mut value = Vec2::new(r.f32()?, r.f32()?);
-    for frame in 0..frames {
-        if frame + 1 == frames {
-            keys.push(Vec2Key { time, value, interp_x: Interpolation::Linear, interp_y: Interpolation::Linear });
-            break;
-        }
-        let time2 = r.f32()?;
-        let value2 = Vec2::new(r.f32()?, r.f32()?);
-        let raw = read_curve(r, 2)?;
-        keys.push(Vec2Key {
-            time,
-            value,
-            interp_x: resolve(&raw, 0, time, value.x, time2, value2.x),
-            interp_y: resolve(&raw, 1, time, value.y, time2, value2.y),
-        });
-        time = time2;
-        value = value2;
-    }
-    Ok(keys)
+    Ok(resolve_vec2(read_keys(r, 2, what, |r| Ok(Vec2::new(r.f32()?, r.f32()?)))?))
 }
 
 /// Turns a single-axis scalar timeline into the IR's `Vec2`-shaped keys.
@@ -881,99 +860,26 @@ fn read_slot_timelines(
                     anim.timelines.push(Timeline::SlotAttachment { slot, keys });
                 }
                 SLOT_RGBA | SLOT_RGB => {
-                    let has_alpha = kind == SLOT_RGBA;
-                    let components = if has_alpha { 4 } else { 3 };
-                    let frames = read_frame_header(r, components, "slot colour timeline")?;
-                    let mut keys: Vec<ColorKey> = Vec::with_capacity(frames);
-                    if frames > 0 {
-                        let mut time = r.f32()?;
-                        let mut value = read_color(r, has_alpha)?;
-                        for frame in 0..frames {
-                            if frame + 1 == frames {
-                                keys.push(ColorKey { time, value, interp: [Interpolation::Linear; 4] });
-                                break;
-                            }
-                            let time2 = r.f32()?;
-                            let value2 = read_color(r, has_alpha)?;
-                            let raw = read_curve(r, components)?;
-                            keys.push(ColorKey {
-                                time,
-                                value,
-                                interp: color_interp(&raw, time, value, time2, value2, has_alpha),
-                            });
-                            time = time2;
-                            value = value2;
-                        }
-                    }
-                    let channels = if has_alpha { ColorChannels::Rgba } else { ColorChannels::Rgb };
-                    anim.timelines.push(Timeline::SlotColor { slot, channels, keys });
+                    let channels = if kind == SLOT_RGBA { ColorChannels::Rgba } else { ColorChannels::Rgb };
+                    let keys = read_keys(r, channels.component_count(), "slot colour timeline", |r| {
+                        read_color(r, channels.has_alpha())
+                    })?;
+                    anim.timelines.push(Timeline::SlotColor { slot, channels, keys: resolve_color(keys, channels) });
                 }
                 SLOT_RGBA2 | SLOT_RGB2 => {
-                    let light_alpha = kind == SLOT_RGBA2;
-                    let components = if light_alpha { 7 } else { 6 };
-                    let frames = read_frame_header(r, components, "slot two-colour timeline")?;
-                    let mut keys: Vec<TwoColorKey> = Vec::with_capacity(frames);
-                    if frames > 0 {
-                        let mut time = r.f32()?;
-                        let mut light = read_color(r, light_alpha)?;
-                        let mut dark = read_rgb(r)?;
-                        for frame in 0..frames {
-                            if frame + 1 == frames {
-                                keys.push(TwoColorKey {
-                                    time,
-                                    light,
-                                    dark,
-                                    interp_light: [Interpolation::Linear; 4],
-                                    interp_dark: [Interpolation::Linear; 3],
-                                });
-                                break;
-                            }
-                            let time2 = r.f32()?;
-                            let light2 = read_color(r, light_alpha)?;
-                            let dark2 = read_rgb(r)?;
-                            let raw = read_curve(r, components)?;
-                            let light_span = color_interp(&raw, time, light, time2, light2, light_alpha);
-                            let base = if light_alpha { 4 } else { 3 };
-                            let dark_span = [
-                                resolve(&raw, base, time, dark.r, time2, dark2.r),
-                                resolve(&raw, base + 1, time, dark.g, time2, dark2.g),
-                                resolve(&raw, base + 2, time, dark.b, time2, dark2.b),
-                            ];
-                            keys.push(TwoColorKey {
-                                time,
-                                light,
-                                dark,
-                                interp_light: light_span,
-                                interp_dark: dark_span,
-                            });
-                            time = time2;
-                            light = light2;
-                            dark = dark2;
-                        }
-                    }
-                    let channels = if light_alpha { ColorChannels::Rgba } else { ColorChannels::Rgb };
-                    anim.timelines.push(Timeline::SlotTwoColor { slot, channels, keys });
+                    let channels = if kind == SLOT_RGBA2 { ColorChannels::Rgba } else { ColorChannels::Rgb };
+                    let keys = read_keys(r, channels.component_count() + 3, "slot two-colour timeline", |r| {
+                        Ok((read_color(r, channels.has_alpha())?, read_rgb(r)?))
+                    })?;
+                    anim.timelines.push(Timeline::SlotTwoColor {
+                        slot,
+                        channels,
+                        keys: resolve_two_color(keys, channels),
+                    });
                 }
                 SLOT_ALPHA => {
-                    let frames = read_frame_header(r, 1, "slot alpha timeline")?;
-                    let mut keys = Vec::with_capacity(frames);
-                    if frames > 0 {
-                        let mut time = r.f32()?;
-                        let mut value = r.u8()? as f32 / 255.0;
-                        for frame in 0..frames {
-                            if frame + 1 == frames {
-                                keys.push(ScalarKey { time, value, interp: Interpolation::Linear });
-                                break;
-                            }
-                            let time2 = r.f32()?;
-                            let value2 = r.u8()? as f32 / 255.0;
-                            let raw = read_curve(r, 1)?;
-                            keys.push(ScalarKey { time, value, interp: resolve(&raw, 0, time, value, time2, value2) });
-                            time = time2;
-                            value = value2;
-                        }
-                    }
-                    anim.timelines.push(Timeline::SlotAlpha { slot, keys });
+                    let keys = read_keys(r, 1, "slot alpha timeline", |r| Ok(r.u8()? as f32 / 255.0))?;
+                    anim.timelines.push(Timeline::SlotAlpha { slot, keys: resolve_scalar(keys) });
                 }
                 other => {
                     return Err(DecodeError::corrupt_at(
@@ -999,15 +905,6 @@ fn read_color(r: &mut BinaryReader<'_>, with_alpha: bool) -> Result<Rgba, Decode
     let blue = r.u8()? as f32 / 255.0;
     let alpha = if with_alpha { r.u8()? as f32 / 255.0 } else { 1.0 };
     Ok(Rgba::new(red, green, blue, alpha))
-}
-
-fn color_interp(raw: &RawCurve, t0: f32, a: Rgba, t1: f32, b: Rgba, with_alpha: bool) -> [Interpolation; 4] {
-    [
-        resolve(raw, 0, t0, a.r, t1, b.r),
-        resolve(raw, 1, t0, a.g, t1, b.g),
-        resolve(raw, 2, t0, a.b, t1, b.b),
-        if with_alpha { resolve(raw, 3, t0, a.a, t1, b.a) } else { Interpolation::Linear },
-    ]
 }
 
 fn read_bone_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
@@ -1068,51 +965,19 @@ fn read_bone_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
 fn read_ik_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
     for _ in 0..r.count("ik timeline")? {
         let constraint = IkConstraintId(r.index("ik constraint index", ir.ik_constraints.len())?);
-        // Mix and softness are curved; the three flags are discrete.
         let frames = read_frame_header(r, 2, "ik timeline")?;
-        let mut keys: Vec<IkKey> = Vec::with_capacity(frames);
-        if frames > 0 {
-            let mut time = r.f32()?;
-            let mut mix = r.f32()?;
-            let mut softness = r.f32()?;
-            for frame in 0..frames {
-                let bend_positive = r.i8()? > 0;
-                let compress = r.bool()?;
-                let stretch = r.bool()?;
-                if frame + 1 == frames {
-                    keys.push(IkKey {
-                        time,
-                        mix,
-                        softness,
-                        bend_positive,
-                        compress,
-                        stretch,
-                        interp: [Interpolation::Linear; 2],
-                    });
-                    break;
-                }
-                let time2 = r.f32()?;
-                let mix2 = r.f32()?;
-                let softness2 = r.f32()?;
-                let raw = read_curve(r, 2)?;
-                keys.push(IkKey {
-                    time,
-                    mix,
-                    softness,
-                    bend_positive,
-                    compress,
-                    stretch,
-                    interp: [
-                        resolve(&raw, 0, time, mix, time2, mix2),
-                        resolve(&raw, 1, time, softness, time2, softness2),
-                    ],
-                });
-                time = time2;
-                mix = mix2;
-                softness = softness2;
+        let mut keys: Vec<RawKey<RawIk>> = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let (time, mix, softness) = (r.f32()?, r.f32()?, r.f32()?);
+            // As in `read_keys`, but the flags come after the previous key's curve.
+            if let Some(previous) = keys.last_mut() {
+                previous.curve = read_curve(r, 2)?;
             }
+            let (bend_positive, compress, stretch) = (r.i8()? > 0, r.bool()?, r.bool()?);
+            let value = RawIk { mix, softness, bend_positive, compress, stretch };
+            keys.push(RawKey { time, value, curve: RawCurve::Linear });
         }
-        anim.timelines.push(Timeline::IkConstraint { constraint, keys });
+        anim.timelines.push(Timeline::IkConstraint { constraint, keys: resolve_ik(keys) });
     }
     Ok(())
 }
@@ -1120,45 +985,12 @@ fn read_ik_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animatio
 fn read_transform_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
     for _ in 0..r.count("transform timeline")? {
         let constraint = TransformConstraintId(r.index("transform constraint index", ir.transform_constraints.len())?);
-        let frames = read_frame_header(r, 6, "transform timeline")?;
-        let mut keys: Vec<TransformKey> = Vec::with_capacity(frames);
-        if frames > 0 {
-            let mut time = r.f32()?;
-            let mut mixes = read_six(r)?;
-            for frame in 0..frames {
-                if frame + 1 == frames {
-                    keys.push(transform_key(time, mixes, [Interpolation::Linear; 6]));
-                    break;
-                }
-                let time2 = r.f32()?;
-                let mixes2 = read_six(r)?;
-                let raw = read_curve(r, 6)?;
-                let interp = std::array::from_fn(|c| resolve(&raw, c, time, mixes[c], time2, mixes2[c]));
-                keys.push(transform_key(time, mixes, interp));
-                time = time2;
-                mixes = mixes2;
-            }
-        }
-        anim.timelines.push(Timeline::TransformConstraint { constraint, keys });
+        let keys = read_keys(r, 6, "transform timeline", |r| {
+            Ok([r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?])
+        })?;
+        anim.timelines.push(Timeline::TransformConstraint { constraint, keys: resolve_transform(keys) });
     }
     Ok(())
-}
-
-fn read_six(r: &mut BinaryReader<'_>) -> Result<[f32; 6], DecodeError> {
-    Ok([r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?])
-}
-
-fn transform_key(time: f32, m: [f32; 6], interp: [Interpolation; 6]) -> TransformKey {
-    TransformKey {
-        time,
-        mix_rotate: m[0],
-        mix_x: m[1],
-        mix_y: m[2],
-        mix_scale_x: m[3],
-        mix_scale_y: m[4],
-        mix_shear_y: m[5],
-        interp,
-    }
 }
 
 fn read_path_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
@@ -1176,37 +1008,8 @@ fn read_path_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
                         .push(Timeline::PathSpacing { constraint, keys: read_scalar_keys(r, "path spacing")? });
                 }
                 PATH_MIX => {
-                    let frames = read_frame_header(r, 3, "path mix timeline")?;
-                    let mut keys: Vec<PathMixKey> = Vec::with_capacity(frames);
-                    if frames > 0 {
-                        let mut time = r.f32()?;
-                        let mut m = [r.f32()?, r.f32()?, r.f32()?];
-                        for frame in 0..frames {
-                            if frame + 1 == frames {
-                                keys.push(PathMixKey {
-                                    time,
-                                    mix_rotate: m[0],
-                                    mix_x: m[1],
-                                    mix_y: m[2],
-                                    interp: [Interpolation::Linear; 3],
-                                });
-                                break;
-                            }
-                            let time2 = r.f32()?;
-                            let m2 = [r.f32()?, r.f32()?, r.f32()?];
-                            let raw = read_curve(r, 3)?;
-                            keys.push(PathMixKey {
-                                time,
-                                mix_rotate: m[0],
-                                mix_x: m[1],
-                                mix_y: m[2],
-                                interp: std::array::from_fn(|c| resolve(&raw, c, time, m[c], time2, m2[c])),
-                            });
-                            time = time2;
-                            m = m2;
-                        }
-                    }
-                    anim.timelines.push(Timeline::PathMix { constraint, keys });
+                    let keys = read_keys(r, 3, "path mix timeline", |r| Ok([r.f32()?, r.f32()?, r.f32()?]))?;
+                    anim.timelines.push(Timeline::PathMix { constraint, keys: resolve_path_mix(keys) });
                 }
                 other => {
                     return Err(DecodeError::corrupt_at(
@@ -1414,6 +1217,7 @@ mod tests {
     use super::*;
     use crate::binary::writer::SkelWriter;
     use crate::detect::{SpineEncoding, SpineVersion};
+    use a2d_core::math::Bezier;
 
     fn detection(raw: &str, minor: u16) -> SpineDetection {
         SpineDetection {
@@ -1594,12 +1398,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn constraint_keys_keep_one_curve_per_value() {
+    fn one_of_each_constraint() -> SpineIr {
         let json = br#"{"skeleton":{"spine":"4.1.23"},"bones":[{"name":"root"},{"name":"a","parent":"root"}],
             "slots":[{"name":"s","bone":"root"}],"ik":[{"name":"i","bones":["a"],"target":"root"}],
             "transform":[{"name":"t","bones":["a"],"target":"root"}],"path":[{"name":"p","bones":["a"],"target":"s"}]}"#;
-        let (ir, _) = crate::decode_skeleton(json, Atlas::default(), &mut LoadReport::new()).expect("should decode");
+        crate::decode_skeleton(json, Atlas::default(), &mut LoadReport::new()).expect("should decode").0
+    }
+
+    #[test]
+    fn constraint_keys_keep_one_curve_per_value() {
+        let ir = one_of_each_constraint();
         // One timeline of constraint 0 whose values go from 0 to 1 in a second,
         // value `c` along a curve with its first control point at `c / 8`.
         let body = |values: u32, channel: Option<u8>, flags: &[u8]| {
@@ -1632,7 +1440,7 @@ mod tests {
             interp.iter().map(start).collect()
         };
         let mut anim = Animation::new("idle");
-        read_ik_timelines(&mut BinaryReader::new(&body(2, None, &[1, 0, 0])), &ir, &mut anim).unwrap();
+        read_ik_timelines(&mut BinaryReader::new(&body(2, None, &[255, 1, 0])), &ir, &mut anim).unwrap();
         read_transform_timelines(&mut BinaryReader::new(&body(6, None, &[])), &ir, &mut anim).unwrap();
         read_path_timelines(&mut BinaryReader::new(&body(3, Some(PATH_MIX), &[])), &ir, &mut anim).unwrap();
         let [Timeline::IkConstraint { keys: ik, .. }, Timeline::TransformConstraint { keys: transform, .. }, Timeline::PathMix { keys: path, .. }] =
@@ -1641,8 +1449,105 @@ mod tests {
             panic!("{:?}", anim.timelines);
         };
         assert_eq!(starts(&ik[0].interp), [0.0, 1.0]);
+        for k in ik {
+            assert_eq!((k.bend_positive, k.compress, k.stretch), (false, true, false));
+        }
         assert_eq!(starts(&transform[0].interp), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         assert_eq!(starts(&path[0].interp), [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn every_key_gets_the_curve_and_the_flags_that_belong_to_it() {
+        // Three frames: a Bezier, then a stepped curve.
+        let bezier = |w: &mut SkelWriter, values: u32| {
+            w.u8(CURVE_BEZIER);
+            for _ in 0..values {
+                w.f32(0.25).f32(0.0).f32(0.75).f32(1.0);
+            }
+        };
+        let eased = Interpolation::Bezier(Bezier::new(0.25, 0.0, 0.75, 1.0));
+        let expected = [eased, Interpolation::Stepped, Interpolation::Linear];
+
+        let mut w = SkelWriter::new();
+        w.varint(3).varint(1).f32(0.0).f32(0.0).f32(1.0).f32(1.0);
+        bezier(&mut w, 1);
+        w.f32(2.0).f32(5.0).u8(CURVE_STEPPED);
+        let keys = read_scalar_keys(&mut BinaryReader::new(&w.finish()), "test").unwrap();
+        assert_eq!(keys.iter().map(|k| (k.time, k.value)).collect::<Vec<_>>(), [(0.0, 0.0), (1.0, 1.0), (2.0, 5.0)]);
+        assert_eq!(keys.iter().map(|k| k.interp).collect::<Vec<_>>(), expected);
+
+        let mut w = SkelWriter::new();
+        w.varint(1).varint(0).varint(3).varint(2);
+        w.f32(0.0).f32(0.0).f32(0.0).u8(1).u8(0).u8(0);
+        w.f32(1.0).f32(1.0).f32(1.0);
+        bezier(&mut w, 2);
+        w.u8(255).u8(1).u8(0);
+        w.f32(2.0).f32(0.5).f32(4.0).u8(CURVE_STEPPED).u8(255).u8(0).u8(1);
+        let mut anim = Animation::new("idle");
+        read_ik_timelines(&mut BinaryReader::new(&w.finish()), &one_of_each_constraint(), &mut anim).unwrap();
+        let [Timeline::IkConstraint { keys, .. }] = anim.timelines.as_slice() else { panic!("{:?}", anim.timelines) };
+        let values: Vec<_> = keys.iter().map(|k| (k.time, k.mix, k.softness)).collect();
+        assert_eq!(values, [(0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2.0, 0.5, 4.0)]);
+        let flags: Vec<_> = keys.iter().map(|k| (k.bend_positive, k.compress, k.stretch)).collect();
+        assert_eq!(flags, [(true, false, false), (false, true, false), (false, false, true)]);
+        assert_eq!(keys.iter().map(|k| k.interp).collect::<Vec<_>>(), expected.map(|i| [i; 2]));
+    }
+
+    #[test]
+    fn a_value_that_swings_out_and_back_gets_a_key_of_its_own() {
+        for swing in 0..7 {
+            // Two frames of ones, in the bytes of `one`; only one value's curve leaves it.
+            let frames = |w: &mut SkelWriter, values: u32, one: &[u8], flags: &[u8]| {
+                let bytes = |w: &mut SkelWriter, bytes: &[u8]| bytes.iter().for_each(|&b| _ = w.u8(b));
+                w.varint(2).varint(values).f32(0.0);
+                (0..values).for_each(|_| bytes(w, one));
+                bytes(w, flags);
+                w.f32(1.0);
+                (0..values).for_each(|_| bytes(w, one));
+                w.u8(CURVE_BEZIER);
+                for c in 0..values {
+                    let y = if c == swing % values { 3.0 } else { 1.0 };
+                    w.f32(0.25).f32(y).f32(0.75).f32(y);
+                }
+                bytes(w, flags);
+            };
+            let one = 1.0f32.to_be_bytes();
+            let bytes = fixture(|w| {
+                w.varint(1).varint(0).varint(5); // one slot, five channels
+                for (kind, values) in [(SLOT_RGBA, 4), (SLOT_RGB, 3), (SLOT_RGBA2, 7), (SLOT_RGB2, 6), (SLOT_ALPHA, 1)]
+                {
+                    w.u8(kind);
+                    frames(w, values, &[255], &[]);
+                }
+                w.varint(1).varint(0).varint(2); // one bone, two channels
+                for (kind, values) in [(BONE_ROTATE, 1), (BONE_TRANSLATE, 2)] {
+                    w.u8(kind);
+                    frames(w, values, &one, &[]);
+                }
+                for _ in 0..6 {
+                    w.varint(0);
+                }
+            });
+            let mut anim = decode_fixture(&bytes).expect("should decode").0.animations.remove(0);
+
+            let ir = one_of_each_constraint();
+            let constraint = |values: u32, channel: &[u8], flags: &[u8]| {
+                let mut w = SkelWriter::new();
+                w.varint(1).varint(0);
+                channel.iter().for_each(|&b| _ = w.u8(b));
+                frames(&mut w, values, &one, flags);
+                w.finish()
+            };
+            read_ik_timelines(&mut BinaryReader::new(&constraint(2, &[], &[1, 0, 0])), &ir, &mut anim).unwrap();
+            read_transform_timelines(&mut BinaryReader::new(&constraint(6, &[], &[])), &ir, &mut anim).unwrap();
+            read_path_timelines(&mut BinaryReader::new(&constraint(3, &[1, PATH_MIX], &[])), &ir, &mut anim).unwrap();
+            assert_eq!(anim.timelines.len(), 10);
+            let Some(Timeline::IkConstraint { keys, .. }) = anim.timelines.get(7) else {
+                panic!("{:?}", anim.timelines)
+            };
+            assert!(keys.iter().all(|k| k.bend_positive && !k.compress && !k.stretch), "{keys:?}");
+            anim.timelines.iter().for_each(|t| crate::json::animation::assert_kept_apart(t, swing as usize));
+        }
     }
 
     #[test]

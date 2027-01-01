@@ -933,6 +933,43 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_swings_out_and_back_gets_a_key_of_its_own() {
+        for swing in 0..7 {
+            let keys = |fields: &str, values: usize| {
+                let handle = |c: usize| if c == swing % values { "0.25,3,0.75,3" } else { "0.25,1,0.75,1" };
+                let curve = (0..values).map(handle).collect::<Vec<_>>().join(",");
+                format!(r#"[{{{fields},"curve":[{curve}]}},{{"time":1,{fields}}}]"#)
+            };
+            let mixes = r#""mixRotate":1,"mixX":1,"mixY":1"#;
+            let body = format!(
+                r#""bones":[{{"name":"root"}},{{"name":"a","parent":"root"}}],"slots":[{{"name":"s","bone":"root"}}],
+                   "ik":[{{"name":"i","bones":["a"],"target":"root"}}],
+                   "transform":[{{"name":"t","bones":["a"],"target":"root"}}],
+                   "path":[{{"name":"p","bones":["a"],"target":"s"}}],
+                   "animations":{{"idle":{{
+                     "slots":{{"s":{{"rgba":{},"rgb":{},"rgba2":{},"rgb2":{},"alpha":{}}}}},
+                     "bones":{{"a":{{"rotate":{},"translate":{}}}}},
+                     "ik":{{"i":{}}},"transform":{{"t":{}}},"path":{{"p":{{"mix":{}}}}}}}}}"#,
+                keys(r#""color":"ffffffff""#, 4),
+                keys(r#""color":"ffffff""#, 3),
+                keys(r#""light":"ffffffff","dark":"ffffff""#, 7),
+                keys(r#""light":"ffffff","dark":"ffffff""#, 6),
+                keys(r#""value":1"#, 1),
+                keys(r#""value":1"#, 1),
+                keys(r#""x":1,"y":1"#, 2),
+                keys(r#""mix":1,"softness":1"#, 2),
+                keys(mixes, 6),
+                keys(mixes, 3),
+            );
+            let bytes = String::from_utf8(skeleton(&body)).unwrap().replace("3.8.99", "4.1.23").into_bytes();
+            let (ir, report) = decode_str(&bytes);
+            assert!(report.is_empty(), "{report}");
+            assert_eq!(ir.animations[0].timelines.len(), 10);
+            ir.animations[0].timelines.iter().for_each(|t| crate::json::animation::assert_kept_apart(t, swing));
+        }
+    }
+
+    #[test]
     fn a_3_x_path_mix_covers_both_axes() {
         let bytes = skeleton(
             r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
