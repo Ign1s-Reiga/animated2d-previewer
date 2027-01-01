@@ -105,35 +105,10 @@ fn region_mesh(
     let region = ir.atlas.region(region_id)?;
     let uvs = region_uvs(&ir.atlas, region_id)?;
 
-    let (ow, oh) = (region.original_size.0 as f32, region.original_size.1 as f32);
-    if ow <= 0.0 || oh <= 0.0 {
-        return None;
-    }
-    // The attachment's size is the *untrimmed* size, so the packed sub-image
-    // has to be scaled and offset back into it.
-    let scale_x = r.size.x / ow * r.scale.x;
-    let scale_y = r.size.y / oh * r.scale.y;
-    let (pw, ph) = region.unrotated_size();
-    let local_x = -r.size.x / 2.0 * r.scale.x + region.offset.0 as f32 * scale_x;
-    let local_y = -r.size.y / 2.0 * r.scale.y + region.offset.1 as f32 * scale_y;
-    let local_x2 = local_x + pw as f32 * scale_x;
-    let local_y2 = local_y + ph as f32 * scale_y;
-
-    let (sin, cos) = r.rotation.to_radians().sin_cos();
-    let corner = |lx: f32, ly: f32| {
-        let rx = lx * cos - ly * sin + r.position.x;
-        let ry = lx * sin + ly * cos + r.position.y;
-        bone.transform_point(Vec2::new(rx, ry))
-    };
+    let corners = region_corners(r, region, bone)?;
 
     let mut mesh = out.take_mesh();
-    // Corner order: bottom-left, bottom-right, top-right, top-left.
-    mesh.vertices.extend_from_slice(&[
-        corner(local_x, local_y),
-        corner(local_x2, local_y),
-        corner(local_x2, local_y2),
-        corner(local_x, local_y2),
-    ]);
+    mesh.vertices.extend_from_slice(&corners);
     mesh.uvs.extend_from_slice(&uvs);
     mesh.indices.extend_from_slice(&[0, 1, 2, 2, 3, 0]);
     mesh.texture = TextureId(region.page.index() as u32);
@@ -164,6 +139,10 @@ fn skinned_mesh(
     let region_id = m.region?;
     let region = ir.atlas.region(region_id)?;
     let corners = region_uvs(&ir.atlas, region_id)?;
+    let (ow, oh) = untrimmed_size(region)?;
+    let (w, h) = region.unrotated_size();
+    let (w, h) = (w as f32, h as f32);
+    let (left, top) = (region.offset.0 as f32, oh - region.offset.1 as f32 - h);
 
     let mut mesh = out.take_mesh();
     mesh.vertices.extend(deform_positions(pose, &m.vertices, deform, slot_bone));
@@ -174,7 +153,9 @@ fn skinned_mesh(
         return None;
     }
     for uv in &m.uvs {
-        mesh.uvs.push(map_uv(&corners, *uv));
+        // They are of the image as it was before the packer cut off its empty border.
+        let packed = Vec2::new((uv.x * ow - left) / w, (uv.y * oh - top) / h);
+        mesh.uvs.push(map_uv(&corners, packed));
     }
     mesh.indices.extend_from_slice(&m.triangles);
     mesh.texture = TextureId(region.page.index() as u32);
@@ -196,6 +177,15 @@ fn deform_positions(pose: &SkeletonPose, vertices: &VertexData, deform: &[f32], 
 /// World-space polygon for a clipping or bounding-box attachment.
 fn deform_polygon(pose: &SkeletonPose, vertices: &VertexData, deform: &[f32], slot_bone: Affine2) -> Vec<Vec2> {
     deform_positions(pose, vertices, deform, slot_bone)
+}
+
+/// The size of a region's image before its empty border was cut off. An atlas that
+/// states none means an untrimmed one. `None` for a region without an area.
+fn untrimmed_size(region: &AtlasRegion) -> Option<(f32, f32)> {
+    let (w, h) = region.unrotated_size();
+    let (ow, oh) = region.original_size;
+    let (ow, oh) = if ow == 0 || oh == 0 { (w, h) } else { (ow, oh) };
+    (w > 0 && h > 0).then_some((ow as f32, oh as f32))
 }
 
 /// The four corner UVs of a region, in bottom-left, bottom-right, top-right,
@@ -240,7 +230,7 @@ pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
         match &attachment.kind {
             AttachmentKind::Region(r) if tint(slot_pose.color, r.color, 1.0).a > 0.0 => {
                 if let Some(region) = r.region.and_then(|id| ir.atlas.region(id)) {
-                    for v in region_corners(r, region, bone.world) {
+                    for v in region_corners(r, region, bone.world).into_iter().flatten() {
                         bounds.extend(v);
                     }
                 }
@@ -266,8 +256,12 @@ pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
     bounds
 }
 
-fn region_corners(r: &RegionAttachment, region: &AtlasRegion, bone: Affine2) -> [Vec2; 4] {
-    let (ow, oh) = (region.original_size.0.max(1) as f32, region.original_size.1.max(1) as f32);
+/// Where a region's packed image lies, in bottom-left, bottom-right, top-right,
+/// top-left order. `None` for a region without an area.
+fn region_corners(r: &RegionAttachment, region: &AtlasRegion, bone: Affine2) -> Option<[Vec2; 4]> {
+    let (ow, oh) = untrimmed_size(region)?;
+    // The attachment's size is the *untrimmed* size, so the packed sub-image
+    // has to be scaled and offset back into it.
     let scale_x = r.size.x / ow * r.scale.x;
     let scale_y = r.size.y / oh * r.scale.y;
     let (pw, ph) = region.unrotated_size();
@@ -279,7 +273,7 @@ fn region_corners(r: &RegionAttachment, region: &AtlasRegion, bone: Affine2) -> 
     let corner = |lx: f32, ly: f32| {
         bone.transform_point(Vec2::new(lx * cos - ly * sin + r.position.x, lx * sin + ly * cos + r.position.y))
     };
-    [corner(local_x, local_y), corner(local_x2, local_y), corner(local_x2, local_y2), corner(local_x, local_y2)]
+    Some([corner(local_x, local_y), corner(local_x2, local_y), corner(local_x2, local_y2), corner(local_x, local_y2)])
 }
 
 /// True when `point` is inside the polygon, by the even-odd rule.
@@ -768,6 +762,44 @@ mod tests {
         // It is never seen, so its slot's opacity says nothing.
         pose.slots[0].color.a = 0.0;
         assert_close2(pose_bounds(&pose).max, Vec2::new(10.0, 10.0));
+    }
+
+    #[test]
+    fn a_mesh_on_a_trimmed_region_maps_the_untrimmed_image() {
+        // 50 by 40, packed as 40 by 20 at (10, 20): 4 pixels are cut off on the
+        // left, 6 at the bottom, and so 6 on the right and 14 at the top.
+        for (rotate, want) in [
+            (0, [Vec2::new(0.06, 0.06), Vec2::new(0.56, 0.06), Vec2::new(0.56, 0.46)]),
+            // On the page, right is now up and down is right.
+            (90, [Vec2::new(-0.04, 0.64), Vec2::new(-0.04, 0.14), Vec2::new(0.36, 0.14)]),
+            (180, [Vec2::new(0.54, 0.54), Vec2::new(0.04, 0.54), Vec2::new(0.04, 0.14)]),
+            (270, [Vec2::new(0.44, 0.16), Vec2::new(0.44, 0.66), Vec2::new(0.04, 0.66)]),
+        ] {
+            let mut r = region("r", (10, 20), (40, 20), rotate);
+            (r.offset, r.original_size) = ((4, 6), (50, 40));
+            let corners = vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::ONE];
+            let pose = build(mesh_attachment(VertexData::Rigid(vec![Vec2::ZERO; 3]), corners), atlas(vec![r]));
+            let mut out = RenderList::new();
+            emit(&pose, 1.0, &mut out);
+            assert_all_close(&out.meshes()[0].uvs, &want);
+        }
+    }
+
+    #[test]
+    fn a_region_that_states_no_original_size_is_drawn_untrimmed() {
+        let corners = vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::ONE];
+        let mesh = mesh_attachment(VertexData::Rigid(vec![Vec2::ZERO; 3]), corners);
+        for kind in [mesh, region_attachment(Vec2::new(10.0, 20.0))] {
+            let drawn = |original_size| {
+                let r = AtlasRegion { original_size, ..region("r", (10, 20), (40, 20), 0) };
+                let mut out = RenderList::new();
+                let pose = build(kind.clone(), atlas(vec![r]));
+                emit(&pose, 1.0, &mut out);
+                let m = &out.meshes()[0];
+                (m.vertices.clone(), m.uvs.clone(), pose_bounds(&pose))
+            };
+            assert_eq!(drawn((0, 0)), drawn((40, 20)));
+        }
     }
 
     #[test]
