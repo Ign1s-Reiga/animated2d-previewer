@@ -11,13 +11,14 @@
 //! which makes blending them a plain multiply by alpha in either case.
 
 use a2d_core::ir::spine::{
-    search_keys, Animation, Axes, ColorKey, EventKey, IkKey, PathMixKey, ScalarKey, Timeline, TransformKey,
-    TwoColorKey, Vec2Key,
+    search_keys, Animation, Axes, ColorKey, EventKey, IkKey, PathMixKey, PhysicsProperty, ScalarKey, Timeline,
+    TransformKey, TwoColorKey, Vec2Key,
 };
 use a2d_core::math::lerp;
 use a2d_core::{Rgb, Rgba, Vec2};
 
-use crate::spine::pose::SkeletonPose;
+use crate::spine::physics::is_global;
+use crate::spine::pose::{mix_mass_inverse, PhysicsPose, SkeletonPose};
 
 /// How a timeline combines with what is already in the pose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,8 +402,51 @@ fn apply_timeline(
             p.mix_y = lerp(from[2], k.mix_y, alpha);
         }
 
-        // Stored, not played yet.
-        Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => {}
+        Timeline::Physics { constraint, property, keys } => {
+            let ir = pose.ir().clone();
+            let sampled = sample_scalar(keys, time);
+            let range = match constraint {
+                Some(id) => id.index()..id.index() + 1,
+                None => 0..ir.physics_constraints.len(),
+            };
+            for i in range {
+                let (Some(data), Some(p)) = (ir.physics_constraints.get(i), pose.physics.get_mut(i)) else { continue };
+                if constraint.is_none() && !is_global(data, *property) {
+                    continue;
+                }
+                let setup = *PhysicsPose::setup(data).value_mut(*property);
+                let p = p.value_mut(*property);
+                let Some(value) = sampled else {
+                    if blend == MixBlend::Setup {
+                        *p = setup;
+                    }
+                    continue;
+                };
+                // A mass key states a mass; the pose holds its inverse, and
+                // blends as the mass it stands for.
+                if *property == PhysicsProperty::Mass {
+                    match blend {
+                        MixBlend::Add => {
+                            let change = (value - 1.0 / setup) * alpha;
+                            if change.is_finite() {
+                                *p = 1.0 / (1.0 / *p + change);
+                            }
+                        }
+                        MixBlend::Setup => *p = mix_mass_inverse(setup, 1.0 / value, alpha),
+                        MixBlend::Replace => *p = mix_mass_inverse(*p, 1.0 / value, alpha),
+                    }
+                    continue;
+                }
+                *p = match blend {
+                    MixBlend::Add => *p + (value - setup) * alpha,
+                    MixBlend::Setup => lerp(setup, value, alpha),
+                    MixBlend::Replace => lerp(*p, value, alpha),
+                };
+            }
+        }
+
+        // Fired by the animation state, which alone knows what was crossed.
+        Timeline::PhysicsReset { .. } => {}
     }
 }
 

@@ -5,7 +5,7 @@
 
 use a2d_core::ir::cubism::CubismIr;
 use a2d_core::ir::ids::BoneId;
-use a2d_core::ir::spine::{AttachmentKind, PathConstraint, SpineIr, Timeline};
+use a2d_core::ir::spine::{AttachmentKind, PathConstraint, PhysicsProperty, SpineIr, Timeline};
 use a2d_core::{Degradation, LoadReport};
 
 use crate::manifest::TextureEntry;
@@ -226,9 +226,63 @@ fn check_constraints(ir: &SpineIr, report: &mut LoadReport) {
         check_path_coverage(ir, c, report);
     }
     for c in &ir.physics_constraints {
-        report.warn(Degradation::UnsupportedConstraint { name: c.name.clone(), kind: "physics".into() });
         if bone_missing(&c.bone) {
             report.warn(Degradation::MissingReference { kind: "physics constraint bone".into(), name: c.name.clone() });
+        }
+    }
+    check_physics_values(ir, report);
+}
+
+/// Reports physics settings and keys outside the range the runtime can use. It
+/// plays on with the nearest usable value, or leaves the bone alone.
+fn check_physics_values(ir: &SpineIr, report: &mut LoadReport) {
+    const ANY: (f32, f32) = (f32::MIN, f32::MAX);
+    const POSITIVE: (f32, f32) = (0.0, f32::MAX);
+    // False for NaN and for infinities too.
+    let usable = |value: f32, (min, max): (f32, f32)| (min..=max).contains(&value);
+
+    for c in &ir.physics_constraints {
+        for (what, value, range) in [
+            ("x", c.x, POSITIVE),
+            ("y", c.y, POSITIVE),
+            ("rotate", c.rotate, POSITIVE),
+            ("scale x", c.scale_x, POSITIVE),
+            ("shear x", c.shear_x, POSITIVE),
+            ("limit", c.limit, POSITIVE),
+            ("rate", f32::from(c.fps), (1.0, 255.0)),
+            ("inertia", c.inertia, ANY),
+            ("strength", c.strength, POSITIVE),
+            ("damping", c.damping, (0.0, 1.0)),
+            ("inverse mass", c.mass_inverse, POSITIVE),
+            ("wind", c.wind, ANY),
+            ("gravity", c.gravity, ANY),
+            ("mix", c.mix, ANY),
+        ] {
+            if !usable(value, range) {
+                report.note(format!("physics constraint {:?} has an unusable {what} of {value}", c.name));
+            }
+        }
+    }
+    let scale = ir.reference_scale;
+    if !ir.physics_constraints.is_empty() && !usable(scale, (f32::MIN_POSITIVE, f32::MAX)) {
+        report.note(format!("the skeleton has an unusable reference scale of {scale}"));
+    }
+    for animation in &ir.animations {
+        for timeline in &animation.timelines {
+            let Timeline::Physics { property, keys, .. } = timeline else { continue };
+            let range = match property {
+                PhysicsProperty::Strength => POSITIVE,
+                PhysicsProperty::Damping => (0.0, 1.0),
+                // A key states the mass, which the runtime divides by.
+                PhysicsProperty::Mass => (f32::MIN_POSITIVE, f32::MAX),
+                PhysicsProperty::Inertia | PhysicsProperty::Wind | PhysicsProperty::Gravity | PhysicsProperty::Mix => {
+                    ANY
+                }
+            };
+            if let Some(key) = keys.iter().find(|k| !usable(k.value, range)) {
+                let (name, value) = (&animation.name, key.value);
+                report.note(format!("animation {name:?} has an unusable {property:?} key of {value} for physics"));
+            }
         }
     }
 }
@@ -286,7 +340,7 @@ fn check_path_coverage(ir: &SpineIr, c: &PathConstraint, report: &mut LoadReport
 
 /// Whether the runtime applies a timeline of this type.
 ///
-/// Physics is stored and not played yet. The match is exhaustive on
+/// All of them are at present. The match is exhaustive on
 /// purpose: a timeline type added to the IR does not compile here until someone
 /// decides whether the runtime plays it, so `validate` cannot fall silent about
 /// a type it has never heard of.
@@ -308,8 +362,9 @@ fn runtime_applies(timeline: &Timeline) -> bool {
         | Timeline::PathPosition { .. }
         | Timeline::PathSpacing { .. }
         | Timeline::PathMix { .. }
-        | Timeline::BoneInherit { .. } => true,
-        Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => false,
+        | Timeline::BoneInherit { .. }
+        | Timeline::Physics { .. }
+        | Timeline::PhysicsReset { .. } => true,
     }
 }
 
@@ -1075,16 +1130,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn physics_is_reported_as_not_played() {
-        use a2d_core::ir::ids::PhysicsConstraintId;
-        let far = Some(PhysicsConstraintId(7));
-        let mut ir = healthy();
-        ir.physics_constraints.push(PhysicsConstraint {
+    fn hair() -> PhysicsConstraint {
+        PhysicsConstraint {
             name: "hair".into(),
             order: 0,
             skin_required: false,
-            bone: BoneId(42),
+            bone: BoneId(0),
             x: 0.0,
             y: 0.0,
             rotate: 1.0,
@@ -1106,7 +1157,15 @@ mod tests {
             wind_global: false,
             gravity_global: false,
             mix_global: false,
-        });
+        }
+    }
+
+    #[test]
+    fn dangling_physics_references_are_reported() {
+        use a2d_core::ir::ids::PhysicsConstraintId;
+        let far = Some(PhysicsConstraintId(7));
+        let mut ir = healthy();
+        ir.physics_constraints.push(PhysicsConstraint { bone: BoneId(42), ..hair() });
         ir.animations[0].timelines.extend([
             Timeline::BoneInherit { bone: BoneId(42), keys: vec![] },
             Timeline::Physics { constraint: far, property: PhysicsProperty::Mix, keys: vec![] },
@@ -1114,16 +1173,53 @@ mod tests {
         ]);
         let text = run(&ir, &page_file());
         for expected in [
-            "physics constraint \"hair\" unsupported",
             "missing physics constraint bone: hair",
             "missing bone for bone inherit timeline",
-            "physics reset",
             "missing physics constraint for physics timeline",
             "missing physics constraint for physics reset timeline",
         ] {
             assert!(text.contains(expected), "expected {expected:?} in:\n{text}");
         }
-        assert_eq!(text.matches("unsupported").count(), 3, "{text}");
+        assert!(!text.contains("unsupported"), "{text}");
+    }
+
+    #[test]
+    fn unusable_physics_values_are_reported() {
+        let scalar = |value: f32| ScalarKey { time: 0.0, value, interp: Interpolation::Linear };
+        let keyed = |property, value| Timeline::Physics { constraint: None, property, keys: vec![scalar(value)] };
+        let mut ir = healthy();
+        ir.physics_constraints.push(hair());
+        ir.animations[0].timelines.extend([
+            keyed(PhysicsProperty::Mass, 2.0),
+            keyed(PhysicsProperty::Damping, 1.0),
+            keyed(PhysicsProperty::Wind, -3.0),
+        ]);
+        let text = run(&ir, &page_file());
+        assert!(!text.contains("unusable"), "{text}");
+
+        ir.reference_scale = 0.0;
+        let c = &mut ir.physics_constraints[0];
+        (c.fps, c.limit, c.strength, c.damping, c.wind) = (0, f32::INFINITY, -1.0, 1.5, f32::NAN);
+        ir.animations[0].timelines.extend([
+            keyed(PhysicsProperty::Mass, 0.0),
+            keyed(PhysicsProperty::Damping, -0.5),
+            keyed(PhysicsProperty::Mix, f32::INFINITY),
+        ]);
+        let text = run(&ir, &page_file());
+        for expected in [
+            "unusable rate of 0",
+            "unusable limit of inf",
+            "unusable strength of -1",
+            "unusable damping of 1.5",
+            "unusable wind of NaN",
+            "unusable reference scale of 0",
+            "unusable Mass key of 0",
+            "unusable Damping key of -0.5",
+            "unusable Mix key of inf",
+        ] {
+            assert!(text.contains(expected), "expected {expected:?} in:\n{text}");
+        }
+        assert_eq!(text.matches("unusable").count(), 9, "{text}");
     }
 
     #[test]

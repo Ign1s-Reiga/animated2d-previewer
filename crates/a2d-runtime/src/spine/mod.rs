@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod emit;
+mod physics;
 pub mod pose;
 pub mod state;
 
@@ -41,11 +42,16 @@ pub use state::AnimationState;
 /// takeover Cubism freezes the mix at the takeover moment, where this holds the
 /// last frame shown; with two switches and no frame between, Cubism freezes the
 /// first animation where this keeps it playing.
+///
+/// Physics constraints are simulated by [`AnimatedModel::update`] alone, over
+/// the time step it is given; the speed of an animation does not change that.
 #[derive(Debug)]
 pub struct GenericSpineModel {
     ir: Arc<SpineIr>,
     pose: SkeletonPose,
     state: AnimationState,
+    /// One simulation per physics constraint.
+    physics: Vec<physics::PhysicsState>,
     animations: Vec<AnimationInfo>,
     /// Spine has no expression concept; skins are the closest analogue and are
     /// surfaced through the shared trait so the viewer needs only one control.
@@ -66,10 +72,12 @@ impl GenericSpineModel {
             .collect();
         let expressions = ir.skins.iter().map(|s| ExpressionInfo { name: s.name.clone() }).collect();
         let pose = SkeletonPose::new(ir.clone());
+        let physics = vec![Default::default(); ir.physics_constraints.len()];
         GenericSpineModel {
             ir,
             pose,
             state: AnimationState::new(),
+            physics,
             animations,
             expressions,
             display_name: display_name.into(),
@@ -110,6 +118,11 @@ impl GenericSpineModel {
 
     /// Scale applied to the whole skeleton. Negative components flip it.
     pub fn set_scale(&mut self, scale: Vec2) {
+        // A flip or resize is not movement for physics to follow. Hosts call
+        // this every frame, so only a change counts.
+        if scale != self.pose.scale {
+            self.physics.fill(Default::default());
+        }
         self.pose.scale = scale;
     }
 
@@ -123,7 +136,8 @@ impl GenericSpineModel {
     /// Visual regression tests render fixed timestamps (spec §17.3); this is how
     /// they get a reproducible frame regardless of how `dt` would have been cut.
     /// The scrub does not loop, so `time == duration` poses the final frame
-    /// rather than wrapping back to the first.
+    /// rather than wrapping back to the first. Physics shows at rest and starts
+    /// over with the next update.
     pub fn pose_at(&mut self, animation: &str, time: f32) -> Result<(), RuntimeError> {
         let index = self.animation_index(animation)?;
         self.state.clear_all();
@@ -132,6 +146,7 @@ impl GenericSpineModel {
         // own duration would retire the track before the pose was applied.
         self.state.seek(0, time);
         self.state.apply(&mut self.pose);
+        self.physics.fill(Default::default());
         Ok(())
     }
 
@@ -154,8 +169,10 @@ impl AnimatedModel for GenericSpineModel {
         if self.disposed {
             return Err(RuntimeError::InvalidState("model has been disposed".into()));
         }
-        self.state.update(&self.ir, dt.as_secs_f32());
-        self.state.apply(&mut self.pose);
+        let dt = dt.as_secs_f32();
+        self.state.update(&self.ir, dt);
+        let step = if self.state.paused { 0.0 } else { dt };
+        self.state.play(&mut self.pose, &mut self.physics, step);
         Ok(())
     }
 
