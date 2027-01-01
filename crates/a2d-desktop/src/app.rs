@@ -112,6 +112,10 @@ const REFRESH_CHECK: u64 = 128;
 /// alone, and opening it takes several.
 const IDLE_WAKE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 50 } else { 250 });
 
+/// How often the share of the graphics memory is looked at. Once it was too small,
+/// it took 0.7 s and more until the driver refused to draw.
+const MEMORY_CHECK: Duration = Duration::from_millis(200);
+
 /// How often changed settings are saved.
 const AUTOSAVE: Duration = Duration::from_secs(5);
 
@@ -188,26 +192,39 @@ fn next_try(last: Option<Try>, now: Instant) -> Try {
     }
 }
 
-/// The longest side a page may have on the next device, where the last one took
-/// `largest` and was lost for the reason `why`.
+/// The longest side a page may have where there is too little graphics memory for
+/// pages of up to `largest`.
 ///
-/// Windows allots each program a share of the graphics memory. Once that falls
-/// below what the program holds, the driver can no longer draw, and neither can a
-/// new device with the same pages. A page of 4096 pixels takes 85 MB and its half
-/// 21 MB, which looks the same unless the character is shown large. Below 1024
-/// there is little left to save.
+/// Windows allots each program a share of it. Once that falls below what the
+/// program holds, the driver can soon no longer draw, and neither can a new device
+/// with the same pages. A page of 4096 pixels takes 85 MB and its half 21 MB, which
+/// looks the same unless the character is shown large. Below 1024 there is little
+/// left to save.
 /// shortcut: they stay small until the viewer is started again, and a character
 /// without larger pages than 2048 gains nothing from the first step. Let them grow
 /// back, or begin with what is held, if that is ever missed.
-fn page_limit(why: &str, largest: u32) -> u32 {
-    // wgpu tells of it in words only.
-    if !why.to_ascii_lowercase().contains("out of memory") {
-        largest
-    } else if largest > 2048 {
+fn smaller_pages(largest: u32) -> u32 {
+    if largest > 2048 {
         2048
     } else {
         1024
     }
+}
+
+/// The longest side a page may have on the next device, where the last one took
+/// `largest` and was lost for the reason `why`.
+fn page_limit(why: &str, largest: u32) -> u32 {
+    // wgpu tells of it in words only.
+    let out_of_memory = why.to_ascii_lowercase().contains("out of memory");
+    if out_of_memory {
+        smaller_pages(largest)
+    } else {
+        largest
+    }
+}
+
+fn smaller_from_now_on(largest_page: u32) -> String {
+    format!("graphics memory is short: texture pages have at most {largest_page} pixels a side from now on")
 }
 
 /// What a key does. Letters come as capitals while Caps Lock or Shift is on. With
@@ -489,6 +506,7 @@ pub fn run_with(
         frames: 0,
         saved: false,
         autosave_at: started + AUTOSAVE,
+        memory_check_at: started,
         backend: "none".to_string(),
         alpha_mode: "none".to_string(),
         failure: None,
@@ -728,6 +746,18 @@ fn commit(composition: &Option<CompositionGuard>, report: &mut LoadReport) {
 #[cfg(not(windows))]
 fn commit(_composition: &Option<CompositionGuard>, _report: &mut LoadReport) {}
 
+/// The bytes of graphics memory this program may hold at the moment and those it
+/// does, where that can be told.
+#[cfg(windows)]
+fn graphics_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
+    crate::composition::graphics_memory(adapter)
+}
+
+#[cfg(not(windows))]
+fn graphics_memory(_adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
+    None
+}
+
 /// The pointer in physical screen pixels. Windows asks the system, since a
 /// click-through window gets no pointer events.
 #[cfg(windows)]
@@ -866,6 +896,8 @@ struct App {
     saved: bool,
     /// When to look for changed settings again.
     autosave_at: Instant,
+    /// When to look next at the share of the graphics memory.
+    memory_check_at: Instant,
     /// Backend and alpha mode of the surface in use, for the run summary.
     backend: String,
     alpha_mode: String,
@@ -1124,6 +1156,25 @@ impl App {
         })
     }
 
+    /// Makes the pages smaller once the viewer holds more graphics memory than its
+    /// share, before the driver refuses to draw.
+    fn fit_memory(&mut self) {
+        let now = Instant::now();
+        if now < self.memory_check_at {
+            return;
+        }
+        self.memory_check_at = now + MEMORY_CHECK;
+        let Some(active) = &mut self.active else { return };
+        let gpu = active.viewer.gpu();
+        let largest_page = smaller_pages(gpu.largest_page);
+        let too_much = || graphics_memory(&gpu.adapter).is_some_and(|(share, held)| held > share);
+        if largest_page < gpu.largest_page && too_much() {
+            self.report.note(smaller_from_now_on(largest_page));
+            self.switch.start_over();
+            active.viewer.limit_pages(largest_page);
+        }
+    }
+
     /// Once the graphics device is lost, tries for another for the same window and
     /// shows the character there again. Returns whether there is none for now, or
     /// an error once it is of no use to go on.
@@ -1136,7 +1187,7 @@ impl App {
             self.next_try = Some(next);
             let largest_page = page_limit(&why, active.viewer.gpu().largest_page);
             if largest_page < active.viewer.gpu().largest_page {
-                self.report.note(format!("texture pages have at most {largest_page} pixels a side from now on"));
+                self.report.note(smaller_from_now_on(largest_page));
                 self.switch.start_over(); // it may fit now
             } else if let Some(index) = self.switch.give_up_upload() {
                 // It may be what took the last of the memory.
@@ -2002,6 +2053,8 @@ impl ApplicationHandler<MenuFrame> for App {
                 return;
             }
         }
+        // Not with a lost device, for which `recover` takes a step of its own.
+        self.fit_memory();
         self.show_wanted();
         self.check_opened();
         self.update_hover();

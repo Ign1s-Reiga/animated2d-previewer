@@ -114,26 +114,35 @@ fn smaller_pages_draw_the_same_picture_until_it_is_large() {
     let mut list = RenderList::new();
     list.push_mesh(quad(Vec2::new(-8.0, -8.0), Vec2::new(8.0, 8.0), Rgba::WHITE, BlendMode::Normal));
 
-    let mut draw = |largest_page| {
-        gpu.largest_page = largest_page;
+    // Uploaded with one limit and made smaller afterwards, for each further one.
+    let mut draw = |limits: &[u32]| {
+        gpu.largest_page = limits[0];
         let mut renderer = Renderer::new(gpu.clone());
         let mut upload = renderer.textures().begin_upload(&gpu, &pages).expect("the upload begins");
         while !upload.go_on(&gpu, &pages, 5000) {}
         renderer.textures_mut().finish_upload(&gpu, upload).expect("uploads");
+        for limit in &limits[1..] {
+            gpu.largest_page = *limit;
+            renderer.textures_mut().shrink(&gpu);
+        }
         let sides = [0, 1].map(|id| renderer.textures().get(TextureId(id)).map(|page| (page.width, page.height)));
         (sides, render(&gpu, &mut renderer, &target, &list))
     };
     let whole = Some((side, side));
-    let (sides, full) = draw(side);
+    let (sides, full) = draw(&[side]);
     assert_eq!(sides, [whole; 2]);
     for largest_page in [64, 32] {
-        let (sides, small) = draw(largest_page);
+        let (sides, small) = draw(&[largest_page]);
         assert_eq!(sides, [Some((largest_page, largest_page)), whole], "only the first has copies");
         let diff = full.diff(&small).expect("same size");
         assert!(diff.within(1), "{largest_page}: {diff}");
     }
-    let (_, blurred) = draw(4);
+    let (_, blurred) = draw(&[4]);
     assert!(!full.diff(&blurred).expect("same size").within(40), "the page is not what is drawn");
+
+    for (limits, uploaded) in [(&[side, 32][..], 32), (&[side, 64, 4], 4), (&[32, 32], 32), (&[32, side], 32)] {
+        assert_eq!(draw(limits), draw(&[uploaded]), "{limits:?}");
+    }
 }
 
 #[test]
