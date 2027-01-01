@@ -34,13 +34,24 @@ pub fn emit(pose: &SkeletonPose, alpha: f32, out: &mut RenderList) {
         }
 
         match &attachment.kind {
+            // As in the reference, a clip is not ended by a slot that holds a clip
+            // itself, its own slot included, and a second one is ignored while
+            // the first is active.
             AttachmentKind::Clipping(c) => {
+                let to_the_end = pose.draw_order.len();
+                if let Some((_, end)) = &mut active_mask {
+                    if z == *end {
+                        *end = to_the_end;
+                    }
+                    continue;
+                }
                 let polygon = deform_polygon(pose, &c.vertices, &slot_pose.deform, bone.world);
                 if polygon.len() >= 3 {
                     let end = c
                         .end_slot
                         .and_then(|s| pose.draw_order.iter().position(|d| *d == s))
-                        .unwrap_or(pose.draw_order.len());
+                        .filter(|&end| end > z)
+                        .unwrap_or(to_the_end);
                     active_mask = Some((out.push_mask(polygon), end));
                 }
             }
@@ -586,42 +597,78 @@ mod tests {
         assert_eq!(list.meshes()[1].z_order, 1);
     }
 
-    #[test]
-    fn a_clipping_attachment_registers_a_mask_for_the_slots_it_covers() {
+    /// Which mask covers each drawn slot. `Some(end)` is a slot with a clip that
+    /// ends at slot `end`, `None` one with an image.
+    fn clipped(slots: &[Option<u16>]) -> Vec<Option<u32>> {
+        clipped_in(slots, |_| {})
+    }
+
+    /// The same after `change` was made to the pose.
+    fn clipped_in(slots: &[Option<u16>], change: impl FnOnce(&mut SkeletonPose)) -> Vec<Option<u32>> {
         let mut ir = SpineIr {
             bones: vec![Bone::new("root", None)],
-            slots: vec![
-                Slot { setup_attachment: Some("clip".into()), ..Slot::new("clipper", BoneId(0)) },
-                Slot { setup_attachment: Some("r".into()), ..Slot::new("inside", BoneId(0)) },
-                Slot { setup_attachment: Some("r".into()), ..Slot::new("outside", BoneId(0)) },
-            ],
             skins: vec![Skin::new("default")],
-            attachments: vec![
-                Attachment {
-                    name: "clip".into(),
-                    kind: AttachmentKind::Clipping(ClippingAttachment {
-                        end_slot: Some(SlotId(1)),
-                        vertices: VertexData::Rigid(vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(5.0, 10.0)]),
-                        color: Rgba::WHITE,
-                    }),
-                },
-                Attachment { name: "r".into(), kind: region_attachment(Vec2::new(10.0, 10.0)) },
-            ],
             atlas: atlas(vec![region("r", (0, 0), (10, 10), 0)]),
             ..Default::default()
         };
-        ir.skins[0].entries.push(SkinEntry { slot: SlotId(0), name: "clip".into(), attachment: AttachmentId(0) });
-        ir.skins[0].entries.push(SkinEntry { slot: SlotId(1), name: "r".into(), attachment: AttachmentId(1) });
-        ir.skins[0].entries.push(SkinEntry { slot: SlotId(2), name: "r".into(), attachment: AttachmentId(1) });
+        for (i, clip) in slots.iter().enumerate() {
+            let name = format!("a{i}");
+            let triangle = VertexData::Rigid(vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(5.0, 10.0)]);
+            let kind = match clip {
+                Some(end) => AttachmentKind::Clipping(ClippingAttachment {
+                    end_slot: Some(SlotId(*end)),
+                    vertices: triangle,
+                    color: Rgba::WHITE,
+                }),
+                None => region_attachment(Vec2::new(10.0, 10.0)),
+            };
+            ir.slots.push(Slot { setup_attachment: Some(name.clone()), ..Slot::new(&name, BoneId(0)) });
+            ir.attachments.push(Attachment { name: name.clone(), kind });
+            let attachment = AttachmentId(i as u32);
+            ir.skins[0].entries.push(SkinEntry { slot: SlotId(i as u16), name, attachment });
+        }
         ir.rebuild_derived();
-        let pose = SkeletonPose::new(Arc::new(ir));
-
+        let mut pose = SkeletonPose::new(Arc::new(ir));
+        change(&mut pose);
         let mut list = RenderList::new();
         emit(&pose, 1.0, &mut list);
-        assert_eq!(list.masks().len(), 1);
-        assert_eq!(list.meshes().len(), 2);
-        assert!(list.meshes()[0].clipping_mask.is_some(), "the slot inside the clip range is masked");
-        assert!(list.meshes()[1].clipping_mask.is_none(), "the slot past the end slot is not");
+        list.meshes().iter().map(|m| m.clipping_mask.map(|id| id.0)).collect()
+    }
+
+    #[test]
+    fn a_clip_covers_the_slots_up_to_its_end_slot() {
+        assert_eq!(clipped(&[None, Some(2), None, None]), [None, Some(0), None]);
+    }
+
+    #[test]
+    fn a_clip_ends_at_its_end_slot_even_if_that_slot_is_empty() {
+        let slots = [Some(1), None, None];
+        assert_eq!(clipped_in(&slots, |pose| pose.slots[1].attachment = None), [None]);
+    }
+
+    #[test]
+    fn a_clip_follows_the_draw_order_of_the_moment() {
+        // The end slot is drawn last now, so the other image is covered too.
+        let slots = [Some(1), None, None];
+        assert_eq!(clipped_in(&slots, |pose| pose.draw_order.swap(1, 2)), [Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_clip_that_ends_at_its_own_slot_or_before_it_covers_everything_after_it() {
+        assert_eq!(clipped(&[None, Some(1), None, None]), [None, Some(0), Some(0)]);
+        assert_eq!(clipped(&[None, Some(0), None, None]), [None, Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_second_clip_is_ignored_while_one_is_active() {
+        assert_eq!(clipped(&[Some(3), None, Some(4), None, None]), [Some(0), Some(0), None]);
+        // The first one is over here, so the second counts.
+        assert_eq!(clipped(&[Some(1), None, Some(3), None, None]), [Some(0), Some(1), None]);
+    }
+
+    #[test]
+    fn a_clip_is_not_ended_by_a_slot_that_holds_a_clip() {
+        assert_eq!(clipped(&[Some(1), Some(2), None, None]), [Some(0), Some(0)]);
     }
 
     #[test]
