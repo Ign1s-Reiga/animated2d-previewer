@@ -104,15 +104,15 @@ Known limits, none of them checked against the official runtime:
 ## What 4.2 added, as the IR holds it
 
 From reading the reference runtimes, not compared with a real 4.2 file. The 4.2 binary layout
-is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown. The flags and
-curves below are stored and not yet played.
+is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown. The flags
+below are stored and not yet played.
 
 - **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
   round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
   defaults to set.
 - **Constraint key curves:** 4.x has a curve per value (IK 2, transform 6, path mix 3), 3.x one.
-  The IR holds one per value. The decoders still copy one into all of them, which loses the
-  others of a 4.x file, and playback uses the first.
+  The IR holds one per value, and each value is played along its own. A package of a 4.x source
+  made before the decoders kept them has the first one for all; import again to get them.
 - **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
   skeleton's reference scale (100 where none is stated).
 

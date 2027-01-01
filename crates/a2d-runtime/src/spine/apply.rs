@@ -389,17 +389,16 @@ fn apply_timeline(
     }
 }
 
-/// Interpolates a path mix keyframe, all three channels sharing one curve.
+/// Interpolates a path mix keyframe, each channel along its own curve.
 fn interpolate_path_mix(keys: &[PathMixKey], i: usize, time: f32) -> PathMixKey {
     let a = keys[i];
     let Some(t) = span_t(keys, i, time, |k| k.time) else { return a };
     let b = keys[i + 1];
-    // One curve for all values until per-value curves are played.
-    let t = a.interp[0].apply(t);
+    let t = a.interp.map(|curve| curve.apply(t));
     PathMixKey {
-        mix_rotate: lerp(a.mix_rotate, b.mix_rotate, t),
-        mix_x: lerp(a.mix_x, b.mix_x, t),
-        mix_y: lerp(a.mix_y, b.mix_y, t),
+        mix_rotate: lerp(a.mix_rotate, b.mix_rotate, t[0]),
+        mix_x: lerp(a.mix_x, b.mix_x, t[1]),
+        mix_y: lerp(a.mix_y, b.mix_y, t[2]),
         ..a
     }
 }
@@ -581,22 +580,22 @@ fn interpolate_ik(keys: &[IkKey], i: usize, time: f32) -> IkKey {
     let a = keys[i];
     let Some(t) = span_t(keys, i, time, |k| k.time) else { return a };
     let b = keys[i + 1];
-    let t = a.interp[0].apply(t);
-    IkKey { mix: lerp(a.mix, b.mix, t), softness: lerp(a.softness, b.softness, t), ..a }
+    let t = a.interp.map(|curve| curve.apply(t));
+    IkKey { mix: lerp(a.mix, b.mix, t[0]), softness: lerp(a.softness, b.softness, t[1]), ..a }
 }
 
 fn interpolate_transform(keys: &[TransformKey], i: usize, time: f32) -> TransformKey {
     let a = keys[i];
     let Some(t) = span_t(keys, i, time, |k| k.time) else { return a };
     let b = keys[i + 1];
-    let t = a.interp[0].apply(t);
+    let t = a.interp.map(|curve| curve.apply(t));
     TransformKey {
-        mix_rotate: lerp(a.mix_rotate, b.mix_rotate, t),
-        mix_x: lerp(a.mix_x, b.mix_x, t),
-        mix_y: lerp(a.mix_y, b.mix_y, t),
-        mix_scale_x: lerp(a.mix_scale_x, b.mix_scale_x, t),
-        mix_scale_y: lerp(a.mix_scale_y, b.mix_scale_y, t),
-        mix_shear_y: lerp(a.mix_shear_y, b.mix_shear_y, t),
+        mix_rotate: lerp(a.mix_rotate, b.mix_rotate, t[0]),
+        mix_x: lerp(a.mix_x, b.mix_x, t[1]),
+        mix_y: lerp(a.mix_y, b.mix_y, t[2]),
+        mix_scale_x: lerp(a.mix_scale_x, b.mix_scale_x, t[3]),
+        mix_scale_y: lerp(a.mix_scale_y, b.mix_scale_y, t[4]),
+        mix_shear_y: lerp(a.mix_shear_y, b.mix_shear_y, t[5]),
         ..a
     }
 }
@@ -614,6 +613,43 @@ mod tests {
 
     fn key(time: f32, value: f32) -> ScalarKey {
         ScalarKey { time, value, interp: Interpolation::Linear }
+    }
+
+    #[test]
+    fn every_value_of_a_constraint_key_follows_its_own_curve() {
+        /// Half-way from 0 to 1, where curve `held` is stepped and the others linear.
+        fn check<const N: usize>(half: impl Fn([Interpolation; N]) -> [f32; N]) {
+            for held in 0..N {
+                let mut interp = [Interpolation::Linear; N];
+                interp[held] = Interpolation::Stepped;
+                assert_eq!(half(interp), std::array::from_fn(|c| if c == held { 0.0 } else { 0.5 }));
+            }
+        }
+        check(|interp| {
+            let (bend_positive, compress, stretch) = (true, false, false);
+            let k = |v| IkKey { time: v, mix: v, softness: v, bend_positive, compress, stretch, interp };
+            let k = interpolate_ik(&[k(0.0), k(1.0)], 0, 0.5);
+            [k.mix, k.softness]
+        });
+        check(|interp| {
+            let k = |v| TransformKey {
+                time: v,
+                mix_rotate: v,
+                mix_x: v,
+                mix_y: v,
+                mix_scale_x: v,
+                mix_scale_y: v,
+                mix_shear_y: v,
+                interp,
+            };
+            let k = interpolate_transform(&[k(0.0), k(1.0)], 0, 0.5);
+            [k.mix_rotate, k.mix_x, k.mix_y, k.mix_scale_x, k.mix_scale_y, k.mix_shear_y]
+        });
+        check(|interp| {
+            let k = |v| PathMixKey { time: v, mix_rotate: v, mix_x: v, mix_y: v, interp };
+            let k = interpolate_path_mix(&[k(0.0), k(1.0)], 0, 0.5);
+            [k.mix_rotate, k.mix_x, k.mix_y]
+        });
     }
 
     fn test_pose() -> SkeletonPose {
