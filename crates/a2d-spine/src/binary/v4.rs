@@ -1,21 +1,20 @@
 //! Spine 4.x binary skeleton decoder.
 //!
-//! # Status: not yet validated against a real export
+//! # Status: agrees with the editor's own exports
 //!
-//! The binary format is undocumented. This decoder is written from the layout
-//! the 4.0/4.1 runtimes read, and its tests use the writer in [`super::writer`]
-//! and byte arrays written out by hand — which proves the decoder agrees with
-//! that reading of the layout, and nothing about whether it agrees with a file
-//! the Spine editor produced. Until one real `.skel` has been decoded and
-//! compared, every load reports that in its [`LoadReport`].
+//! The binary format is undocumented. This decoder is written from the layout the
+//! 4.0 to 4.2 runtimes read. The official example exports of 4.0, 4.1 and 4.2
+//! decode to their last byte and give the skeleton of the JSON beside each (see
+//! docs/versions.md; `real_spine_examples` in a2d-cli plays both). Nothing was
+//! compared with what an official runtime draws.
 //!
-//! That warning is the point. Spec §4.9 forbids guessing between candidate
-//! layouts, and a binary container offers nothing to derive from first
-//! principles: every offset is a convention. So this decoder validates far more
-//! aggressively than [`super::v3`] does — counts are checked against the bytes
-//! that remain, string references against the table, and the stream must end
-//! exactly at the end of the file. A layout that is wrong then fails loudly at
-//! the first inconsistency instead of returning a skeleton that animates wrongly.
+//! Spec §4.9 forbids guessing between candidate layouts, and a binary container
+//! offers nothing to derive from first principles: every offset is a convention.
+//! So this decoder validates far more aggressively than [`super::v3`] does --
+//! counts are checked against the bytes that remain, string references against
+//! the table, and the stream must end exactly at the end of the file. A layout
+//! that is wrong then fails loudly at the first inconsistency instead of
+//! returning a skeleton that animates wrongly.
 //!
 //! # Layout notes, and how 4.x differs from 3.x
 //!
@@ -42,6 +41,9 @@
 //! * Each animation opens with a **timeline count**, before the slot timelines.
 //!   It is a sizing hint and nothing is read or allocated by it.
 //!
+//! 4.2 is read here too; what it writes differently is in [`super::v42`] or behind
+//! a check of the minor version.
+//!
 //! 4.1 added sequences, so 4.0 differs from it in two places: region, mesh and
 //! linked mesh attachments have no sequence flag, and attachment timelines have
 //! no type byte (all of them are deform timelines).
@@ -59,7 +61,7 @@ use a2d_core::ir::spine::{
 };
 use a2d_core::{BlendMode, DecodeError, Degradation, Interpolation, LoadReport, ModelKind, Rgb, Rgba, Vec2};
 
-use super::StringTable;
+use super::{v42, StringTable};
 use crate::detect::SpineDetection;
 use crate::json::animation::{
     count_draw_order_key, draw_order_from_offsets, resolve_color, resolve_ik, resolve_path_mix, resolve_scalar,
@@ -67,6 +69,7 @@ use crate::json::animation::{
 };
 use crate::json::attachment::parse_vertices;
 use crate::json::curve::{resolve, RawCurve};
+use crate::json::{usable, ABOVE_ZERO};
 use crate::reader::BinaryReader;
 
 const CURVE_LINEAR: u8 = 0;
@@ -113,22 +116,21 @@ pub fn decode(
     atlas: Atlas,
     report: &mut LoadReport,
 ) -> Result<SpineIr, DecodeError> {
-    report.note(
-        "the Spine 4.x binary layout has not been checked against a real export; verify the result \
-         before trusting it, and prefer the 4.x JSON dialect where you have the choice",
-    );
-
     let mut r = BinaryReader::new(bytes);
     let mut ir = SpineIr { atlas, keeps_constrained: true, ..Default::default() };
-    let nonessential = read_header(&mut r, detection, &mut ir)?;
+    let nonessential = read_header(&mut r, detection, &mut ir, report)?;
     let strings = StringTable::read(&mut r)?;
-    let mut ctx = Ctx { strings, nonessential, sequences: detection.version.minor >= 1, has_default_skin: true };
+    let mut ctx = Ctx { strings, nonessential, minor: detection.version.minor, has_default_skin: true };
 
     read_bones(&mut r, &ctx, &mut ir, report)?;
     read_slots(&mut r, &ctx, &mut ir, report)?;
-    read_ik(&mut r, &mut ir, report)?;
-    read_transform(&mut r, &mut ir)?;
-    read_path(&mut r, &mut ir)?;
+    if ctx.minor >= 2 {
+        v42::read_constraints(&mut r, &mut ir, report)?;
+    } else {
+        read_ik(&mut r, &mut ir, report)?;
+        read_transform(&mut r, &mut ir)?;
+        read_path(&mut r, &mut ir)?;
+    }
     ctx.has_default_skin = read_skins(&mut r, &ctx, &mut ir, report)?;
     read_events(&mut r, &ctx, &mut ir)?;
     ir.check_handles()?;
@@ -153,28 +155,38 @@ pub fn decode(
 }
 
 /// Decode-wide context: the string table and the editor-data flag.
-struct Ctx {
+pub(super) struct Ctx {
     strings: StringTable,
-    nonessential: bool,
-    /// False for 4.0, which predates sequences and attachment timeline types.
-    sequences: bool,
+    pub(super) nonessential: bool,
+    /// 4.0 predates sequences and attachment timeline types.
+    pub(super) minor: u16,
     /// False when the file's default skin is empty; the official runtimes then omit it from the skin list.
     has_default_skin: bool,
 }
 
 impl Ctx {
-    fn string_ref(&self, r: &mut BinaryReader<'_>) -> Result<Option<String>, DecodeError> {
+    pub(super) fn string_ref(&self, r: &mut BinaryReader<'_>) -> Result<Option<String>, DecodeError> {
         self.strings.resolve(r)
     }
 }
 
-fn read_header(r: &mut BinaryReader<'_>, detection: &SpineDetection, ir: &mut SpineIr) -> Result<bool, DecodeError> {
+fn read_header(
+    r: &mut BinaryReader<'_>,
+    detection: &SpineDetection,
+    ir: &mut SpineIr,
+    report: &mut LoadReport,
+) -> Result<bool, DecodeError> {
     // 4.x writes the hash as an integer; 3.x wrote it as a string.
     let hash_raw = r.u64()?;
     let hash = if hash_raw == 0 { None } else { Some(format!("{hash_raw:x}")) };
     let version = r.string_opt()?.unwrap_or_default();
     let origin = Vec2::new(r.f32()?, r.f32()?);
     let size = Vec2::new(r.f32()?, r.f32()?);
+    if detection.version.minor >= 2 {
+        let scale = r.f32()?;
+        ir.reference_scale =
+            usable(scale, ABOVE_ZERO, ir.reference_scale, "skeleton.skeleton", "referenceScale", report);
+    }
     let nonessential = r.bool()?;
     let (fps, images_path, audio_path) =
         if nonessential { (Some(r.f32()?), r.string_opt()?, r.string_opt()?) } else { (None, None, None) };
@@ -213,14 +225,22 @@ fn read_bones(
         let scale = Vec2::new(r.f32()?, r.f32()?);
         let shear = Vec2::new(r.f32()?, r.f32()?);
         let length = r.f32()?;
-        let inherit_ordinal = r.varint()?;
-        let inherit = TransformInherit::from_ordinal(inherit_ordinal).unwrap_or_else(|| {
-            report.note(format!("bone {name:?}: unknown transform mode {inherit_ordinal}, using normal"));
-            TransformInherit::Normal
-        });
+        let inherit = if ctx.minor >= 2 {
+            v42::read_inherit(r)?
+        } else {
+            let inherit_ordinal = r.varint()?;
+            TransformInherit::from_ordinal(inherit_ordinal).unwrap_or_else(|| {
+                report.note(format!("bone {name:?}: unknown transform mode {inherit_ordinal}, using normal"));
+                TransformInherit::Normal
+            })
+        };
         let skin_required = r.bool()?;
         if ctx.nonessential {
             r.u32()?; // editor bone colour
+            if ctx.minor >= 2 {
+                r.string_opt()?; // editor icon
+                r.bool()?; // editor visibility
+            }
         }
         ir.bones.push(Bone {
             name,
@@ -260,6 +280,9 @@ fn read_slots(
             });
             BlendMode::Normal
         });
+        if ctx.minor >= 2 && ctx.nonessential {
+            r.bool()?; // editor visibility
+        }
         ir.slots.push(Slot { name, bone, color, dark_color, setup_attachment, blend_mode });
     }
     Ok(())
@@ -275,7 +298,7 @@ fn blend_from_ordinal(n: u32) -> Option<BlendMode> {
     })
 }
 
-fn read_bone_indices(r: &mut BinaryReader<'_>, ir: &SpineIr) -> Result<Vec<BoneId>, DecodeError> {
+pub(super) fn read_bone_indices(r: &mut BinaryReader<'_>, ir: &SpineIr) -> Result<Vec<BoneId>, DecodeError> {
     let n = r.count("constraint bone")?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -284,7 +307,7 @@ fn read_bone_indices(r: &mut BinaryReader<'_>, ir: &SpineIr) -> Result<Vec<BoneI
     Ok(out)
 }
 
-fn read_bone_ref(r: &mut BinaryReader<'_>, ir: &SpineIr) -> Result<BoneId, DecodeError> {
+pub(super) fn read_bone_ref(r: &mut BinaryReader<'_>, ir: &SpineIr) -> Result<BoneId, DecodeError> {
     let index = r.varint()? as usize;
     BoneId::from_index(index)
         .filter(|b| b.index() < ir.bones.len())
@@ -451,15 +474,21 @@ fn read_skins(
     // no constraint lists. A zero count means there is no default skin at all.
     let default_slots = r.count("default skin slot")?;
     let mut default = Skin::new("default");
+    // 4.2 linked meshes name their parent's skin by its index in the file, which
+    // may be a later one: (attachment, that index).
+    let mut links = Vec::new();
     if default_slots > 0 {
-        read_skin_body(r, ctx, ir, &mut default, default_slots, report)?;
+        read_skin_body(r, ctx, ir, &mut default, default_slots, &mut links, report)?;
     }
     ir.skins.push(default);
 
     let n = r.count("skin")?;
     for _ in 0..n {
-        let name = ctx.string_ref(r)?.unwrap_or_default();
+        let name = if ctx.minor >= 2 { r.string()? } else { ctx.string_ref(r)?.unwrap_or_default() };
         let mut skin = Skin::new(name);
+        if ctx.minor >= 2 && ctx.nonessential {
+            r.u32()?; // editor skin colour
+        }
         let bone_count = r.count("skin bone")?;
         for _ in 0..bone_count {
             skin.bones.push(read_bone_ref(r, ir)?);
@@ -470,7 +499,11 @@ fn read_skins(
             ("ik", ir.ik_constraints.len()),
             ("transform", ir.transform_constraints.len()),
             ("path", ir.path_constraints.len()),
-        ] {
+            ("physics", ir.physics_constraints.len()),
+        ]
+        .into_iter()
+        .take(if ctx.minor >= 2 { 4 } else { 3 })
+        {
             let count = r.count("skin constraint")?;
             for _ in 0..count {
                 // The range check catches a shifted layout.
@@ -484,8 +517,23 @@ fn read_skins(
             }
         }
         let slots = r.count("skin slot")?;
-        read_skin_body(r, ctx, ir, &mut skin, slots, report)?;
+        read_skin_body(r, ctx, ir, &mut skin, slots, &mut links, report)?;
         ir.skins.push(skin);
+    }
+    // The file's skin list omits an empty default skin; the IR always has it at 0.
+    let offset = usize::from(default_slots == 0);
+    for (attachment, file_skin) in links {
+        let index = file_skin + offset;
+        let skin = ir.skins.get(index).ok_or_else(|| {
+            DecodeError::corrupt_at(format!("linked mesh names skin index {file_skin}"), r.position() as u64)
+        })?;
+        // As in JSON, no name stands for the default skin.
+        let name = (index > 0).then(|| skin.name.clone());
+        if let Some(Attachment { kind: AttachmentKind::Mesh(m), .. }) = ir.attachments.get_mut(attachment) {
+            if let Some(link) = &mut m.linked_to {
+                link.skin = name;
+            }
+        }
     }
     Ok(default_slots > 0)
 }
@@ -496,6 +544,7 @@ fn read_skin_body(
     ir: &mut SpineIr,
     skin: &mut Skin,
     slot_count: usize,
+    links: &mut Vec<(usize, usize)>,
     report: &mut LoadReport,
 ) -> Result<(), DecodeError> {
     for _ in 0..slot_count {
@@ -506,11 +555,20 @@ fn read_skin_body(
         let entries = r.count("skin attachment")?;
         for _ in 0..entries {
             let placeholder = ctx.string_ref(r)?.unwrap_or_default();
-            let (attachment, clip_end) = read_attachment(r, ctx, slot, &placeholder, report)?;
+            let (mut attachment, clip_end) = if ctx.minor >= 2 {
+                let (attachment, clip_end, link_skin) = v42::read_attachment(r, ctx, slot, &placeholder)?;
+                links.extend(link_skin.map(|skin| (ir.attachments.len(), skin)));
+                (attachment, clip_end)
+            } else {
+                read_attachment(r, ctx, slot, &placeholder, report)?
+            };
             let id = AttachmentId(ir.attachments.len() as u32);
-            let mut attachment = attachment;
             if let (AttachmentKind::Clipping(c), Some(end)) = (&mut attachment.kind, clip_end) {
                 c.end_slot = SlotId::from_index(end).filter(|s| s.index() < ir.slots.len());
+                if c.end_slot.is_none() {
+                    let name = end.to_string();
+                    report.warn(Degradation::MissingReference { kind: "clipping end slot".into(), name });
+                }
             }
             ir.attachments.push(attachment);
             skin.entries.push(SkinEntry { slot, name: placeholder, attachment: id });
@@ -522,10 +580,14 @@ fn read_skin_body(
 
 /// Reads the optional sequence block that 4.1 added to image attachments.
 fn read_sequence(r: &mut BinaryReader<'_>, ctx: &Ctx) -> Result<Option<Sequence>, DecodeError> {
-    if !ctx.sequences || !r.bool()? {
+    if ctx.minor == 0 || !r.bool()? {
         return Ok(None);
     }
-    Ok(Some(Sequence { count: r.varint()?, start: r.varint()?, digits: r.varint()?, setup_index: r.varint()? }))
+    read_sequence_fields(r).map(Some)
+}
+
+pub(super) fn read_sequence_fields(r: &mut BinaryReader<'_>) -> Result<Sequence, DecodeError> {
+    Ok(Sequence { count: r.varint()?, start: r.varint()?, digits: r.varint()?, setup_index: r.varint()? })
 }
 
 fn read_attachment(
@@ -586,14 +648,7 @@ fn read_attachment(
                     r.position() as u64,
                 ));
             }
-            if let Some(&max) = triangles.iter().max() {
-                if max as usize >= vertex_count {
-                    return Err(DecodeError::corrupt_at(
-                        format!("{context}: triangle index {max} exceeds {vertex_count} vertices"),
-                        r.position() as u64,
-                    ));
-                }
-            }
+            check_triangles(r, &triangles, vertex_count, &context)?;
             AttachmentKind::Mesh(MeshAttachment {
                 path,
                 region: None,
@@ -662,6 +717,21 @@ fn read_attachment(
     Ok((Attachment { name, kind }, clip_end))
 }
 
+pub(super) fn check_triangles(
+    r: &BinaryReader<'_>,
+    triangles: &[u16],
+    vertex_count: usize,
+    context: &str,
+) -> Result<(), DecodeError> {
+    match triangles.iter().max() {
+        Some(&max) if max as usize >= vertex_count => Err(DecodeError::corrupt_at(
+            format!("{context}: triangle index {max} exceeds {vertex_count} vertices"),
+            r.position() as u64,
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn read_short_array(r: &mut BinaryReader<'_>) -> Result<Vec<u16>, DecodeError> {
     let n = r.count("short array")?;
     r.u16_array(n)
@@ -677,9 +747,19 @@ fn read_vertices_with_count(
     vertex_count: usize,
     context: &str,
 ) -> Result<VertexData, DecodeError> {
-    // A leading flag says whether the vertices are weighted; the rigid case is
-    // simply two floats each.
-    if !r.bool()? {
+    // A leading flag says whether the vertices are weighted.
+    let weighted = r.bool()?;
+    read_vertex_data(r, vertex_count, weighted, context)
+}
+
+pub(super) fn read_vertex_data(
+    r: &mut BinaryReader<'_>,
+    vertex_count: usize,
+    weighted: bool,
+    context: &str,
+) -> Result<VertexData, DecodeError> {
+    // The rigid case is simply two floats each.
+    if !weighted {
         let flat = r.f32_array(vertex_count * 2)?;
         return Ok(VertexData::Rigid(flat.chunks_exact(2).map(|c| Vec2::new(c[0], c[1])).collect()));
     }
@@ -700,7 +780,7 @@ fn read_vertices_with_count(
 fn read_events(r: &mut BinaryReader<'_>, ctx: &Ctx, ir: &mut SpineIr) -> Result<(), DecodeError> {
     let n = r.count("event")?;
     for _ in 0..n {
-        let name = ctx.string_ref(r)?.unwrap_or_default();
+        let name = if ctx.minor >= 2 { r.string()? } else { ctx.string_ref(r)?.unwrap_or_default() };
         let int_value = r.varint_signed()?;
         let float_value = r.f32()?;
         let string_value = r.string()?;
@@ -733,7 +813,7 @@ fn read_animations(
 /// `components` is how many independently-curved values the timeline carries.
 /// The Bézier count cannot exceed one set per component per span; a larger one
 /// means the stream is not where this decoder thinks it is.
-fn read_frame_header(r: &mut BinaryReader<'_>, components: usize, what: &str) -> Result<usize, DecodeError> {
+pub(super) fn read_frame_header(r: &mut BinaryReader<'_>, components: usize, what: &str) -> Result<usize, DecodeError> {
     let frames = r.count("keyframe")?;
     let beziers = r.count("bezier")?;
     let ceiling = frames.saturating_sub(1).saturating_mul(components);
@@ -768,7 +848,7 @@ fn read_curve(r: &mut BinaryReader<'_>, components: usize) -> Result<RawCurve, D
 
 /// Reads a timeline in the interleaved 4.x layout, whose keys carry `components`
 /// values with a curve each.
-fn read_keys<V>(
+pub(super) fn read_keys<V>(
     r: &mut BinaryReader<'_>,
     components: usize,
     what: &str,
@@ -826,13 +906,20 @@ fn read_animation(
     r.count("timeline")?;
 
     read_slot_timelines(r, ctx, ir, &mut anim)?;
-    read_bone_timelines(r, ir, &mut anim)?;
-    read_ik_timelines(r, ir, &mut anim)?;
+    read_bone_timelines(r, ctx, ir, &mut anim)?;
+    if ctx.minor >= 2 {
+        v42::read_ik_timelines(r, ir, &mut anim)?;
+    } else {
+        read_ik_timelines(r, ir, &mut anim)?;
+    }
     read_transform_timelines(r, ir, &mut anim)?;
     read_path_timelines(r, ir, &mut anim)?;
+    if ctx.minor >= 2 {
+        v42::read_physics_timelines(r, ir, &mut anim, report)?;
+    }
     read_deform_timelines(r, ctx, ir, &mut anim, report)?;
     read_draw_order_timeline(r, ir, &mut anim, draw_order_entries, report)?;
-    read_event_timeline(r, ir, &mut anim)?;
+    read_event_timeline(r, ctx, ir, &mut anim)?;
 
     anim.timelines.retain(|t| !t.is_empty());
     anim.duration = anim.max_key_time();
@@ -907,12 +994,18 @@ fn read_color(r: &mut BinaryReader<'_>, with_alpha: bool) -> Result<Rgba, Decode
     Ok(Rgba::new(red, green, blue, alpha))
 }
 
-fn read_bone_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_bone_timelines(
+    r: &mut BinaryReader<'_>,
+    ctx: &Ctx,
+    ir: &SpineIr,
+    anim: &mut Animation,
+) -> Result<(), DecodeError> {
     for _ in 0..r.count("bone timeline")? {
         let bone = BoneId(r.index("bone index", ir.bones.len())?);
         for _ in 0..r.count("bone timeline channel")? {
             let kind = r.u8()?;
             let timeline = match kind {
+                v42::BONE_INHERIT if ctx.minor >= 2 => Timeline::BoneInherit { bone, keys: v42::read_inherit_keys(r)? },
                 BONE_ROTATE => Timeline::BoneRotate { bone, keys: read_scalar_keys(r, "bone rotate")? },
                 BONE_TRANSLATE => {
                     Timeline::BoneTranslate { bone, axes: Axes::Both, keys: read_vec2_keys(r, "bone translate")? }
@@ -1043,7 +1136,7 @@ fn read_deform_timelines(
             let slot = SlotId(r.index("slot index", ir.slots.len())?);
             for _ in 0..r.count("attachment timeline")? {
                 let att_name = ctx.string_ref(r)?.unwrap_or_default();
-                let timeline_type = if ctx.sequences { r.u8()? } else { ATTACHMENT_DEFORM };
+                let timeline_type = if ctx.minor >= 1 { r.u8()? } else { ATTACHMENT_DEFORM };
                 if timeline_type == ATTACHMENT_SEQUENCE {
                     // Sequence playback is not modelled by the IR. The frames are
                     // a fixed shape, so they can be skipped without losing sync.
@@ -1159,7 +1252,12 @@ fn read_draw_order_timeline(
     Ok(())
 }
 
-fn read_event_timeline(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animation) -> Result<(), DecodeError> {
+fn read_event_timeline(
+    r: &mut BinaryReader<'_>,
+    ctx: &Ctx,
+    ir: &SpineIr,
+    anim: &mut Animation,
+) -> Result<(), DecodeError> {
     let frames = r.count("event keyframe")?;
     if frames == 0 {
         return Ok(());
@@ -1176,7 +1274,14 @@ fn read_event_timeline(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
         };
         let int_value = r.varint_signed()?;
         let float_value = r.f32()?;
-        let string_value = if r.bool()? { Some(r.string()?) } else { None };
+        // No string means the event's own.
+        let string_value = if ctx.minor >= 2 {
+            r.string_opt()?
+        } else if r.bool()? {
+            Some(r.string()?)
+        } else {
+            None
+        };
         let (volume, balance) =
             if default.audio_path.is_some() { (r.f32()?, r.f32()?) } else { (default.volume, default.balance) };
         keys.push(EventKey {
@@ -1197,19 +1302,23 @@ fn read_event_timeline(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
 
 /// The 4.x version gate.
 ///
-/// 4.2 packed the IK flags into one byte and added physics constraints, both of
-/// which move everything after them. Refusing is better than reading 4.2 with a
-/// 4.0/4.1 layout (spec §4.9).
+/// A later minor version moves fields again, and so did the 4.2 betas until
+/// 4.2.48; refusing is better than reading them with another layout (spec §4.9).
 pub fn check_minor(detection: &SpineDetection) -> Result<(), DecodeError> {
-    if detection.version.minor >= 2 {
-        return Err(DecodeError::unsupported_version(
-            ModelKind::Spine,
-            detection.raw_version.clone(),
-            "4.2 packed the IK constraint flags and added physics constraints, which move every \
-             field after them; only the 4.0 and 4.1 binary layouts are read here",
-        ));
-    }
-    Ok(())
+    let version = detection.version;
+    let detail = if version.minor >= 3 {
+        "only the 4.0, 4.1 and 4.2 binary layouts are read here; export the skeleton as 4.2"
+    } else if version.minor == 2
+        && version.patch < 48
+        && detection.raw_version.contains("-beta")
+        // By its name, `4.2-from-4.3.39-beta` is 4.2 from a newer editor, not a 4.2 beta.
+        && !detection.raw_version.contains("-from-")
+    {
+        "the binary layout changed during the 4.2 beta; export the skeleton again with a release version"
+    } else {
+        return Ok(());
+    };
+    Err(DecodeError::unsupported_version(ModelKind::Spine, detection.raw_version.clone(), detail))
 }
 
 #[cfg(test)]
@@ -1590,11 +1699,9 @@ mod tests {
     }
 
     #[test]
-    fn every_load_says_the_layout_is_unverified() {
-        // The caveat is the whole reason this decoder is allowed to exist under
-        // spec §4.9; a silent load would be the thing that rule forbids.
+    fn a_clean_fixture_loads_without_a_warning() {
         let (_, report) = decode_fixture(&fixture(empty_animation)).expect("should decode");
-        assert!(report.to_string().contains("not been checked against a real export"), "{report}");
+        assert!(report.is_empty(), "{report}");
     }
 
     #[test]
@@ -1684,6 +1791,16 @@ mod tests {
         }
         // The last keyframe has nothing to ease into.
         assert_eq!(keys[1].interp, Interpolation::Linear);
+    }
+
+    #[test]
+    fn the_inherit_timeline_of_42_is_unknown_to_41() {
+        let bytes = fixture(|w| {
+            w.varint(0).varint(1).varint(0).varint(1); // no slots; bone 0, one timeline
+            w.u8(10).varint(1).f32(0.0).u8(0);
+        });
+        let err = decode_fixture(&bytes).unwrap_err().to_string();
+        assert!(err.contains("unknown bone timeline type 10"), "{err}");
     }
 
     #[test]
@@ -1813,15 +1930,21 @@ mod tests {
     }
 
     #[test]
-    fn the_minor_version_gate_admits_40_and_41_but_not_42() {
-        assert!(check_minor(&detection("4.0.64", 0)).is_ok());
-        assert!(check_minor(&detection("4.1.23", 1)).is_ok());
-        let err = check_minor(&detection("4.2.07", 2)).unwrap_err();
-        assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{err}");
+    fn the_minor_version_gate_refuses_43_and_the_early_42_betas() {
+        let gate = |raw: &str| {
+            let mut d = detection(raw, 0);
+            d.version = SpineVersion::parse(raw).unwrap();
+            check_minor(&d)
+        };
+        for raw in ["4.0.64", "4.1.23", "4.2.22", "4.2.48-beta", "4.2.00", "4.2-from-4.3.39-beta"] {
+            assert!(gate(raw).is_ok(), "{raw}");
+        }
         // A suffix straight after the minor number must not hide it.
-        let mut beta = detection("4.2-beta", 0);
-        beta.version = SpineVersion::parse(&beta.raw_version).unwrap();
-        assert!(check_minor(&beta).is_err());
+        for (raw, advice) in [("4.3.01", "as 4.2"), ("4.2.47-beta", "release"), ("4.2-beta", "release")] {
+            let err = gate(raw).unwrap_err();
+            assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{err}");
+            assert!(err.to_string().contains(advice), "{raw}: {err}");
+        }
     }
 
     /// A skeleton whose default skin is empty (slot count 0) and which has two

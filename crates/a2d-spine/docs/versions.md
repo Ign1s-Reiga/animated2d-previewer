@@ -101,13 +101,16 @@ Known limits, none of them checked against the official runtime:
   curve after the values.
 - **IR:** no difference. 4.1 fills an attachment's `sequence`; sequence playback is not modelled, so
   a sequence timeline is reported and skipped.
-- **Basis:** reading the 4.0 and 4.1 runtimes' readers. Not checked against a real export.
+- **Basis:** reading the 4.0 and 4.1 runtimes' readers. The official 4.0 and 4.1 example exports
+  decode to their last byte and give the same skeleton as the JSON beside each, as far as its
+  rounded numbers go.
 
 ## What 4.2 added, as the IR holds it
 
-From reading the reference runtimes. The 4.2 binary layout is refused. The JSON decoder reads
-what 4.2 added; it loaded the official 4.2.22 example exports with no unknown key, which says
-nothing about how they play.
+From reading the reference runtimes. Both the JSON and the binary decoder read what 4.2 added.
+The official 4.2.22 example exports (26 skeletons in both formats) decode from both: each `.skel`
+to its last byte, giving the skeleton its JSON gives within the rounding of the JSON numbers.
+That says nothing about how they play; nothing is compared with the official runtime.
 
 - **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
   round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
@@ -132,7 +135,20 @@ nothing about how they play.
   have the value's global flag (`reset`: all). A value key without `value` is 0. Inherit keys
   are the bone timeline `inherit`. Skins may list `physics`; like `ik`, `transform` and `path`
   lists they are reported, not applied.
-- **Values that cannot be used** are reported and replaced: a finite number
+- **In binary** constraints and attachments pack their switches into flag bytes and leave out
+  values at their default (an absent IK or transform mix is 0, unlike in JSON, where it is 1).
+  A mesh states no triangle count (it is `2 * vertices - hull - 2` triangles) and writes its
+  indices as varints, not 2-byte values. A linked mesh names its parent's skin by index, which
+  the IR turns into the name. Event keys may leave out the string. An IK key's flag byte says
+  how the span that ends at it is curved.
+- **Binary against JSON, as the editor writes them** (harmless, in all 4.x versions): JSON leaves
+  out `bendPositive` on one-bone IK, where the binary clears it and no solver reads it; `stepped`
+  between two equal keys may be in one and not the other; skin bone lists may be ordered
+  differently.
+- **Betas:** the binary layout changed during the 4.2 beta, so a `-beta` file below 4.2.48 is
+  refused. `4.2-from-4.3.39-beta` is taken for 4.2 written by a newer editor, which only the
+  name says; no such file was at hand. Binary files of 4.3 and later are refused too.
+- **Values that cannot be used** are reported, and both decoders replace them: a finite number
   outside the range of its setting by the nearest end of the range (a negative strength by 0, a
   rate of 300 by 255); a number that is not finite, a mass or reference scale of 0 or less, and a
   rate below 1 or not whole by the setting's default. A mass key without a value is one of them.
@@ -154,7 +170,7 @@ formulas. Not compared with a real file yet.
 - **Our own choices:** at most one second is simulated per update; a changed skeleton scale (a
   mirrored character) starts the swing over; a constraint whose values stop being finite or
   pass 1e9 starts over and leaves the bone alone; settings out of range in a package are held to
-  the nearest usable value (the JSON decoder does the same with a source file, see above), except that
+  the nearest usable value (the decoders do the same with a source file, see above), except that
   an unusable reference scale counts as 100 and a rate of 0 as 60. `validate` reports all of
   them.
 

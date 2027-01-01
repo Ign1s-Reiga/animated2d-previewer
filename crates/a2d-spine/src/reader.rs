@@ -99,6 +99,26 @@ impl<'a> BinaryReader<'a> {
         Ok(bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
     }
 
+    /// Reads `n` indices written as one varint each.
+    pub fn varint_u16_array(&mut self, n: usize) -> Result<Vec<u16>, DecodeError> {
+        // Each takes a byte at least, so a bad count fails before allocating.
+        if n > self.remaining() {
+            return Err(DecodeError::corrupt_at(
+                format!("truncated while reading index array: {n} indices, {} bytes left", self.remaining()),
+                self.pos as u64,
+            ));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let v = self.varint()?;
+            out.push(
+                u16::try_from(v)
+                    .map_err(|_| DecodeError::corrupt_at(format!("index {v} exceeds u16"), self.pos as u64))?,
+            );
+        }
+        Ok(out)
+    }
+
     /// Kryo variable-length unsigned integer, up to five bytes.
     pub fn varint(&mut self) -> Result<u32, DecodeError> {
         let mut b = self.u8()? as u32;
@@ -157,9 +177,9 @@ impl<'a> BinaryReader<'a> {
     /// Varint length used as an array or collection count.
     pub fn count(&mut self, what: &str) -> Result<usize, DecodeError> {
         let n = self.varint()? as usize;
-        // A count larger than the bytes left cannot be satisfied by any
-        // subsequent read, so reject it before allocating for it.
-        if n > self.remaining().saturating_mul(8) {
+        // Every counted element takes a byte at least, so a larger count cannot be
+        // satisfied, and callers reserve memory from it.
+        if n > self.remaining() {
             return Err(DecodeError::corrupt_at(
                 format!("implausible {what} count {n} with {} bytes left", self.remaining()),
                 self.pos as u64,
@@ -340,10 +360,21 @@ mod tests {
     }
 
     #[test]
-    fn plausible_counts_pass() {
-        let mut bytes = encode_varint(2);
-        bytes.extend_from_slice(&[0; 8]);
-        assert_eq!(BinaryReader::new(&bytes).count("bone").unwrap(), 2);
+    fn a_count_may_reach_the_bytes_left_and_no_further() {
+        assert_eq!(BinaryReader::new(&[2, 0, 0]).count("bone").unwrap(), 2);
+        assert!(BinaryReader::new(&[3, 0, 0]).count("bone").is_err());
+    }
+
+    #[test]
+    fn varint_indices_are_read_up_to_u16() {
+        let mut bytes: Vec<u8> = [1, 128, 65_535].into_iter().flat_map(encode_varint).collect();
+        assert_eq!(BinaryReader::new(&bytes).varint_u16_array(3).unwrap(), [1, 128, 65_535]);
+        bytes = encode_varint(65_536);
+        let err = BinaryReader::new(&bytes).varint_u16_array(1).unwrap_err().to_string();
+        assert!(err.contains("65536 exceeds u16"), "{err}");
+        // Refused before memory is reserved for it.
+        let err = BinaryReader::new(&bytes).varint_u16_array(usize::MAX).unwrap_err().to_string();
+        assert!(err.contains("truncated"), "{err}");
     }
 
     #[test]
