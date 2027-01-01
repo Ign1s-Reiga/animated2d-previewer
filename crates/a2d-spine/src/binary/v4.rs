@@ -10,8 +10,7 @@
 //!
 //! Spec §4.9 forbids guessing between candidate layouts, and a binary container
 //! offers nothing to derive from first principles: every offset is a convention.
-//! So this decoder validates far more aggressively than [`super::v3`] does --
-//! counts are checked against the bytes that remain, string references against
+//! So this decoder validates hard: counts are checked against the bytes that remain, string references against
 //! the table, and the stream must end exactly at the end of the file. A layout
 //! that is wrong then fails loudly at the first inconsistency instead of
 //! returning a skeleton that animates wrongly.
@@ -137,18 +136,7 @@ pub fn decode(
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
 
-    // A layout that drifted mid-file usually still parses to *something*; it
-    // almost never lands exactly on the last byte. This is the cheapest check
-    // that the whole reading was self-consistent.
-    if !r.is_eof() {
-        return Err(DecodeError::corrupt_at(
-            format!(
-                "{} bytes remain after the last animation; the 4.x layout read here does not match this file",
-                r.remaining()
-            ),
-            r.position() as u64,
-        ));
-    }
+    super::check_end(&r, "4.x")?;
 
     crate::normalize::finish(&mut ir, report)?;
     Ok(ir)

@@ -88,6 +88,15 @@ Known limits, none of them checked against the official runtime:
   0.5 shows no turn during the fade and then 180).
   The constraints are unchanged.
 
+## Binary files before 3.8
+
+Refused. From reading the reference runtimes of 3.6, 3.7 and 3.8: the version only stands in the
+header's text, and 3.8 changed the layout from the header on. It added the origin, a table of shared
+strings that most names refer to, the skin switch of bones and constraints, the softness of IK, and
+the lists of bones and constraints per skin. Read as 3.8, an older file would be shifted from its
+first number. The 3.8 changelog asks for exports from 3.8.20 or later without saying what was
+different before. Such a file is read as 3.8 and most likely fails as corrupt; none was at hand.
+
 ## 4.0 and 4.1 binary layouts
 
 - **4.1** added sequences. Region, mesh and linked mesh attachments carry a sequence flag (and, if
