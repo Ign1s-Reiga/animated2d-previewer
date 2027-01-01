@@ -776,17 +776,16 @@ impl SkeletonPose {
         let i = bone.index();
         let data = &self.ir.bones[i];
         let local = self.bones[i].local;
+        let inherit = self.bones[i].inherit;
         let mut rotation_ik = -local.shear.x - local.rotation;
+        let from_bone = target - self.bones[i].world.translation();
 
         let (tx, ty) = match data.parent {
-            None => {
-                let world = self.bones[i].world;
-                (target.x - world.tx, target.y - world.ty)
-            }
-            Some(parent_id) => {
+            // A bone that takes only its parent's translation turns as a root does.
+            Some(parent_id) if inherit != TransformInherit::OnlyTranslation => {
                 let p = self.bones[parent_id.index()].world;
                 let (mut pa, mut pb, mut pc, mut pd) = (p.a, p.b, p.c, p.d);
-                if self.bones[i].inherit == TransformInherit::NoRotationOrReflection {
+                if inherit == TransformInherit::NoRotationOrReflection {
                     let s = (pa * pd - pb * pc).abs() / (pa * pa + pc * pc).max(1e-9);
                     let sa = pa / self.scale.x;
                     let sc = pc / self.scale.y;
@@ -804,6 +803,7 @@ impl SkeletonPose {
                 }
                 ((x * pd - y * pb) / det - local.position.x, (y * pa - x * pc) / det - local.position.y)
             }
+            _ => (from_bone.x * self.scale.x.signum(), from_bone.y * self.scale.y.signum()),
         };
 
         rotation_ik += ty.atan2(tx).to_degrees();
@@ -816,7 +816,11 @@ impl SkeletonPose {
         let mut sy = local.scale.y;
         if compress || stretch {
             let length = data.length * sx;
-            let dist = (tx * tx + ty * ty).sqrt();
+            // The parent's scale does not reach the length of a bone that ignores it.
+            let dist = match inherit {
+                TransformInherit::NoScale | TransformInherit::NoScaleOrReflection => from_bone.length(),
+                _ => (tx * tx + ty * ty).sqrt(),
+            };
             if length > 0.0001 && ((compress && dist < length) || (stretch && dist > length)) {
                 let s = (dist / length - 1.0) * alpha + 1.0;
                 sx *= s;
@@ -2149,6 +2153,38 @@ mod tests {
         pose.update_world_transforms();
         // The target at (0, 50) under the turned root is 120 degrees in the world.
         assert_close(pose.bones[1].world.rotation_x_rad().to_degrees(), 120.0, "rotation");
+    }
+
+    #[test]
+    fn a_stretched_one_bone_ik_reaches_its_target_in_every_inherit_mode() {
+        let scales = [Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0), Vec2::new(1.0, -1.0)];
+        for (inherit, scale) in INHERITS.iter().flat_map(|&i| scales.map(|s| (i, s))) {
+            let mut ir = SpineIr::clone(one_bone_ik(Vec2::new(40.0, 130.0), 1.0).ir());
+            ir.bones[0].setup = BoneLocal { scale: Vec2::new(2.0, 2.0), ..spun(30.0) };
+            ir.bones[1].setup.position = Vec2::new(10.0, 20.0);
+            ir.bones[1].inherit = inherit;
+            (ir.ik_constraints[0].stretch, ir.bones[1].length) = (true, 50.0);
+            let mut pose = SkeletonPose::new(Arc::new(ir));
+            pose.reset_to_setup();
+            pose.scale = scale;
+            pose.update_world_transforms();
+            let (tip, target) =
+                (pose.bones[1].world.transform_point(Vec2::new(50.0, 0.0)), pose.bones[2].world.translation());
+            assert!((tip - target).length() < 1e-2, "{inherit:?} {scale:?}: {tip:?} instead of {target:?}");
+        }
+    }
+
+    #[test]
+    fn ik_on_a_root_bone_follows_the_target_when_mirrored() {
+        let mut ir = SpineIr::clone(one_bone_ik(Vec2::ZERO, 1.0).ir());
+        ir.bones[1].parent = None;
+        ir.bones[2] = bone("target", None, at(30.0, 40.0), 0.0);
+        let mut pose = SkeletonPose::new(Arc::new(ir));
+        pose.reset_to_setup();
+        pose.scale.x = -1.0;
+        pose.update_world_transforms();
+        let tip = pose.bones[1].world.transform_point(Vec2::new(50.0, 0.0));
+        assert!((tip - Vec2::new(-30.0, 40.0)).length() < 1e-3, "{tip:?}");
     }
 
     #[test]
