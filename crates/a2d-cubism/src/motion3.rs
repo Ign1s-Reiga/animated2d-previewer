@@ -216,7 +216,7 @@ fn keys(raw: &[f32], restricted: bool) -> Result<Keys, String> {
 }
 
 /// The value of a curve that never changes.
-pub fn constant(keys: &[CurveKey]) -> Option<f32> {
+fn constant(keys: &[CurveKey]) -> Option<f32> {
     let value = keys.first()?.value;
     keys.iter().all(|k| k.value == value && k.in_slope == 0.0 && k.out_slope == 0.0).then_some(value)
 }

@@ -13,7 +13,6 @@ use a2d_core::ir::cubism::{
 };
 use a2d_core::{Aabb, AnimatedModel, DecodeError, Degradation, Handover, LoadReport, Vec2};
 use a2d_cubism::model3::{Model3, MotionRef};
-use a2d_cubism::motion3::constant;
 use a2d_cubism::{CubismEval, GenericCubismModel, Pose};
 use a2d_pack::manifest::TextureEntry;
 use a2d_pack::package::TextureFile;
@@ -67,6 +66,9 @@ const OFF_BEAT: [f32; 4] = [-0.2, 0.15, -0.05, 0.2];
 /// a real one moves covers 3 %. In three of 271 real models a shutter over the whole
 /// picture counts as an eye; it covers 59 % or more.
 const NO_EYE: f32 = 0.1;
+/// A value this close to a curve's first one, or to the resting one, is the same: motion files
+/// round to three decimals, and one step of that up and one down is no movement.
+const ROUNDING: f32 = 0.0025;
 
 /// What an import found.
 #[derive(Debug, Clone)]
@@ -748,6 +750,18 @@ fn hand_backs(
     ways
 }
 
+/// The value of a curve that stands still, but for [`ROUNDING`].
+fn held(keys: &[CurveKey]) -> Option<f32> {
+    let value = keys.first()?.value;
+    let near = |v: f32| (v - value).abs() <= ROUNDING;
+    // Between two keys a curve stays within the control points that their slopes make.
+    let flat = |k: &[CurveKey]| {
+        let third = (k[1].time - k[0].time) / 3.0;
+        near(k[0].value + k[0].out_slope * third) && near(k[1].value - k[1].in_slope * third)
+    };
+    (keys.iter().all(|k| near(k.value)) && keys.windows(2).all(flat)).then_some(value)
+}
+
 /// The motion that plays under all the others: the one named [`SCENERY`].
 ///
 /// In many models it moves what surrounds the character, such as clouds,
@@ -770,10 +784,10 @@ fn scenery(
     let at_rest: HashMap<String, f32> = motions[under]
         .curves
         .iter()
-        .filter(|c| constant(&c.keys).is_none())
+        .filter(|c| held(&c.keys).is_none())
         .filter_map(|c| {
             let value = match rest.curves.iter().find(|r| r.target == c.target) {
-                Some(curve) => constant(&curve.keys)?,
+                Some(curve) => held(&curve.keys)?,
                 None => parameters.iter().find(|p| p.id == c.target)?.default,
             };
             Some((c.target.clone(), value))
@@ -782,7 +796,10 @@ fn scenery(
     let mut dropped = 0;
     for motion in motions.iter_mut() {
         let before = motion.curves.len();
-        motion.curves.retain(|c| !at_rest.get(&c.target).is_some_and(|value| constant(&c.keys) == Some(*value)));
+        motion.curves.retain(|c| {
+            let rest = at_rest.get(&c.target);
+            !rest.zip(held(&c.keys)).is_some_and(|(rest, value)| (rest - value).abs() <= ROUNDING)
+        });
         dropped += before - motion.curves.len();
     }
     let name = motions[under].name.clone();
@@ -807,16 +824,16 @@ fn blinks(model: &mut CubismIr, eyes: &[String], physics: Option<&Physics>, repo
     let under = model.underlay.as_ref().and_then(|name| model.motions.iter().find(|m| m.name == *name));
     // The open eyes and how far open they are; none when one of them moves.
     let open = |motion: &Motion| -> Vec<(String, f32)> {
-        let held = eyes.iter().filter(|id| !simulated.contains(id.as_str())).map(|id| {
+        let values = eyes.iter().filter(|id| !simulated.contains(id.as_str())).map(|id| {
             let mut curves = [Some(motion), under].into_iter().flatten().flat_map(|m| &m.curves);
             let value = match curves.find(|c| c.target == *id) {
-                Some(curve) => constant(&curve.keys)?,
+                Some(curve) => held(&curve.keys)?,
                 None => model.parameters.iter().find(|p| p.id == *id)?.default,
             };
             Some((id.clone(), value))
         });
-        let held: Vec<_> = held.collect::<Option<_>>().unwrap_or_default();
-        held.into_iter().filter(|(_, value)| *value > 0.0).collect()
+        let values: Vec<_> = values.collect::<Option<_>>().unwrap_or_default();
+        values.into_iter().filter(|(_, value)| *value > ROUNDING).collect()
     };
     // Blinks as close as the artists' closest, in a loop of 2 seconds less its last frame; the end only bounds the work.
     let long_enough = 1.95..=600.0;
@@ -1657,14 +1674,14 @@ mod tests {
         let parameters: Vec<Parameter> =
             (0..5).map(|i| Parameter { id: format!("P{i}"), minimum: 0.0, maximum: 10.0, default: 3.0 }).collect();
         // The scenery moves all but the last parameter.
-        let effect = motion("Effect", &[(0.0, 9.0), (0.0, 9.0), (0.0, 9.0), (0.0, 9.0), still(1.0)]);
-        let mut idle = motion("idle", &[still(4.0), still(4.0), (0.0, 1.0), still(0.0), still(1.0)]);
+        let effect = motion("Effect", &[(0.0, 9.0), (0.0, 9.0), (0.0, 9.0), (0.0, 9.0), (1.0, 1.001)]);
+        let mut idle = motion("idle", &[(4.0, 4.001), still(4.0), (0.0, 1.0), still(0.0), still(1.0)]);
         idle.curves.remove(3); // P3 has no curve: it rests at its default.
         let mut motions = vec![
             effect.clone(),
             idle,
-            // As at rest; a state of its own; held where `idle` moves; at the default; not moved by the scenery.
-            motion("touch", &[still(4.0), still(5.0), still(0.0), still(3.0), still(1.0)]),
+            // As at rest, but for rounding; a state of its own; held where `idle` moves; at the default; not moved by the scenery.
+            motion("touch", &[(4.002, 4.001), still(5.0), still(0.0), still(3.0), still(1.0)]),
             motion("wave", &[(4.0, 5.0), still(4.0), still(1.0), still(4.0)]),
         ];
         let mut report = LoadReport::new();
@@ -1683,6 +1700,24 @@ mod tests {
         assert_eq!(scenery(&mut motions.clone(), Some("Effect"), &parameters, &mut quiet), None);
         assert_eq!(scenery(&mut [effect], None, &parameters, &mut quiet), None);
         assert!(quiet.is_empty(), "{quiet}");
+    }
+
+    #[test]
+    fn a_curve_that_only_rounding_moves_stands_still() {
+        let of = |v0: f32, out_slope: f32, in_slope: f32, v1: f32| {
+            let first = CurveKey { value: v0, out_slope, ..Default::default() };
+            held(&[first, CurveKey { time: 3.0, value: v1, in_slope, ..Default::default() }])
+        };
+        assert_eq!(of(1.1, 0.0, 0.0, 1.102), Some(1.1));
+        assert_eq!(of(1.1, -0.002, 0.002, 1.1), Some(1.1));
+        assert_eq!(of(1.1, 0.0, 0.0, 1.103), None);
+        // Equal at both keys, and away in between.
+        assert_eq!(of(1.1, 0.5, 0.0, 1.1), None);
+        assert_eq!(of(1.1, 0.0, 0.5, 1.1), None);
+        // Flat almost to the end, and then away.
+        assert_eq!(of(1.1, 0.0, 1.0, 2.1), None);
+        assert_eq!(held(&[CurveKey { value: 7.0, ..Default::default() }]), Some(7.0));
+        assert_eq!(held(&[]), None);
     }
 
     #[test]
@@ -1715,10 +1750,10 @@ mod tests {
         ir.keyforms.positions.iter_mut().filter(|v| **v == 99.0).for_each(|v| *v = 0.0);
         ir.canvas.size.0 = 2000.0;
         ir.motions = vec![
-            motion("idle", &[still(0.0), still(0.8)]),
+            motion("idle", &[still(0.0), (0.8, 0.801)]),
             motion("idle1", &[still(0.8)]),
             motion("idle2", &[still(0.0), (0.8, 0.7)]),
-            motion("idle3", &[still(0.0), still(0.0)]),
+            motion("idle3", &[still(0.0), (0.001, 0.0)]),
             motion("touch", &[still(0.0), still(0.8)]),
             Motion { duration: 1.9, ..motion("idle4", &[still(0.0), still(0.8)]) },
             Motion { duration: 1e9, ..motion("idle5", &[still(0.0), still(0.8)]) },

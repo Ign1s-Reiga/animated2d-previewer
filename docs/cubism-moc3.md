@@ -1520,7 +1520,11 @@ names.
   value in 27,952 cases and at another in 1,005 (71 of them nearly the same). A
   repeat of the resting value is therefore taken to say nothing, and the import
   drops that curve (from `idle` too) so that the scenery moves under it; one held
-  elsewhere is taken for a state of its own and stays. Where `idle` has no curve,
+  elsewhere is taken for a state of its own and stays. Motion files round to three
+  decimals, and some curves that stand still wobble by the last of them, 0.001 up and
+  down. So a value within 0.0025 of a curve's first one, or of the resting one, counts
+  as the same, here and for the blinks below: that drops 68 more curves in 8 of the
+  models. Where `idle` has no curve,
   the parameter's default counts as the resting value. Where both move a parameter
   the playing motion has it: 2,180 times the two are over 3 % apart, and in some
   models `effect` is nearly a whole motion of its own. Which of the two the source
@@ -1531,15 +1535,16 @@ names.
   blink them by itself, and a motion's `EyeBlink` curve scales them. In practice
   the motions carry the blinks: of 270 real models with such a group, 257 have an
   `idle` that moves at least one of its parameters. Many resting
-  motions do not: 236 in 59 models hold them all still, and open, from start to end.
+  motions do not: 240 in 60 models hold them all still, and open, from start to end.
   A character resting in one stares.
   The import gives such a motion blinks, also the model's default one under another
   name. Their shape and rhythm are the medians of the 610 blinks in the 257 `idle`
   motions: shutting for 0.15 seconds, shut for 0.05, opening for 0.2, about one in 4
   seconds, and one in each pass of a motion that lasts under 6. The file states
   targets and no blink, so that much is our own choice; whether the source
-  application blinks these motions is not known. 166 motions in 48 models get them,
-  11 of them `idle`; in four of the 166 something else shuts the eyes now and then too.
+  application blinks these motions is not known. 170 motions in 49 models get them,
+  11 of them `idle`; in four of the 166 looked at something else shuts the eyes now and
+  then too.
   Left alone are motions under 2 seconds or over 10 minutes, eyes that physics moves,
   and those where shutting the eyes, at the motion's start, shows nothing (51; the
   eyes are not in sight at seven later moments either) or changes a part that
