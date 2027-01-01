@@ -88,6 +88,14 @@ Known limits, none of them checked against the official runtime:
   0.5 shows no turn during the fade and then 180).
   The constraints are unchanged.
 
+## JSON files before 3.5
+
+Read in part. The reference runtimes of 3.5 and 3.6 use the attachment types and animation keys this
+decoder reads. What came before is known from memory only, since neither a file nor the source was at
+hand: 2.x has `skinnedmesh` for a weighted mesh and bounding boxes without `vertexCount`, and both
+are refused, as is the `weightedmesh` of early 3.x. Mesh deforms under `ffd`, flips and
+`inheritScale` / `inheritRotation` are reported as unknown keys and ignored.
+
 ## Binary files before 3.8
 
 Refused. From reading the reference runtimes of 3.6, 3.7 and 3.8: the version only stands in the

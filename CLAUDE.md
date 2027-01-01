@@ -27,7 +27,7 @@ packages and their motions play in the shared viewer; Phase 5 discovery done; Ph
 implemented. Phase 2's goal — idle playing correctly across several characters — was
 confirmed by eye for Spine on 2026-12-24.
 
-Implemented: `a2d-core`, `a2d-spine` (atlas, detection, JSON 2.x/3.x/4.0 to 4.2, binary 3.8 and
+Implemented: `a2d-core`, `a2d-spine` (atlas, detection, JSON 3.5 to 4.2 and older ones in part, binary 3.8 and
 4.0 to 4.2), `a2d-runtime` (transforms, timelines, skinning, deform, IK, transform constraints in
 all four modes, path constraints, physics constraints, mixing, idle), `a2d-pack`, `a2d-import` (generic + spine_bytes + unity_spine + cubism_files; `import` turns a Unity-packaged Spine bundle into a package), `a2d-render` (wgpu, batching, blend
 modes, stencil clipping, offscreen render + read-back), `a2d-desktop` (transparent frameless
@@ -63,7 +63,9 @@ against the SDK's own hit testing. Where areas overlap, the one with the smalles
 the areas its `model3.json` lists, or, when it lists none, infers them from drawables named like a touch motion
 (`TouchHead`, `touch_head`); import the model again to get them.
 
-Known gaps, all reported rather than silently ignored: Spine binaries from before 3.8, Spine 4.3
+Known gaps, all reported rather than silently ignored: Spine binaries from before 3.8, Spine JSON
+from before 3.5 in part (its weighted meshes and bounding boxes may be refused, its mesh deforms and flips
+ignored), Spine 4.3
 and later and skin-scoped constraints in Spine;
 for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
