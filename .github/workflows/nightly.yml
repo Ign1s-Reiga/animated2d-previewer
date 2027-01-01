@@ -2,7 +2,8 @@ name: Nightly
 
 # Builds the viewer for each desktop platform and republishes them as a rolling
 # `nightly` prerelease, so the README can link to a download URL that never
-# changes.
+# changes. A version tag (`v1.2.3`) goes through the same build and ends as a
+# draft release, which a person checks and publishes.
 #
 # Nothing is published from a red tree: `check` gates the build, and the build
 # gates the publish.
@@ -12,6 +13,8 @@ on:
     # 18:00 UTC, which is early morning in JST.
     - cron: "0 18 * * *"
   workflow_dispatch:
+  push:
+    tags: ["v*"]
 
 # Only one nightly at a time; a scheduled run and a manual one would otherwise
 # race to replace the same release.
@@ -37,12 +40,16 @@ jobs:
           # `git log --since` needs more than the default shallow clone.
           fetch-depth: 0
 
+      - name: Is the tag the version that is built?
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
       - name: Is there anything new since the last nightly?
         id: recent
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" != "schedule" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Manual run: building regardless."
+            echo "Manual run or version tag: building regardless."
           elif [ -n "$(git log --since='24 hours ago' --oneline)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
@@ -162,7 +169,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish the rolling nightly
+    name: Publish the rolling nightly or draft the release
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -179,7 +186,14 @@ jobs:
         working-directory: dist
         run: sha256sum * > SHA256SUMS
 
+      - name: Draft the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes "" dist/*
+
       - name: Replace the nightly release
+        if: github.ref_type != 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
