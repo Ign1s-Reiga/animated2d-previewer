@@ -158,8 +158,8 @@ fn texture_pages(
         .pages
         .iter()
         .map(|page| {
-            let direct = dir.join(&page.name);
-            if direct.is_file() {
+            // An atlas may come from anyone, so its names must not lead elsewhere.
+            if let Ok(direct) = crate::cubism_files::inside(dir, &page.name) {
                 return (page.name.clone(), Some(direct));
             }
             // Exports do occasionally disagree with the atlas about case, or
@@ -430,6 +430,25 @@ mod tests {
             let err = discover(&dir.join("hero.png")).unwrap_err();
             assert!(matches!(err, DecodeError::MissingSkeleton(_)), "{err}");
             assert!(err.to_string().contains("no skeleton named"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn an_atlas_page_is_only_taken_from_inside_the_folder() {
+            let dir = dir("outside");
+            let model = dir.join("model");
+            std::fs::create_dir_all(model.join("images")).expect("dir");
+            std::fs::write(model.join("hero.json"), SKELETON_JSON).expect("skeleton");
+            for file in [dir.join("outside.png"), model.join("images/page.png")] {
+                std::fs::write(file, b"\x89PNG\r\n\x1a\nxxxx").expect("png");
+            }
+            let absolute = dir.join("outside.png").display().to_string();
+            for (page, found) in [("images/page.png", true), ("../outside.png", false), (absolute.as_str(), false)] {
+                std::fs::write(model.join("hero.atlas"), atlas_text(page)).expect("atlas");
+                let sets = discover(&model).expect("discover");
+                assert_eq!(sets[0].textures.len(), 1);
+                assert_eq!(sets[0].textures[0].1.is_some(), found, "{page}: {:?}", sets[0].textures);
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
 

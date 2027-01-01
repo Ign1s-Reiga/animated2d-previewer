@@ -211,7 +211,7 @@ fn locate(path: &Path) -> Result<PathBuf, DecodeError> {
 }
 
 /// Why a listed file was not used.
-enum NotRead {
+pub(crate) enum NotRead {
     Missing,
     /// What went wrong, worded to follow the file's name.
     Other(String),
@@ -235,8 +235,8 @@ impl From<std::io::Error> for NotRead {
     }
 }
 
-/// The file a `model3` path names, refused unless it stays inside `dir`.
-fn inside(dir: &Path, relative: &str) -> Result<PathBuf, NotRead> {
+/// The file a `model3` or an atlas names, refused unless it stays inside `dir`.
+pub(crate) fn inside(dir: &Path, relative: &str) -> Result<PathBuf, NotRead> {
     let parts: Vec<&str> = relative.split(['/', '\\']).filter(|p| *p != ".").collect();
     // An empty part is a leading separator (absolute) or a doubled one; a colon
     // is a drive letter or a stream.
