@@ -160,8 +160,9 @@ pub struct LinkedMesh {
 /// A polygon that clips everything drawn between its slot and `end_slot`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClippingAttachment {
-    /// Clipping ends *after* this slot is drawn. `None` means it clips to the
-    /// end of the draw order.
+    /// Clipping ends *after* this slot is drawn. It goes on to the end of the
+    /// draw order if this is `None`, the clip's own slot, a slot drawn before
+    /// it, or one that holds a clip itself.
     pub end_slot: Option<SlotId>,
     pub vertices: VertexData,
     /// Debug-draw colour; not used for rendering the clip itself.
