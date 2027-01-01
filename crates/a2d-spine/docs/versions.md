@@ -85,3 +85,18 @@ Known limits, none of them checked against the official runtime:
   the incoming value. Transform constraints in relative-local mode scale the raw target angle, so
   the constrained bone can jump when such a fade ends (a target going 0 to 360 with a rotate mix of
   0.5 shows no turn during the fade and then 180). The constraint is unchanged.
+
+## 4.0 and 4.1 binary layouts
+
+- **4.1** added sequences. Region, mesh and linked mesh attachments carry a sequence flag (and, if
+  set, four varints): after the colour in a region, after the hull length (before the editor-only
+  edges and size) in a mesh, after the inherit flag (before the editor-only size) in a linked mesh.
+  Every attachment timeline has a type byte after its attachment name (deform or sequence).
+- **4.0** has neither: no flag, and every attachment timeline is a deform timeline with no type byte.
+- **Both** write a timeline count before each animation's timelines.
+- **Both** order a deform timeline differently from every other one: after each key but the last come
+  the next key's time, the curve, then that key's value count, offset and values. 3.x writes the
+  curve after the values.
+- **IR:** no difference. 4.1 fills an attachment's `sequence`; sequence playback is not modelled, so
+  a sequence timeline is reported and skipped.
+- **Basis:** reading the 4.0 and 4.1 runtimes' readers. Not checked against a real export.
