@@ -56,6 +56,8 @@ Spine と Cubism の両方をインポートし、同じ透過デスクトップ
 **既知の未対応:**
 
 - Spine: 3.8 より前のバイナリ、4.3 以降、4.2 のベータ版（4.2.48 より前）で書き出したバイナリ、スキンごとのコンストレイントの切り替え。
+  3.5 より前の JSON は一部のみ対応します（古い形式の重み付きメッシュと当たり判定ボックスは読み込めず、
+  メッシュ変形と反転は警告を出して無視します）。
 - Cubism: 表情、ポーズ、モデル単位のカーブ（不透明度。まばたきとリップシンクは
   `.model3.json` のフォルダでは反映し、AssetBundle では未対応）、作者が設定したモーションのフェード
   時間（クロスフェードはビューアの既定時間を使います。AnimatorController の遷移で既定
@@ -105,7 +107,7 @@ Rust の cargo workspace です。レンダリングは `wgpu`、デスクトッ
 | クレート | 役割 |
 | --- | --- |
 | `a2d-core` | IR 型、数学、`AnimatedModel`、`RenderMesh`、エラー分類、`LoadReport` |
-| `a2d-spine` | atlas パーサ、内容ベースのバージョン検出、JSON（2.x / 3.x / 4.0〜4.2）とバイナリ（3.8 / 4.0〜4.2）のデコーダ |
+| `a2d-spine` | atlas パーサ、内容ベースのバージョン検出、JSON（3.5〜4.2、それより前は一部のみ）とバイナリ（3.8 / 4.0〜4.2）のデコーダ |
 | `a2d-cubism` | MOC3 の解析、キーフォーム補間、ワープ／回転デフォーマ、グルー、モーション、物理演算、視線追従 |
 | `a2d-unity` | UnityFS コンテナ、serialized file、オブジェクト目録、MonoBehaviour 本体、AnimationClip、AnimatorController、Transform 階層の読み取り |
 | `a2d-import` | `generic` / `spine_bytes` / `unity_cubism` / `unity_spine` / `cubism_files` の各インポータ |
