@@ -8,7 +8,8 @@
 use a2d_core::ir::ids::{BoneId, EventId, PhysicsConstraintId, SlotId};
 use a2d_core::ir::spine::{
     Animation, AttachmentKey, Axes, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventKey, IkKey, InheritKey,
-    PathMixKey, PhysicsProperty, ScalarKey, SpineIr, Timeline, TransformInherit, TransformKey, TwoColorKey, Vec2Key,
+    PathMixKey, PhysicsProperty, ScalarKey, SequenceKey, SequenceMode, SpineIr, Timeline, TransformInherit,
+    TransformKey, TwoColorKey, Vec2Key,
 };
 use a2d_core::{DecodeError, Degradation, Interpolation, LoadReport, Rgb, Rgba, Vec2};
 use serde_json::Value;
@@ -532,14 +533,20 @@ fn read_deform_timelines(
                 // 4.1 `attachments` holds named timelines; tolerate the 4.0 key array too.
                 let keys = match keys {
                     Value::Object(timelines) if named => {
-                        for kind in timelines.keys().filter(|k| *k != "deform") {
-                            if kind == "sequence" {
-                                report.warn(Degradation::UnsupportedTimeline {
-                                    animation: anim.name.clone(),
-                                    kind: "attachment sequence".into(),
-                                });
-                            } else {
-                                report.note(format!("{path}: ignored unknown key `{kind}`"));
+                        for (kind, value) in timelines {
+                            match kind.as_str() {
+                                "deform" => {}
+                                "sequence" => match ir.resolve_attachment(skin, slot, att_name) {
+                                    Some(attachment) => {
+                                        let keys = read_sequence_keys(value, &format!("{path}.sequence"), report);
+                                        anim.timelines.push(Timeline::Sequence { slot, skin, attachment, keys });
+                                    }
+                                    None => report.warn(Degradation::MissingReference {
+                                        kind: "sequence target attachment".into(),
+                                        name: format!("{skin_name}/{slot_name}/{att_name}"),
+                                    }),
+                                },
+                                _ => report.note(format!("{path}: ignored unknown key `{kind}`")),
                             }
                         }
                         match timelines.get("deform") {
@@ -576,6 +583,49 @@ fn read_deform_timelines(
         }
     }
     Ok(())
+}
+
+fn read_sequence_keys(value: &Value, context: &str, report: &mut LoadReport) -> Vec<SequenceKey> {
+    if !value.is_array() {
+        report.note(format!("{context}: expected an array of sequence keys, found {}", json_type(value)));
+    }
+    // A key without a delay takes the one before it in the file.
+    let mut delay = 0.0;
+    let mut keys = Vec::new();
+    for (i, key) in array_of(value).iter().enumerate() {
+        let mut f = Fields::new(key, format!("{context}[{i}]"));
+        let mode = match f.str("mode").unwrap_or("hold") {
+            "hold" => SequenceMode::Hold,
+            "once" => SequenceMode::Once,
+            "loop" => SequenceMode::Loop,
+            "pingpong" => SequenceMode::PingPong,
+            "onceReverse" => SequenceMode::OnceReverse,
+            "loopReverse" => SequenceMode::LoopReverse,
+            "pingpongReverse" => SequenceMode::PingPongReverse,
+            other => {
+                report.note(format!("{}: unknown sequence mode {other:?}, using hold", f.context()));
+                SequenceMode::Hold
+            }
+        };
+        delay = f.f32("delay", delay);
+        let index = sequence_index(f.i32("index", 0), f.context(), report);
+        keys.push(SequenceKey { time: f.f32("time", 0.0), mode, index, delay });
+        f.finish(report);
+    }
+    sort_by_time(&mut keys, context, report, |k| k.time);
+    keys
+}
+
+/// A negative frame number, which only a damaged file holds, becomes 0.
+pub(crate) fn sequence_index(index: i32, context: &str, report: &mut LoadReport) -> u32 {
+    u32::try_from(index).unwrap_or_else(|_| {
+        report.warn(Degradation::ClampedValue {
+            context: context.to_string(),
+            field: "index".into(),
+            detail: format!("{index} is before the first frame, using 0"),
+        });
+        0
+    })
 }
 
 fn read_deform_keys(

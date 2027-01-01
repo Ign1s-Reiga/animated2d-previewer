@@ -196,13 +196,23 @@ pub struct PathAttachment {
     pub color: Rgba,
 }
 
-/// Frame-sequence playback for region and mesh attachments (Spine 4.1+).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// An image attachment whose picture is one of several numbered atlas regions.
+/// A [`Timeline::Sequence`](super::animation::Timeline::Sequence) picks which;
+/// the attachment's own `region` is the one of the setup frame.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sequence {
+    /// How many frames playback counts with.
     pub count: u32,
+    /// Number in the first frame's region name.
     pub start: u32,
+    /// Least digits of that number, padded with zeros.
     pub digits: u32,
+    /// Frame shown where nothing has picked one. Past the last frame shows the last.
     pub setup_index: u32,
+    /// Region of each frame. Empty when the attachment has one image only, its
+    /// `region`. Otherwise a frame that is `None` or past the end has none and
+    /// is not drawn.
+    pub frames: Vec<Option<AtlasRegionId>>,
 }
 
 /// Any attachment, plus the name it was authored under.
@@ -255,6 +265,15 @@ impl AttachmentKind {
         match self {
             AttachmentKind::Region(r) => r.region,
             AttachmentKind::Mesh(m) => m.region,
+            _ => None,
+        }
+    }
+
+    /// The image sequence, when the attachment has one.
+    pub fn sequence(&self) -> Option<&Sequence> {
+        match self {
+            AttachmentKind::Region(r) => r.sequence.as_ref(),
+            AttachmentKind::Mesh(m) => m.sequence.as_ref(),
             _ => None,
         }
     }

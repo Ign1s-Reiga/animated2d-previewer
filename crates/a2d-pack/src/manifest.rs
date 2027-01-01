@@ -65,7 +65,10 @@ use serde::{Deserialize, Serialize};
 /// * 22 -- Spine `model.bin` says whether a constrained bone keeps its placement
 ///   when a later constraint moves a bone above it. An older package reads as
 ///   not, which is wrong for a Spine 4.x source. Cubism is unchanged.
-pub const FORMAT_VERSION: u32 = 22;
+/// * 23 -- Spine `model.bin` holds the atlas region of every frame of a sequence,
+///   and sequence timelines. An older package reads with neither, so it lacks the
+///   images that exist only as numbered frames. Cubism is unchanged.
+pub const FORMAT_VERSION: u32 = 23;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -241,6 +241,7 @@ fn read_sequence(f: &mut Fields<'_>) -> Option<Sequence> {
         start: s.u32("start", 1),
         digits: s.u32("digits", 0),
         setup_index: s.u32("setup", 0),
+        frames: Vec::new(),
     })
 }
 
@@ -525,6 +526,14 @@ mod tests {
             other => panic!("expected a region, got {other:?}"),
         }
         assert!(report.to_string().contains("malformed"), "{report}");
+    }
+
+    #[test]
+    fn a_sequence_without_numbers_starts_at_one() {
+        let (a, _) = read(&json!({"sequence": {"count": 2}}), "head");
+        let AttachmentKind::Region(r) = a.kind else { panic!("expected a region") };
+        let s = r.sequence.expect("a sequence");
+        assert_eq!((s.count, s.start, s.digits, s.setup_index), (2, 1, 0, 0));
     }
 
     #[test]

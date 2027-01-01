@@ -20,7 +20,8 @@ pub mod skeleton;
 
 pub use animation::{
     search_keys, Animation, AttachmentKey, Axes, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventData, EventKey,
-    IkKey, InheritKey, PathMixKey, PhysicsProperty, ScalarKey, Timeline, TransformKey, TwoColorKey, Vec2Key,
+    IkKey, InheritKey, PathMixKey, PhysicsProperty, ScalarKey, SequenceKey, SequenceMode, Timeline, TransformKey,
+    TwoColorKey, Vec2Key,
 };
 pub use attachment::{
     Attachment, AttachmentKind, BoundingBoxAttachment, ClippingAttachment, LinkedMesh, MeshAttachment, PathAttachment,
