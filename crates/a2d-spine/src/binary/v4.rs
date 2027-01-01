@@ -3,11 +3,11 @@
 //! # Status: not yet validated against a real export
 //!
 //! The binary format is undocumented. This decoder is written from the layout
-//! the 4.0/4.1 runtimes read, and its tests round-trip through the writer in
-//! [`super::writer`] — which proves the decoder and the writer agree with each
-//! other, and nothing about whether either agrees with a file the Spine editor
-//! produced. Until one real `.skel` has been decoded and compared, every load
-//! reports that in its [`LoadReport`].
+//! the 4.0/4.1 runtimes read, and its tests use the writer in [`super::writer`]
+//! and byte arrays written out by hand — which proves the decoder agrees with
+//! that reading of the layout, and nothing about whether it agrees with a file
+//! the Spine editor produced. Until one real `.skel` has been decoded and
+//! compared, every load reports that in its [`LoadReport`].
 //!
 //! That warning is the point. Spec §4.9 forbids guessing between candidate
 //! layouts, and a binary container offers nothing to derive from first
@@ -26,6 +26,8 @@
 //!   so 3.x widens and 4.x maps across directly.
 //! * Timelines are **interleaved**: a keyframe's values, then the *next*
 //!   keyframe's values, then the curve joining them. 3.x wrote value-then-curve.
+//!   **Deform** is the exception: the next keyframe's time, then the curve, then
+//!   its values (count, offset, floats).
 //! * Bézier control points are **absolute** time/value coordinates, not the
 //!   normalised ones 3.x used, and there is one set per curved component.
 //!   [`crate::json::curve::resolve`] does that conversion for the JSON dialect
@@ -37,6 +39,12 @@
 //! * Translate, scale and shear each have **single-axis variants**, which 3.x
 //!   did not.
 //! * Slot colour splits into rgba / rgb / rgba2 / rgb2 / alpha timelines.
+//! * Each animation opens with a **timeline count**, before the slot timelines.
+//!   It is a sizing hint and nothing is read or allocated by it.
+//!
+//! 4.1 added sequences, so 4.0 differs from it in two places: region, mesh and
+//! linked mesh attachments have no sequence flag, and attachment timelines have
+//! no type byte (all of them are deform timelines).
 
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{
@@ -111,7 +119,7 @@ pub fn decode(
     let mut ir = SpineIr { atlas, ..Default::default() };
     let nonessential = read_header(&mut r, detection, &mut ir)?;
     let strings = StringTable::read(&mut r)?;
-    let mut ctx = Ctx { strings, nonessential, has_default_skin: true };
+    let mut ctx = Ctx { strings, nonessential, sequences: detection.version.minor >= 1, has_default_skin: true };
 
     read_bones(&mut r, &ctx, &mut ir, report)?;
     read_slots(&mut r, &ctx, &mut ir, report)?;
@@ -145,6 +153,8 @@ pub fn decode(
 struct Ctx {
     strings: StringTable,
     nonessential: bool,
+    /// False for 4.0, which predates sequences and attachment timeline types.
+    sequences: bool,
     /// False when the file's default skin is empty; the official runtimes then omit it from the skin list.
     has_default_skin: bool,
 }
@@ -450,11 +460,22 @@ fn read_skins(
             skin.bones.push(read_bone_ref(r, ir)?);
         }
         // Skin-scoped constraint lists: indices only, which the IR does not
-        // model. Skipping them keeps the stream aligned.
-        for what in ["skin ik", "skin transform", "skin path"] {
-            let count = r.count(what)?;
+        // model. Reading them keeps the stream aligned.
+        for (key, len) in [
+            ("ik", ir.ik_constraints.len()),
+            ("transform", ir.transform_constraints.len()),
+            ("path", ir.path_constraints.len()),
+        ] {
+            let count = r.count("skin constraint")?;
             for _ in 0..count {
-                r.varint()?;
+                // The range check catches a shifted layout.
+                r.index("skin constraint index", len)?;
+            }
+            if count > 0 {
+                report.warn(Degradation::UnsupportedConstraint {
+                    name: skin.name.clone(),
+                    kind: format!("skin-scoped {key}"),
+                });
             }
         }
         let slots = r.count("skin slot")?;
@@ -495,8 +516,8 @@ fn read_skin_body(
 }
 
 /// Reads the optional sequence block that 4.1 added to image attachments.
-fn read_sequence(r: &mut BinaryReader<'_>) -> Result<Option<Sequence>, DecodeError> {
-    if !r.bool()? {
+fn read_sequence(r: &mut BinaryReader<'_>, ctx: &Ctx) -> Result<Option<Sequence>, DecodeError> {
+    if !ctx.sequences || !r.bool()? {
         return Ok(None);
     }
     Ok(Some(Sequence { count: r.varint()?, start: r.varint()?, digits: r.varint()?, setup_index: r.varint()? }))
@@ -522,7 +543,7 @@ fn read_attachment(
             let scale = Vec2::new(r.f32()?, r.f32()?);
             let size = Vec2::new(r.f32()?, r.f32()?);
             let color = Rgba::from_rgba8888(r.u32()?);
-            let sequence = read_sequence(r)?;
+            let sequence = read_sequence(r, ctx)?;
             AttachmentKind::Region(RegionAttachment {
                 path,
                 region: None,
@@ -548,7 +569,7 @@ fn read_attachment(
             let triangles = read_short_array(r)?;
             let vertices = read_vertices_with_count(r, vertex_count, &context)?;
             let hull_length = r.varint()?;
-            let sequence = read_sequence(r)?;
+            let sequence = read_sequence(r, ctx)?;
             let (edges, size) = if ctx.nonessential {
                 (read_short_array(r)?, Vec2::new(r.f32()?, r.f32()?))
             } else {
@@ -588,7 +609,7 @@ fn read_attachment(
             let skin = ctx.string_ref(r)?;
             let parent = ctx.string_ref(r)?.unwrap_or_default();
             let inherit_timelines = r.bool()?;
-            let sequence = read_sequence(r)?;
+            let sequence = read_sequence(r, ctx)?;
             let size = if ctx.nonessential { Vec2::new(r.f32()?, r.f32()?) } else { Vec2::ZERO };
             AttachmentKind::Mesh(MeshAttachment {
                 path,
@@ -722,8 +743,9 @@ fn read_frame_header(r: &mut BinaryReader<'_>, components: usize, what: &str) ->
 
 /// Reads the curve byte that joins two keyframes.
 ///
-/// It is written *after* the following keyframe's values, and a Bézier carries
-/// one set of absolute control points per component.
+/// It is written *after* the following keyframe's values (in a deform timeline,
+/// between that keyframe's time and its values), and a Bézier carries one set of
+/// absolute control points per component.
 fn read_curve(r: &mut BinaryReader<'_>, components: usize) -> Result<RawCurve, DecodeError> {
     match r.u8()? {
         CURVE_LINEAR => Ok(RawCurve::Linear),
@@ -818,6 +840,9 @@ fn read_animation(
     report: &mut LoadReport,
 ) -> Result<Animation, DecodeError> {
     let mut anim = Animation::new(name);
+
+    // The file's own timeline count, only range-checked: ours can differ where timelines are skipped.
+    r.count("timeline")?;
 
     read_slot_timelines(r, ctx, ir, &mut anim)?;
     read_bone_timelines(r, ir, &mut anim)?;
@@ -1212,7 +1237,7 @@ fn read_deform_timelines(
             let slot = SlotId(r.index("slot index", ir.slots.len())?);
             for _ in 0..r.count("attachment timeline")? {
                 let att_name = ctx.string_ref(r)?.unwrap_or_default();
-                let timeline_type = r.u8()?;
+                let timeline_type = if ctx.sequences { r.u8()? } else { ATTACHMENT_DEFORM };
                 if timeline_type == ATTACHMENT_SEQUENCE {
                     // Sequence playback is not modelled by the IR. The frames are
                     // a fixed shape, so they can be skipped without losing sync.
@@ -1250,8 +1275,8 @@ fn read_deform_timelines(
                             break;
                         }
                         let time2 = r.f32()?;
-                        let run2 = read_deform_values(r)?;
                         let raw = read_curve(r, 1)?;
+                        let run2 = read_deform_values(r)?;
                         // Deform curves ease a whole vertex set, so the span is
                         // 0..1 by convention rather than a value difference.
                         keys.push(DeformKey {
@@ -1370,8 +1395,7 @@ fn read_event_timeline(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
 /// which move everything after them. Refusing is better than reading 4.2 with a
 /// 4.0/4.1 layout (spec §4.9).
 pub fn check_minor(detection: &SpineDetection) -> Result<(), DecodeError> {
-    let minor = detection.raw_version.split('.').nth(1).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
-    if minor >= 2 {
+    if detection.version.minor >= 2 {
         return Err(DecodeError::unsupported_version(
             ModelKind::Spine,
             detection.raw_version.clone(),
@@ -1404,7 +1428,7 @@ mod tests {
         STRINGS.iter().position(|s| *s == name)
     }
 
-    /// Writes a 4.x skeleton: one bone, one slot, one region attachment, and
+    /// Writes a 4.1 skeleton: one bone, one slot, one region attachment, and
     /// whatever animation body the caller appends.
     ///
     /// Laid out by hand against the layout documented at the top of this
@@ -1415,15 +1439,21 @@ mod tests {
 
     /// [`fixture`] declaring `events` events, all named `body`.
     fn fixture_with_events(events: u32, animation: impl Fn(&mut SkelWriter)) -> Vec<u8> {
-        fixture_sized(events, 0, 1, animation)
+        fixture_sized(1, events, 0, 1, animation)
     }
 
-    fn fixture_sized(events: u32, extra_slots: u32, animations: u32, animation: impl Fn(&mut SkelWriter)) -> Vec<u8> {
+    fn fixture_sized(
+        minor: u16,
+        events: u32,
+        extra_slots: u32,
+        animations: u32,
+        animation: impl Fn(&mut SkelWriter),
+    ) -> Vec<u8> {
         let mut w = SkelWriter::new();
 
         // Header: an integer hash, then version, origin, size, and no editor data.
         w.u64(0x0123_4567_89ab_cdef);
-        w.string(Some("4.1.23"));
+        w.string(Some(version_of(minor)));
         w.f32(0.0).f32(0.0).f32(100.0).f32(200.0);
         w.bool(false);
 
@@ -1472,7 +1502,9 @@ mod tests {
         w.f32(1.0).f32(1.0); // scale
         w.f32(64.0).f32(64.0); // size
         w.u32(0xFFFF_FFFF); // colour
-        w.bool(false); // no sequence
+        if minor >= 1 {
+            w.bool(false); // no sequence
+        }
 
         w.varint(0); // no named skins
         w.varint(events);
@@ -1483,10 +1515,19 @@ mod tests {
         w.varint(animations);
         for _ in 0..animations {
             w.string(Some("idle"));
+            w.varint(0); // timeline count, a hint
             animation(&mut w);
         }
 
         w.out
+    }
+
+    fn version_of(minor: u16) -> &'static str {
+        if minor == 0 {
+            "4.0.64"
+        } else {
+            "4.1.23"
+        }
     }
 
     /// An animation body with nothing in it.
@@ -1497,8 +1538,12 @@ mod tests {
     }
 
     fn decode_fixture(bytes: &[u8]) -> Result<(SpineIr, LoadReport), DecodeError> {
+        decode_minor(bytes, 1)
+    }
+
+    fn decode_minor(bytes: &[u8], minor: u16) -> Result<(SpineIr, LoadReport), DecodeError> {
         let mut report = LoadReport::new();
-        let ir = decode(bytes, &detection("4.1.23", 1), Atlas::default(), &mut report)?;
+        let ir = decode(bytes, &detection(version_of(minor), minor), Atlas::default(), &mut report)?;
         Ok((ir, report))
     }
 
@@ -1514,7 +1559,7 @@ mod tests {
     fn draw_order_keys_past_the_limit_are_refused_across_animations() {
         // 4,096 slots and two animations of `keys` keys, each moving one slot.
         let decode_keys = |keys: u32| {
-            decode_fixture(&fixture_sized(0, 4095, 2, |w| {
+            decode_fixture(&fixture_sized(1, 0, 4095, 2, |w| {
                 for _ in 0..6 {
                     w.varint(0);
                 }
@@ -1532,9 +1577,16 @@ mod tests {
 
     #[test]
     fn a_minimal_skeleton_round_trips() {
-        let (ir, _) = decode_fixture(&fixture(empty_animation)).expect("should decode");
+        for minor in [0, 1] {
+            check_minimal_skeleton(minor);
+        }
+    }
 
-        assert_eq!(ir.metadata.source_version, "4.1.23");
+    fn check_minimal_skeleton(minor: u16) {
+        let bytes = fixture_sized(minor, 0, 0, 1, empty_animation);
+        let (ir, _) = decode_minor(&bytes, minor).expect("should decode");
+
+        assert_eq!(ir.metadata.source_version, version_of(minor));
         assert_eq!(ir.metadata.hash.as_deref(), Some("123456789abcdef"));
         assert_eq!(ir.metadata.size, Vec2::new(100.0, 200.0));
 
@@ -1790,15 +1842,19 @@ mod tests {
         assert!(check_minor(&detection("4.1.23", 1)).is_ok());
         let err = check_minor(&detection("4.2.07", 2)).unwrap_err();
         assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{err}");
+        // A suffix straight after the minor number must not hide it.
+        let mut beta = detection("4.2-beta", 0);
+        beta.version = SpineVersion::parse(&beta.raw_version).unwrap();
+        assert!(check_minor(&beta).is_err());
     }
 
     /// A skeleton whose default skin is empty (slot count 0) and which has two
     /// named skins, `a` and `b`, each with a mesh named `m` on the same slot,
     /// plus one deform timeline aimed at `file_skin`.
-    fn empty_default_skin_fixture(file_skin: u32) -> Vec<u8> {
+    fn empty_default_skin_fixture(minor: u16, file_skin: u32) -> Vec<u8> {
         let names = ["m", "a", "b"];
         let mut w = SkelWriter::new();
-        w.u64(0x0123_4567_89ab_cdef).string(Some("4.1.23"));
+        w.u64(0x0123_4567_89ab_cdef).string(Some(version_of(minor)));
         w.f32(0.0).f32(0.0).f32(100.0).f32(100.0).bool(false);
         w.varint(names.len() as u32);
         for n in names {
@@ -1810,24 +1866,40 @@ mod tests {
         w.varint(0).bool(false);
         w.varint(1); // one slot
         w.string(Some("body")).varint(0).u32(0xFFFF_FFFF).u32(0xFFFF_FFFF).string_ref(None).varint(0);
-        w.varint(0).varint(0).varint(0); // no constraints
+        w.varint(1).string(Some("ik")).varint(0).bool(false).varint(1).varint(0).varint(0);
+        w.f32(1.0).f32(0.0).u8(1).bool(false).bool(false).bool(false);
+        w.varint(0); // no transform constraints
+        w.varint(1).string(Some("path")).varint(1).bool(false).varint(1).varint(0).varint(0);
+        w.varint(0).varint(0).varint(0).f32(0.0).f32(0.0).f32(0.0).f32(1.0).f32(1.0).f32(1.0);
         w.varint(0); // default skin: no slots, i.e. no default skin
         w.varint(2); // named skins
         for name in [1usize, 2] {
-            w.string_ref(Some(name)).varint(0).varint(0).varint(0).varint(0);
+            w.string_ref(Some(name)).varint(0); // no bones
+            if name == 1 {
+                w.varint(1).varint(0).varint(0).varint(2).varint(0).varint(0); // one ik, no transform, two path
+            } else {
+                w.varint(0).varint(0).varint(0);
+            }
             w.varint(1).varint(0).varint(1); // one slot, slot 0, one entry
             w.string_ref(Some(0)).string_ref(Some(0)).u8(TYPE_MESH); // placeholder, name
             w.string_ref(Some(0)).u32(0xFFFF_FFFF);
             w.varint(3).floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
             w.varint(3).u16(0).u16(1).u16(2);
             w.bool(false).floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
-            w.varint(3).bool(false); // hull length, no sequence
+            w.varint(3); // hull length
+            if minor >= 1 {
+                w.bool(false); // no sequence
+            }
         }
         w.varint(0); // events
         w.varint(1).string(Some("idle"));
+        w.varint(1); // timeline count
         w.varint(0).varint(0).varint(0).varint(0).varint(0); // slot..path timelines
         w.varint(1).varint(file_skin).varint(1).varint(0).varint(1); // deform: skin, slot 0, one attachment
-        w.string_ref(Some(0)).u8(ATTACHMENT_DEFORM);
+        w.string_ref(Some(0));
+        if minor >= 1 {
+            w.u8(ATTACHMENT_DEFORM);
+        }
         w.varint(1).varint(0); // one frame, no beziers
         w.f32(0.0).varint(2).varint(0).f32(1.0).f32(2.0);
         w.varint(0).varint(0); // draw order, events
@@ -1836,8 +1908,10 @@ mod tests {
 
     #[test]
     fn deform_skin_indices_skip_an_absent_default_skin() {
-        for (file_skin, ir_skin) in [(0, SkinId(1)), (1, SkinId(2))] {
-            let (ir, _) = decode_fixture(&empty_default_skin_fixture(file_skin)).expect("should decode");
+        for (minor, file_skin, ir_skin) in [(0, 0, SkinId(1)), (0, 1, SkinId(2)), (1, 0, SkinId(1)), (1, 1, SkinId(2))]
+        {
+            let bytes = empty_default_skin_fixture(minor, file_skin);
+            let (ir, _) = decode_minor(&bytes, minor).expect("should decode");
             let expected = ir.resolve_attachment(ir_skin, SlotId(0), "m").expect("mesh should be bound");
             match ir.animations[0].timelines.as_slice() {
                 [Timeline::Deform { skin, attachment, .. }] => {
@@ -1850,7 +1924,7 @@ mod tests {
 
     #[test]
     fn a_deform_skin_index_counts_only_the_files_own_skins() {
-        let err = decode_fixture(&empty_default_skin_fixture(2)).unwrap_err();
+        let err = decode_fixture(&empty_default_skin_fixture(1, 2)).unwrap_err();
         assert!(matches!(err, DecodeError::Corrupt { .. }), "{err}");
         assert!(err.to_string().contains("skin index 2 out of range (2 available)"), "{err}");
     }
@@ -1876,6 +1950,214 @@ mod tests {
     }
 
     #[test]
+    fn skin_scoped_constraint_lists_are_reported_once_per_skin() {
+        let (_, report) = decode_fixture(&empty_default_skin_fixture(1, 0)).expect("should decode");
+        let got: Vec<_> = report
+            .warnings()
+            .iter()
+            .filter_map(|w| match w {
+                Degradation::UnsupportedConstraint { name, kind } => Some((name.as_str(), kind.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, [("a", "skin-scoped ik"), ("a", "skin-scoped path")]);
+    }
+
+    #[test]
+    fn a_skin_constraint_index_past_its_list_is_corrupt() {
+        let mut bytes = empty_default_skin_fixture(1, 0);
+        // Skin "a": no bones, then one ik index 0, no transform, two path indices.
+        let lists = [0u8, 1, 0, 0, 2, 0, 0];
+        let at = bytes.windows(lists.len()).position(|w| w == lists).expect("skin lists");
+        bytes[at + 2] = 1; // there is one ik constraint
+        let err = decode_fixture(&bytes).unwrap_err().to_string();
+        assert!(err.contains("skin constraint index 1 out of range (1 available)"), "{err}");
+    }
+
+    /// A 4.0.64 or 4.1.23 skeleton written out byte by byte, independently of [`SkelWriter`]: one
+    /// bone, one slot, a mesh, a linked mesh of it, editor data, and one animation that deforms the
+    /// mesh. 4.1 adds a region with a sequence, a mesh sequence and a sequence timeline.
+    #[rustfmt::skip]
+    fn hand_written(minor: u16) -> Vec<u8> {
+        let v41 = minor >= 1;
+        let mut b = vec![
+            0, 0, 0, 0, 0, 0, 0, 1,                         // hash
+        ];
+        b.extend(if v41 { [7, b'4', b'.', b'1', b'.', b'2', b'3'] } else { [7, b'4', b'.', b'0', b'.', b'6', b'4'] });
+        b.extend([
+            0, 0, 0, 0,  0, 0, 0, 0,                        // x, y
+            0x42, 0xC8, 0, 0,  0x42, 0xC8, 0, 0,            // width, height
+            1,                                              // has editor data
+            0x41, 0xF0, 0, 0,                               // fps
+            3, b'i', b'/',                                  // images path
+            3, b'a', b'/',                                  // audio path
+            3,  2, b'm',  2, b'l',  2, b'r',                // string table: "m", "l", "r"
+            1,                                              // bone count
+            5, b'r', b'o', b'o', b't',                      // name (the root has no parent)
+            0, 0, 0, 0,                                     // rotation
+            0, 0, 0, 0,  0, 0, 0, 0,                        // x, y
+            0x3F, 0x80, 0, 0,  0x3F, 0x80, 0, 0,            // scale x, y
+            0, 0, 0, 0,  0, 0, 0, 0,                        // shear x, y
+            0, 0, 0, 0,                                     // length
+            0,                                              // inherit: normal
+            0,                                              // skin required
+            0x11, 0x22, 0x33, 0xFF,                         // editor colour
+            1,                                              // slot count
+            2, b's',                                        // name
+            0,                                              // bone
+            0xFF, 0xFF, 0xFF, 0xFF,                         // colour
+            0xFF, 0xFF, 0xFF, 0xFF,                         // no dark colour
+            1,                                              // attachment "m"
+            0,                                              // blend: normal
+            0, 0, 0,                                        // ik, transform, path
+            1,                                              // default skin slot count
+            0,  if v41 { 3 } else { 2 },                    // slot index, attachment count
+
+            1,  0,                                          // placeholder "m", name as placeholder
+            2,                                              // type: mesh
+            0,                                              // path as name
+            0xFF, 0xFF, 0xFF, 0xFF,                         // colour
+            3,                                              // vertex count
+            0, 0, 0, 0,  0, 0, 0, 0,                        // uv 0
+            0x3F, 0x80, 0, 0,  0, 0, 0, 0,                  // uv 1
+            0, 0, 0, 0,  0x3F, 0x80, 0, 0,                  // uv 2
+            3,  0, 0,  0, 1,  0, 2,                         // triangle indices
+            0,                                              // not weighted
+            0, 0, 0, 0,  0, 0, 0, 0,                        // vertex 0
+            0x3F, 0x80, 0, 0,  0, 0, 0, 0,                  // vertex 1
+            0, 0, 0, 0,  0x3F, 0x80, 0, 0,                  // vertex 2
+            3,                                              // hull length
+        ]);
+        if v41 {
+            b.extend([
+                1,                                          // has a sequence
+                4,  1,  2,  0,                              // count, start, digits, setup index
+            ]);
+        }
+        b.extend([
+            2,  0, 1,  0, 2,                                // edges
+            0x41, 0x20, 0, 0,  0x41, 0xA0, 0, 0,            // width, height
+
+            2,  0,                                          // placeholder "l", name as placeholder
+            3,                                              // type: linked mesh
+            0,                                              // path as name
+            0xFF, 0xFF, 0xFF, 0xFF,                         // colour
+            0,                                              // parent's skin: default
+            1,                                              // parent "m"
+            1,                                              // inherit timelines
+        ]);
+        if v41 {
+            b.extend([0]);                                  // no sequence
+        }
+        b.extend([
+            0x40, 0xA0, 0, 0,  0x40, 0xC0, 0, 0,            // width, height
+        ]);
+        if v41 {
+            b.extend([
+                3,  0,                                      // placeholder "r", name as placeholder
+                0,                                          // type: region
+                0,                                          // path as name
+                0, 0, 0, 0,                                 // rotation
+                0, 0, 0, 0,  0, 0, 0, 0,                    // x, y
+                0x3F, 0x80, 0, 0,  0x3F, 0x80, 0, 0,        // scale x, y
+                0x41, 0, 0, 0,  0x41, 0, 0, 0,              // width, height
+                0xFF, 0xFF, 0xFF, 0xFF,                     // colour
+                1,                                          // has a sequence
+                5,  0,  3,  1,                              // count, start, digits, setup index
+            ]);
+        }
+        b.extend([
+            0,                                              // named skins
+            0,                                              // events
+            1,                                              // animation count
+            5, b'i', b'd', b'l', b'e',                      // name
+            if v41 { 2 } else { 1 },                        // timeline count
+            0, 0, 0, 0, 0,                                  // slot, bone, ik, transform, path
+            1,  0,                                          // attachment skins, skin index
+            1,  0,                                          // slots, slot index
+        ]);
+        if v41 {
+            b.extend([
+                2,                                          // timelines
+                1,  1,                                      // attachment "m", type: sequence
+                1,                                          // frames
+                0, 0, 0, 0,                                 // time 0
+                0, 0, 0, 0x11,                              // mode and index
+                0x3D, 0xCC, 0xCC, 0xCD,                     // delay
+                1,  0,                                      // attachment "m", type: deform
+            ]);
+        } else {
+            b.extend([
+                1,                                          // timelines
+                1,                                          // attachment "m"
+            ]);
+        }
+        b.extend([
+            2,  1,                                          // frames, beziers
+            0, 0, 0, 0,                                     // time 0
+            2,  2,                                          // 2 values from 2
+            0x3F, 0x80, 0, 0,  0x40, 0, 0, 0,               // 1, 2
+            0x3F, 0x80, 0, 0,                               // time 1
+            2,                                              // curve: Bezier
+            0x3E, 0x80, 0, 0,  0x3F, 0, 0, 0,               // cx1, cy1
+            0x3F, 0x40, 0, 0,  0x3F, 0x80, 0, 0,            // cx2, cy2
+            2,  4,                                          // 2 values from 4
+            0x40, 0x40, 0, 0,  0x40, 0x80, 0, 0,            // 3, 4
+            0,                                              // draw order frames
+            0,                                              // event frames
+        ]);
+        b
+    }
+
+    #[test]
+    fn hand_written_40_and_41_skeletons_decode() {
+        for minor in [0, 1] {
+            let v41 = minor >= 1;
+            let mut report = LoadReport::new();
+            let (ir, _) =
+                crate::decode_skeleton(&hand_written(minor), Atlas::default(), &mut report).expect("should decode");
+
+            assert_eq!(ir.metadata.fps, Some(30.0));
+            assert_eq!(ir.metadata.images_path.as_deref(), Some("i/"));
+            assert_eq!(ir.metadata.audio_path.as_deref(), Some("a/"));
+
+            let sequence = |s: &Option<Sequence>| s.as_ref().map(|s| (s.count, s.start, s.digits, s.setup_index));
+            let named = |name: &str| &ir.attachments.iter().find(|a| a.name == name).expect("attachment").kind;
+            assert_eq!(ir.attachments.len(), if v41 { 3 } else { 2 });
+
+            let AttachmentKind::Mesh(mesh) = named("m") else { panic!("expected a mesh") };
+            assert_eq!(mesh.triangles, [0, 1, 2]);
+            assert_eq!(mesh.hull_length, 3);
+            assert_eq!(mesh.edges, [1, 2]);
+            assert_eq!(mesh.size, Vec2::new(10.0, 20.0));
+            assert_eq!(sequence(&mesh.sequence), v41.then_some((4, 1, 2, 0)));
+
+            let AttachmentKind::Mesh(linked) = named("l") else { panic!("expected a linked mesh") };
+            let link = linked.linked_to.as_ref().expect("linked");
+            assert_eq!((link.parent.as_str(), link.inherit_timelines), ("m", true));
+            assert_eq!(linked.size, Vec2::new(5.0, 6.0));
+            assert!(linked.sequence.is_none());
+
+            if v41 {
+                let AttachmentKind::Region(region) = named("r") else { panic!("expected a region") };
+                assert_eq!(sequence(&region.sequence), Some((5, 0, 3, 1)));
+            }
+
+            let [Timeline::Deform { keys, .. }] = ir.animations[0].timelines.as_slice() else {
+                panic!("expected one deform timeline, got {:?}", ir.animations[0].timelines);
+            };
+            assert_eq!(keys.iter().map(|k| k.time).collect::<Vec<_>>(), [0.0, 1.0]);
+            assert_eq!((keys[0].offset, keys[0].values.as_slice()), (2, [1.0, 2.0].as_slice()));
+            assert_eq!((keys[1].offset, keys[1].values.as_slice()), (4, [3.0, 4.0].as_slice()));
+            match keys[0].interp {
+                Interpolation::Bezier(c) => assert_eq!((c.cx1, c.cy1, c.cx2, c.cy2), (0.25, 0.5, 0.75, 1.0)),
+                other => panic!("expected a Bezier, got {other:?}"),
+            }
+            assert_eq!(report.to_string().contains("attachment sequence"), v41, "{report}");
+        }
+    }
+
+    #[test]
     fn corruption_sweep_v4_binary_never_panics() {
         let rotate = fixture(|w| {
             w.varint(0).varint(1).varint(0).varint(1);
@@ -1891,7 +2173,10 @@ mod tests {
             ("empty animation", fixture(empty_animation)),
             ("rotate animation", rotate),
             // Two meshes in named skins and a deform timeline.
-            ("meshes and deform", empty_default_skin_fixture(1)),
+            ("meshes and deform", empty_default_skin_fixture(1, 1)),
+            ("4.0 meshes and deform", empty_default_skin_fixture(0, 1)),
+            ("hand-written 4.0", hand_written(0)),
+            ("hand-written 4.1", hand_written(1)),
         ];
         for (name, bytes) in variants {
             let mut report = LoadReport::new();
