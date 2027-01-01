@@ -802,6 +802,71 @@ mod tests {
         drawn(m)
     }
 
+    /// A deform timeline on the attachment "a" that moves the first vertex to (3, 4).
+    fn deform_keys() -> Timeline {
+        let key = |time| a2d_core::ir::spine::DeformKey {
+            time,
+            offset: 0,
+            values: vec![3.0, 4.0],
+            interp: Interpolation::Linear,
+        };
+        Timeline::Deform {
+            slot: SlotId(0),
+            skin: a2d_core::ir::spine::DEFAULT_SKIN,
+            attachment: AttachmentId(0),
+            keys: vec![key(0.0), key(1.0)],
+        }
+    }
+
+    #[test]
+    fn a_crossfade_keeps_a_deform_that_both_meshes_follow() {
+        let mut ir = sequence_ir();
+        // A second mesh that follows "a", and the one that does not.
+        let second = ir.attachments[3].clone();
+        ir.attachments.push(Attachment { name: "lent2".into(), ..second });
+        ir.skins[0].entries.push(SkinEntry { slot: SlotId(0), name: "lent2".into(), attachment: AttachmentId(5) });
+        ir.rebuild_derived();
+        for name in ["lent", "lent2", "own"] {
+            let timelines = vec![switch(&[(0.0, name), (1.0, name)]), deform_keys()];
+            ir.animations.push(Animation { duration: 1.0, timelines, ..Animation::new(name) });
+        }
+        let mut m = GenericSpineModel::load(Arc::new(ir), "T");
+        let mix = PlayOptions { mix_duration: Duration::from_secs(1), ..PlayOptions::looping() };
+        for (to, x) in [("lent2", 3.0), ("own", 0.0)] {
+            m.play_animation("lent", PlayOptions::looping()).unwrap();
+            m.update(Duration::from_millis(100)).unwrap();
+            m.play_animation(to, mix.clone()).unwrap();
+            m.update(Duration::from_millis(100)).unwrap();
+            let mut list = RenderList::new();
+            m.emit(&mut list);
+            let at = list.meshes()[0].vertices[0].x;
+            assert!((at - x).abs() < 1e-4, "to {to}: {at}");
+        }
+    }
+
+    #[test]
+    fn a_switch_drops_the_deform_of_a_mesh_with_other_timelines() {
+        let mut pose = SkeletonPose::new(Arc::new(sequence_ir()));
+        for (to, kept) in [("a", true), ("own", false)] {
+            pose.set_slot_attachment(SlotId(0), Some("lent"));
+            pose.slots[0].deform = vec![3.0, 4.0];
+            pose.set_slot_attachment(SlotId(0), Some(to));
+            assert_eq!(!pose.slots[0].deform.is_empty(), kept, "to {to}");
+        }
+    }
+
+    #[test]
+    fn a_deform_timeline_moves_the_linked_meshes_that_follow_it() {
+        let mut m = sequence_model(vec![vec![switch(&[(0.0, "lent"), (1.0, "own")]), deform_keys()]]);
+        for (time, first) in [(0.5, Vec2::new(3.0, 4.0)), (1.0, Vec2::ZERO)] {
+            m.pose_at("0", time).unwrap();
+            let mut list = RenderList::new();
+            m.emit(&mut list);
+            let at = list.meshes()[0].vertices[0];
+            assert!((at - first).length() < 1e-4, "at {time}: {at:?}");
+        }
+    }
+
     #[test]
     fn a_sequence_plays_from_the_time_of_its_animation() {
         use SequenceMode::{Hold, Loop};

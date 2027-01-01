@@ -46,12 +46,31 @@ pub struct SlotPose {
 }
 
 impl SlotPose {
-    fn set_attachment(&mut self, attachment: Option<AttachmentId>) {
+    fn set_attachment(&mut self, ir: &SpineIr, attachment: Option<AttachmentId>) {
         if self.attachment != attachment {
+            if !same_timelines(ir, self.attachment, attachment) {
+                self.deform.clear();
+            }
             self.attachment = attachment;
             self.sequence_index = None;
         }
     }
+}
+
+/// The attachment whose timelines `id` follows: for most its own, for a linked mesh
+/// that says so those of the mesh it is linked to.
+pub(crate) fn timelines_of(ir: &SpineIr, id: AttachmentId) -> AttachmentId {
+    match ir.attachment(id).map(|a| &a.kind) {
+        Some(AttachmentKind::Mesh(m)) => {
+            m.linked_to.as_ref().filter(|l| l.inherit_timelines).and_then(|l| l.resolved).unwrap_or(id)
+        }
+        _ => id,
+    }
+}
+
+/// Whether a deform of one attachment also fits the other.
+fn same_timelines(ir: &SpineIr, a: Option<AttachmentId>, b: Option<AttachmentId>) -> bool {
+    a == b || a.map(|id| timelines_of(ir, id)) == b.map(|id| timelines_of(ir, id))
 }
 
 /// Runtime mix values for an IK constraint, which timelines can animate.
@@ -416,7 +435,7 @@ impl SkeletonPose {
             let resolved = data.setup_attachment.as_ref().and_then(|name| {
                 SlotId::from_index(i).and_then(|slot| self.ir.resolve_attachment(self.skin, slot, name))
             });
-            self.slots[i].set_attachment(resolved);
+            self.slots[i].set_attachment(&self.ir, resolved);
         }
     }
 
@@ -425,7 +444,7 @@ impl SkeletonPose {
     pub fn set_slot_attachment(&mut self, slot: SlotId, name: Option<&str>) {
         let resolved = name.and_then(|n| self.ir.resolve_attachment(self.skin, slot, n));
         if let Some(s) = self.slots.get_mut(slot.index()) {
-            s.set_attachment(resolved);
+            s.set_attachment(&self.ir, resolved);
         }
     }
 
@@ -473,9 +492,9 @@ impl SkeletonPose {
             // A frame is discrete, and goes with its attachment.
             slot.attachment = b.attachment;
             slot.sequence_index = b.sequence_index;
-            // A deform only means something on its own attachment, so when the
-            // two sides show different ones the outgoing deform counts as zeros.
-            let same = a.attachment == b.attachment;
+            // A deform only means something on attachments with the same timelines,
+            // so when the two sides show others the outgoing deform counts as zeros.
+            let same = same_timelines(&self.ir, a.attachment, b.attachment);
             let len = if same { a.deform.len().max(b.deform.len()) } else { b.deform.len() };
             slot.deform.clear();
             slot.deform.extend((0..len).map(|v| {
