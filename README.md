@@ -289,6 +289,17 @@ cargo fmt --all
 CI はプルリクエストと `main` への push ごとに、Linux で fmt・clippy・テスト、Windows で
 clippy・テスト、macOS で描画テストとビューアの起動テストを実行します。主なターゲットは **Windows** です。
 
+### リリース
+
+| プラットフォーム | ダウンロード |
+| --- | --- |
+| Windows (x86_64) | [`animated2d-x86_64-pc-windows-msvc.zip`](https://github.com/Ign1s-Reiga/animated2d-previewer/releases/latest/download/animated2d-x86_64-pc-windows-msvc.zip) |
+| Linux (x86_64) | [`animated2d-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Ign1s-Reiga/animated2d-previewer/releases/latest/download/animated2d-x86_64-unknown-linux-gnu.tar.gz) |
+| macOS (Apple silicon) | [`animated2d-aarch64-apple-darwin.tar.gz`](https://github.com/Ign1s-Reiga/animated2d-previewer/releases/latest/download/animated2d-aarch64-apple-darwin.tar.gz) |
+
+変更点と注意は[最新のリリース](https://github.com/Ign1s-Reiga/animated2d-previewer/releases/latest)にあります。署名がないこと、チェックサムの
+確認方法、Linux で必要なパッケージは、次のナイトリービルドと同じです。
+
 ### ナイトリービルド
 
 `main` にコミットがあった日に毎晩ビルドしたバイナリを、`nightly` プレリリースとして公開して
@@ -316,7 +327,7 @@ libayatana-appindicator3 も使います（なくてもビューアは開きま�
 sudo apt install libgtk-3-0t64 libxdo3 libxkbcommon-x11-0 libayatana-appindicator3-1
 ```
 
-- **プレリリースです。** タグ付きの安定版ではなく、`main` の状態をそのまま反映します。
+- **プレリリースです。** 上のリリースとは違い、`main` の状態をそのまま反映します。
 - **署名していません。** Windows SmartScreen と macOS Gatekeeper が警告を出します。
   macOS では実行前に `xattr -d com.apple.quarantine animated2d` が必要です。
 - **公開前にフォーマット・lint・テストを通します。** ビューアの起動は公開前には確認しません。変更のたびに CI が、描画テストとともに Windows、macOS、Linux（仮想画面）で確認しています。
