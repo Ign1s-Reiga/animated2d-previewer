@@ -54,7 +54,7 @@ pub fn decode(
     })?;
 
     let mut f = Fields::new(&root, "skeleton");
-    let mut ir = SpineIr { atlas, ..Default::default() };
+    let mut ir = SpineIr { atlas, keeps_constrained: family == SpineFamily::V4, ..Default::default() };
 
     ir.metadata = read_metadata(&mut f, detection, report);
     read_bones(&mut f, &mut ir, report)?;
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn constraint_behaviour_follows_the_source_version() {
-        // (version, 4.x stretch and uniform, shortest turn)
+        // (version, 4.x stretch, uniform and bones that keep their placement, shortest turn)
         let cases = [
             ("2.1.27", false, true),
             ("3.8.99", false, true),
@@ -616,7 +616,11 @@ mod tests {
             let [one, two] = ir.ik_constraints.as_slice() else { panic!("two ik constraints") };
             assert_eq!((one.stretch_zeroes_child_y, two.stretch_zeroes_child_y), (four, four), "{version}");
             assert_eq!((one.uniform, two.uniform), (true, four), "{version}");
-            assert_eq!(ir.transform_constraints[0].shortest_turn, shortest, "{version}");
+            assert_eq!(
+                (ir.keeps_constrained, ir.transform_constraints[0].shortest_turn),
+                (four, shortest),
+                "{version}"
+            );
         }
     }
 

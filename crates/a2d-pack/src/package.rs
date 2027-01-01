@@ -634,6 +634,7 @@ mod tests {
             }],
             physics_constraints: Vec::new(),
             reference_scale: DEFAULT_REFERENCE_SCALE,
+            keeps_constrained: false,
             events: vec![EventData {
                 name: "step".into(),
                 int_value: 7,
@@ -798,11 +799,12 @@ mod tests {
         Interpolation::Bezier(a2d_core::math::Bezier::new(x, 0.25, 0.5, 0.75))
     }
 
-    /// `rich_ir` with everything that format 21 added, none of it at its
+    /// `rich_ir` with everything that formats 21 and 22 added, none of it at its
     /// default.
-    fn rich_ir_21() -> SpineIr {
+    fn rich_ir_22() -> SpineIr {
         let mut ir = rich_ir();
         ir.reference_scale = 50.0;
+        ir.keeps_constrained = true;
         ir.transform_constraints[0].shortest_turn = false;
         // Two bones, so that this format is seen to keep `uniform` on them. The
         // second constraint has the two flags the other way round.
@@ -913,6 +915,17 @@ mod tests {
     }
 
     #[test]
+    fn a_version_21_spine_model_does_not_keep_constrained_bones() {
+        // Format 22 put one flag behind everything else.
+        let ir = rich_ir_22();
+        let mut bytes = Package::from_spine(ir.clone(), "Hero").encode_model().unwrap();
+        assert_eq!(bytes.pop(), Some(1));
+        bytes[4..8].copy_from_slice(&21u32.to_le_bytes());
+        let decoded = Package::decode_model(&bytes).unwrap();
+        assert_eq!(decoded.as_spine().unwrap(), &SpineIr { keeps_constrained: false, ..ir });
+    }
+
+    #[test]
     fn an_older_package_clears_uniform_on_two_ik_bones() {
         // The version 20 fixture, with a second bone put into its one-bone
         // constraint, which has `uniform` set.
@@ -937,7 +950,7 @@ mod tests {
             Timeline::Physics { constraint: far, property: PhysicsProperty::Mix, keys: vec![] },
             Timeline::PhysicsReset { constraint: far, times: vec![] },
         ] {
-            let mut ir = rich_ir_21();
+            let mut ir = rich_ir_22();
             ir.animations[0].timelines.push(timeline);
             let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
             let err = Package::decode_model(&bytes).unwrap_err();
@@ -947,7 +960,7 @@ mod tests {
 
     #[test]
     fn a_physics_constraint_without_steps_is_rejected_on_load() {
-        let mut ir = rich_ir_21();
+        let mut ir = rich_ir_22();
         ir.physics_constraints[0].fps = 0;
         let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
         let err = Package::decode_model(&bytes).unwrap_err();
@@ -956,11 +969,13 @@ mod tests {
 
     #[test]
     fn a_rich_skeleton_round_trips_through_model_bin() {
-        let ir = rich_ir_21();
-        let package = Package::from_spine(ir.clone(), "Hero");
-        let bytes = package.encode_model().unwrap();
-        let decoded = Package::decode_model(&bytes).unwrap();
-        assert_eq!(decoded.as_spine().unwrap(), &ir);
+        for keeps_constrained in [true, false] {
+            let ir = SpineIr { keeps_constrained, ..rich_ir_22() };
+            let package = Package::from_spine(ir.clone(), "Hero");
+            let bytes = package.encode_model().unwrap();
+            let decoded = Package::decode_model(&bytes).unwrap();
+            assert_eq!(decoded.as_spine().unwrap(), &ir);
+        }
     }
 
     #[test]
@@ -973,7 +988,7 @@ mod tests {
     #[test]
     fn re_encoding_a_decoded_model_reproduces_the_same_bytes() {
         // This is the property golden tests rely on.
-        let first = Package::from_spine(rich_ir_21(), "Hero").encode_model().unwrap();
+        let first = Package::from_spine(rich_ir_22(), "Hero").encode_model().unwrap();
         let decoded = Package::decode_model(&first).unwrap();
         let PackageModel::Spine(ir) = decoded else { panic!("a Spine package must decode as one") };
         let second = Package::from_spine(ir, "Hero").encode_model().unwrap();
@@ -1000,8 +1015,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 21);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 21);
+        assert_eq!(FORMAT_VERSION, 22);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 22);
     }
 
     #[test]
@@ -1025,7 +1040,7 @@ mod tests {
 
     #[test]
     fn truncating_model_bin_anywhere_is_an_error_and_never_a_panic() {
-        let full = Package::from_spine(rich_ir_21(), "Hero").encode_model().unwrap();
+        let full = Package::from_spine(rich_ir_22(), "Hero").encode_model().unwrap();
         for cut in (0..full.len()).step_by(17) {
             let _ = Package::decode_model(&full[..cut]);
         }
@@ -1033,7 +1048,7 @@ mod tests {
 
     #[test]
     fn corrupting_single_bytes_never_panics() {
-        let full = Package::from_spine(rich_ir_21(), "Hero").encode_model().unwrap();
+        let full = Package::from_spine(rich_ir_22(), "Hero").encode_model().unwrap();
         for at in (8..full.len()).step_by(29) {
             let mut bytes = full.clone();
             bytes[at] ^= 0xff;
@@ -1083,7 +1098,7 @@ mod tests {
             ("physics bone", |ir| ir.physics_constraints[0].bone = BoneId(99)),
         ];
         for (what, corrupt) in corruptions {
-            let mut ir = rich_ir_21();
+            let mut ir = rich_ir_22();
             corrupt(&mut ir);
             let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
             let err = Package::decode_model(&bytes).expect_err(what);
@@ -1279,7 +1294,7 @@ mod tests {
 
     #[test]
     fn corruption_sweep_spine_model_bin_and_manifest_never_panic() {
-        let package = Package::from_spine(rich_ir_21(), "Hero");
+        let package = Package::from_spine(rich_ir_22(), "Hero");
         let full = package.encode_model().unwrap();
         assert!(Package::decode_model(&full).is_ok(), "baseline must decode");
         a2d_core::sweep::sweep("a2dpack spine model.bin", &full, |b| {

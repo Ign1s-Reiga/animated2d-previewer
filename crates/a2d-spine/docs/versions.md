@@ -119,6 +119,12 @@ constraints and the reference scale are stored and not yet played.
   and return. The IR states a curve in steps from one value to the next, so the decoders put a
   key in front of the second one, at the same time and about a millionth away. A package made
   before that holds such a value still; import again to get it.
+- **Constrained bones below another constraint:** up to 3.8 a bone that one constraint placed
+  goes back to its animated pose when a later constraint moves a bone above it. From 4.0 it
+  keeps its placement and moves along. Where a constraint places a list of bones in the world, 4.x
+  works out each local transform at once and 3.8 after the whole list, which shows where a child
+  is listed before its parent. `SpineIr::keeps_constrained` says which, for both (package format
+  22; an older package of a 4.x source does not keep it, import again to get it).
 - **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
   skeleton's reference scale (100 where none is stated).
 
