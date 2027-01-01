@@ -828,6 +828,11 @@ impl SkeletonPose {
         alpha: f32,
     ) {
         let (pi, ci) = (parent.index(), child.index());
+        // The solver assumes that both inherit normally. 4.2 leaves other bones
+        // alone, and earlier editors did not allow them here.
+        if [pi, ci].iter().any(|&i| self.ir.bones[i].inherit != TransformInherit::Normal) {
+            return;
+        }
         let Some(grandparent) = self.ir.bones[pi].parent else {
             // Without a grandparent the solver has no space to work in; fall
             // back to the single-bone case rather than producing garbage.
@@ -1044,6 +1049,7 @@ impl SkeletonPose {
         let reflect = if t.a * t.d - t.b * t.c > 0.0 { 1.0f32 } else { -1.0 };
         let offset_rotation = constraint.offset_rotation.to_radians() * reflect;
         let offset_shear_y = constraint.offset_shear_y.to_radians() * reflect;
+        let offset_world = t.transform_point(Vec2::new(constraint.offset_x, constraint.offset_y));
 
         let mut changed = Vec::new();
         for bone_id in &constraint.bones {
@@ -1066,11 +1072,10 @@ impl SkeletonPose {
                 modified = true;
             }
             if mix.mix_x != 0.0 || mix.mix_y != 0.0 {
-                // The offset is rotated into the basis of the target and added,
-                // where absolute mode moves towards its world position.
-                let (x, y) = (constraint.offset_x, constraint.offset_y);
-                w.tx += (t.a * x + t.b * y) * mix.mix_x;
-                w.ty += (t.c * x + t.d * y) * mix.mix_y;
+                // The same point as in absolute mode, the target's own position
+                // included, added instead of moved towards.
+                w.tx += offset_world.x * mix.mix_x;
+                w.ty += offset_world.y * mix.mix_y;
                 modified = true;
             }
             if mix.mix_scale_x != 0.0 {
@@ -1122,11 +1127,15 @@ impl SkeletonPose {
             }
             l.position.x += (t.position.x - l.position.x + constraint.offset_x) * mix.mix_x;
             l.position.y += (t.position.y - l.position.y + constraint.offset_y) * mix.mix_y;
-            if mix.mix_scale_x != 0.0 {
-                l.scale.x += (t.scale.x - l.scale.x + constraint.offset_scale_x) * mix.mix_scale_x;
+            // The reference divides the result by the old scale in 3.8, 4.1 and
+            // 4.2, so artwork made with these expects that. 4.3 does not.
+            if mix.mix_scale_x != 0.0 && l.scale.x != 0.0 {
+                let s = l.scale.x;
+                l.scale.x = (s + (t.scale.x - s + constraint.offset_scale_x) * mix.mix_scale_x) / s;
             }
-            if mix.mix_scale_y != 0.0 {
-                l.scale.y += (t.scale.y - l.scale.y + constraint.offset_scale_y) * mix.mix_scale_y;
+            if mix.mix_scale_y != 0.0 && l.scale.y != 0.0 {
+                let s = l.scale.y;
+                l.scale.y = (s + (t.scale.y - s + constraint.offset_scale_y) * mix.mix_scale_y) / s;
             }
             if mix.mix_shear_y != 0.0 {
                 let r = wrap_degrees(t.shear.y - l.shear.y + constraint.offset_shear_y);
@@ -1686,6 +1695,7 @@ mod tests {
         constrained: BoneLocal,
         mix: f32,
         mix_shear_y: f32,
+        offset_x: f32,
         child: bool,
     }
 
@@ -1698,6 +1708,7 @@ mod tests {
                 constrained: BoneLocal::default(),
                 mix: 1.0,
                 mix_shear_y: 0.0,
+                offset_x: 0.0,
                 child: false,
             }
         }
@@ -1722,7 +1733,7 @@ mod tests {
                 bones: vec![BoneId(2)],
                 target: BoneId(1),
                 offset_rotation: 0.0,
-                offset_x: 0.0,
+                offset_x: self.offset_x,
                 offset_y: 0.0,
                 offset_scale_x: 0.0,
                 offset_scale_y: 0.0,
@@ -1786,7 +1797,43 @@ mod tests {
     }
 
     #[test]
-    fn absolute_local_copies_the_local_transform_of_the_target() {
+    fn relative_world_adds_the_position_of_the_target() {
+        let mut tc = Tc::new(false, true);
+        tc.target = at(10.0, 4.0);
+        tc.constrained = at(1.0, 2.0);
+        tc.mix = 0.5;
+        let p = tc.pose().bones[2].world.translation();
+        assert_close(p.x, 6.0, "x");
+        assert_close(p.y, 4.0, "y");
+    }
+
+    #[test]
+    fn a_world_mode_offset_turns_with_the_target() {
+        // A quarter turn takes the offset (3, 0) to (0, 3), so the point is (10, 7).
+        for (relative, want) in [(true, (11.0, 9.0)), (false, (10.0, 7.0))] {
+            let mut tc = Tc::new(false, relative);
+            tc.target = BoneLocal { rotation: 90.0, ..at(10.0, 4.0) };
+            tc.constrained = at(1.0, 2.0);
+            tc.offset_x = 3.0;
+            let p = tc.pose().bones[2].world.translation();
+            assert_close(p.x, want.0, "x");
+            assert_close(p.y, want.1, "y");
+        }
+    }
+
+    #[test]
+    fn absolute_local_mixes_the_scale_before_dividing_and_leaves_zero_alone() {
+        let mut tc = Tc::new(true, false);
+        tc.target.scale = Vec2::new(3.0, 3.0);
+        tc.constrained.scale = Vec2::new(2.0, 0.0);
+        tc.mix = 0.5;
+        let scale = tc.pose().bones[2].local.scale;
+        assert_close(scale.x, 1.25, "(2 + (3 - 2) / 2) / 2");
+        assert_close(scale.y, 0.0, "zero");
+    }
+
+    #[test]
+    fn absolute_local_takes_the_local_transform_of_the_target() {
         let mut tc = Tc::new(true, false);
         tc.target =
             BoneLocal { position: Vec2::new(5.0, 7.0), rotation: 30.0, scale: Vec2::new(2.0, 3.0), shear: Vec2::ZERO };
@@ -1797,8 +1844,9 @@ mod tests {
         assert_close(l.rotation, 30.0, "rotation");
         assert_close(l.position.x, 5.0, "x");
         assert_close(l.position.y, 7.0, "y");
-        assert_close(l.scale.x, 2.0, "scale x");
-        assert_close(l.scale.y, 3.0, "scale y");
+        // The scale is divided by the one the bone had: 2 / 4 and 3 / 5.
+        assert_close(l.scale.x, 0.5, "scale x");
+        assert_close(l.scale.y, 0.6, "scale y");
         // The world transform must have been rebuilt from the new local one.
         assert_close(pose.bones[2].world.translation().x, 5.0, "world x");
     }
@@ -2037,6 +2085,18 @@ mod tests {
         });
         ir.rebuild_derived();
         SkeletonPose::new(Arc::new(ir))
+    }
+
+    #[test]
+    fn two_bone_ik_leaves_bones_alone_that_do_not_inherit_normally() {
+        let target = Vec2::new(100.0, 100.0);
+        for odd in [1, 2] {
+            let mut ir = SpineIr::clone(two_bone_ik(target, true).ir());
+            ir.bones[odd].inherit = TransformInherit::NoScale;
+            let tip = end_effector(&SkeletonPose::new(Arc::new(ir)));
+            assert_close(tip.x, 200.0, "x");
+            assert_close(tip.y, 0.0, "y");
+        }
     }
 
     /// World position of the chain's end effector.
