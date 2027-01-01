@@ -38,11 +38,12 @@ impl Shown {
         Shown { width, height, squares }
     }
 
-    /// Whether the page shows anything at `uv`. Off the page it counts as if it did.
-    // shortcut: a page that is not repeated is drawn there with its edge, which is
-    // mostly transparent; look at how it wraps if meshes reach far beyond one.
+    /// Whether the page shows anything at `uv`. Off the page its edge is drawn, and the
+    /// conversion below stops there.
+    // shortcut: a page that repeats is taken for one that does not; look at how it
+    // wraps if a model with such pages turns up.
     fn at(&self, uv: Vec2) -> bool {
-        if !(0.0..=1.0).contains(&uv.x) || !(0.0..=1.0).contains(&uv.y) {
+        if !uv.is_finite() {
             return true;
         }
         let square = |at: f32, size: usize| ((at * size as f32) as usize).min(size.saturating_sub(1)) / SQUARE;
@@ -201,15 +202,15 @@ mod tests {
     }
 
     #[test]
-    fn a_page_is_read_up_to_its_edges_and_never_beyond() {
+    fn a_page_is_read_up_to_its_edges_which_go_on_beyond() {
         // Not a multiple of the squares: the last ones are smaller.
         let corner = dot(9, 5, (8, 4), 255);
         assert!(corner.at(Vec2::new(1.0, 1.0)) && corner.at(Vec2::new(0.95, 0.9)));
         assert!(!corner.at(Vec2::ZERO) && !corner.at(Vec2::new(0.5, 1.0)) && !corner.at(Vec2::new(1.0, 0.5)));
         assert!(!dot(9, 5, (8, 0), 255).at(Vec2::new(0.0, 1.0)), "the end of a row is not the start of the next");
-        for outside in [Vec2::new(1.5, 0.5), Vec2::new(0.5, -0.1), Vec2::new(f32::NAN, 0.5)] {
-            assert!(corner.at(outside), "{outside:?}");
-        }
+        assert!(corner.at(Vec2::new(1.5, 1.2)) && corner.at(Vec2::new(0.95, 7.0)));
+        assert!(!corner.at(Vec2::new(1.5, 0.5)) && !corner.at(Vec2::new(-0.1, 1.0)));
+        assert!(corner.at(Vec2::new(f32::NAN, 0.5)), "no place to look at");
     }
 
     #[test]
