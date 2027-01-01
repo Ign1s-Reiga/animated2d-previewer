@@ -1,4 +1,4 @@
-//! Spine 3.x binary skeleton decoder.
+//! Spine 3.8 binary skeleton decoder.
 //!
 //! Layout notes that are easy to get wrong, recorded here because the file
 //! format is undocumented and this is the only place that knowledge may live:
@@ -13,6 +13,8 @@
 //!   load time; this decoder does not, because the IR keeps offsets and the
 //!   runtime adds the setup pose during evaluation.
 //! * Version `3.8.75` was a broken export that the official runtimes refuse.
+//! * Before 3.8 there is no string table, and the header, bones, constraints,
+//!   skins and timelines lack fields. Those files are refused.
 
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{
@@ -38,7 +40,7 @@ const CURVE_LINEAR: u8 = 0;
 const CURVE_STEPPED: u8 = 1;
 const CURVE_BEZIER: u8 = 2;
 
-/// Decodes a Spine 3.x binary skeleton.
+/// Decodes a Spine 3.8 binary skeleton.
 pub fn decode(
     bytes: &[u8],
     detection: &SpineDetection,
@@ -50,6 +52,14 @@ pub fn decode(
             ModelKind::Spine,
             "3.8.75",
             "this exporter build produced skeletons the official runtimes also refuse; re-export from 3.8.76+",
+        ));
+    }
+
+    if detection.version.minor < 8 {
+        return Err(DecodeError::unsupported_version(
+            ModelKind::Spine,
+            detection.raw_version.clone(),
+            "binary skeletons from before 3.8 have another layout; export as JSON, or as binary with 3.8.76 to 4.2",
         ));
     }
 
@@ -69,6 +79,7 @@ pub fn decode(
     ir.check_handles()?;
     ir.rebuild_derived();
     read_animations(&mut r, &ctx, &mut ir, report)?;
+    super::check_end(&r, "3.8")?;
 
     crate::normalize::finish(&mut ir, report)?;
     Ok(ir)

@@ -52,6 +52,22 @@ impl StringTable {
     }
 }
 
+/// A layout that drifted mid-file usually still parses to *something*; it almost
+/// never lands exactly on the last byte. This is the cheapest check that the whole
+/// reading was self-consistent.
+fn check_end(r: &BinaryReader<'_>, layout: &str) -> Result<(), DecodeError> {
+    if r.is_eof() {
+        return Ok(());
+    }
+    Err(DecodeError::corrupt_at(
+        format!(
+            "{} bytes remain after the last animation; the {layout} layout read here does not match this file, or it has extra bytes at its end",
+            r.remaining()
+        ),
+        r.position() as u64,
+    ))
+}
+
 /// Decodes a binary skeleton using the decoder for its version family.
 pub fn decode(
     bytes: &[u8],
@@ -883,6 +899,30 @@ pub(crate) mod tests {
         let err = decode(&bytes, &detection, Atlas::default(), &mut report).unwrap_err();
         assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{err}");
         assert!(err.to_string().contains("3.8.76"), "{err}");
+    }
+
+    #[test]
+    fn binaries_from_before_3_8_are_refused_by_their_version() {
+        for version in ["3.7.94", "3.6.53"] {
+            let mut w = SkelWriter::new();
+            // Up to their bones: a size and no editor data.
+            w.string(Some("h")).string(Some(version)).f32(10.0).f32(20.0).bool(false);
+            let mut bytes = w.finish();
+            bytes.extend_from_slice(&[0; 32]);
+            let detection = crate::detect::detect(&bytes).unwrap();
+            let err = decode(&bytes, &detection, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+            assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{err}");
+            assert!(err.to_string().contains(version) && err.to_string().contains("JSON"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_last_animation_are_an_error() {
+        let mut bytes = fixture(true);
+        bytes.push(0);
+        let detection = crate::detect::detect(&bytes).unwrap();
+        let err = decode(&bytes, &detection, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+        assert!(err.to_string().contains("bytes remain"), "{err}");
     }
 
     #[test]
