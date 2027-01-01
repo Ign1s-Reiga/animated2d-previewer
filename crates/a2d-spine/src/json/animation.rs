@@ -75,7 +75,8 @@ fn read_animation(
     if let Some(tc) = f.get("transform") {
         read_transform_timelines(tc, &context, ir, family, &mut anim, report);
     }
-    if let Some(path) = f.get("path") {
+    // 3.6 and 3.7 write `paths`.
+    if let Some(path) = f.get("path").or_else(|| f.get("paths")) {
         read_path_timelines(path, &context, ir, family, &mut anim, report);
     }
     // Spine 4.1 moved deform timelines into `attachments`, as one object of

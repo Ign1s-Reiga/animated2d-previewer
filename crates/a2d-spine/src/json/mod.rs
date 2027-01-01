@@ -549,6 +549,7 @@ fn read_events(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) {
 mod tests {
     use super::*;
     use crate::detect;
+    use a2d_core::ir::spine::Timeline;
     use a2d_core::ir::spine::DEFAULT_SKIN;
 
     fn skeleton(body: &str) -> Vec<u8> {
@@ -823,7 +824,6 @@ mod tests {
 
     #[test]
     fn values_that_4_x_leaves_out_follow_the_x_mix_or_are_zero() {
-        use a2d_core::ir::spine::Timeline;
         let bytes = skeleton(
             r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
                "slots":[{"name":"s","bone":"root"}],
@@ -862,7 +862,6 @@ mod tests {
 
     #[test]
     fn a_3_x_path_mix_covers_both_axes() {
-        use a2d_core::ir::spine::Timeline;
         let bytes = skeleton(
             r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
                "slots":[{"name":"s","bone":"root"}],
@@ -893,6 +892,26 @@ mod tests {
             ir.path_constraints.iter().map(|c| c.order).collect(),
         ];
         assert_eq!(orders, [[3, 0], [4, 0], [5, 0]]);
+    }
+
+    #[test]
+    fn path_timelines_are_read_under_both_of_their_names() {
+        for key in ["path", "paths"] {
+            let body = r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
+                "slots":[{"name":"s","bone":"root"}],
+                "path":[{"name":"pc","bones":["a"],"target":"s"}],
+                "animations":{"idle":{"KEY":{"pc":{
+                  "position":[{"position":2}],"spacing":[{"spacing":3}],"mix":[{"rotateMix":0.5,"translateMix":0.25}]}}}}"#;
+            let (ir, report) = decode_str(&skeleton(&body.replace("KEY", key)));
+            let [Timeline::PathPosition { keys: position, .. }, Timeline::PathSpacing { keys: spacing, .. }, Timeline::PathMix { keys: mix, .. }] =
+                ir.animations[0].timelines.as_slice()
+            else {
+                panic!("{key}: {:?}", ir.animations[0].timelines);
+            };
+            assert_eq!((position[0].value, spacing[0].value), (2.0, 3.0), "{key}");
+            assert_eq!((mix[0].mix_rotate, mix[0].mix_x, mix[0].mix_y), (0.5, 0.25, 0.25), "{key}");
+            assert!(report.is_empty(), "{report}");
+        }
     }
 
     #[test]
