@@ -14,9 +14,10 @@ use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
 use a2d_core::ir::spine::{
     Attachment, AttachmentKind, Bone, BoneLocal, IkConstraint, PathConstraint, PathPositionMode, PathRotateMode,
-    PathSpacingMode, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, TransformConstraint, TransformInherit,
+    PathSpacingMode, PhysicsConstraint, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, TransformConstraint,
+    TransformInherit,
 };
-use a2d_core::ir::spine::{EventData, DEFAULT_SKIN};
+use a2d_core::ir::spine::{EventData, DEFAULT_REFERENCE_SCALE, DEFAULT_SKIN};
 use a2d_core::{BlendMode, DecodeError, Degradation, LoadReport, Rgb, Rgba, Vec2};
 use serde_json::Value;
 
@@ -53,15 +54,25 @@ pub fn decode(
         )
     })?;
 
+    // 4.3 moved every constraint into one `constraints` array, which would read here as none.
+    if detection.version >= SpineVersion::new(4, 3, 0) || root.get("constraints").is_some_and(Value::is_array) {
+        return Err(DecodeError::unsupported_version(
+            a2d_core::ModelKind::Spine,
+            detection.raw_version.clone(),
+            "Spine 4.3 and later are not supported; export the skeleton as 4.2",
+        ));
+    }
+
     let mut f = Fields::new(&root, "skeleton");
     let mut ir = SpineIr { atlas, keeps_constrained: family == SpineFamily::V4, ..Default::default() };
 
-    ir.metadata = read_metadata(&mut f, detection, report);
+    ir.metadata = read_metadata(&mut f, &mut ir.reference_scale, detection, report);
     read_bones(&mut f, &mut ir, report)?;
     read_slots(&mut f, &mut ir, report)?;
     read_ik(&mut f, &mut ir, family, report)?;
     read_transform(&mut f, &mut ir, detection.version, report)?;
     read_path(&mut f, &mut ir, family, report)?;
+    read_physics(&mut f, &mut ir, report)?;
     read_skins(&mut f, &mut ir, report)?;
     read_events(&mut f, &mut ir, report);
 
@@ -79,7 +90,12 @@ pub fn decode(
     Ok(ir)
 }
 
-fn read_metadata(f: &mut Fields<'_>, detection: &SpineDetection, report: &mut LoadReport) -> SkeletonMetadata {
+fn read_metadata(
+    f: &mut Fields<'_>,
+    reference_scale: &mut f32,
+    detection: &SpineDetection,
+    report: &mut LoadReport,
+) -> SkeletonMetadata {
     let Some(value) = f.get("skeleton") else {
         return SkeletonMetadata { source_version: detection.raw_version.clone(), ..Default::default() };
     };
@@ -94,6 +110,7 @@ fn read_metadata(f: &mut Fields<'_>, detection: &SpineDetection, report: &mut Lo
         images_path: s.string("images"),
         audio_path: s.string("audio"),
     };
+    *reference_scale = read_setting(&mut s, "referenceScale", DEFAULT_REFERENCE_SCALE, ABOVE_ZERO, report);
     s.finish(report);
     meta
 }
@@ -198,6 +215,8 @@ fn read_slots(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
             name,
             bone,
         };
+        // Editor-only.
+        s.mark("visible");
         s.finish(report);
 
         if SlotId::from_index(ir.slots.len()).is_none() {
@@ -416,6 +435,105 @@ fn read_path(
     Ok(())
 }
 
+/// The ranges a physics value can be used in; none of them holds NaN or an infinity.
+pub(crate) const ANY: (f32, f32) = (f32::MIN, f32::MAX);
+pub(crate) const ZERO_UP: (f32, f32) = (0.0, f32::MAX);
+pub(crate) const ABOVE_ZERO: (f32, f32) = (f32::MIN_POSITIVE, f32::MAX);
+
+/// `value` where it lies in the range, else a replacement and a report: the
+/// nearest end of the range, or `default` for a value that is not finite and for
+/// one below a range that starts above 0.
+pub(crate) fn usable(
+    value: f32,
+    (min, max): (f32, f32),
+    default: f32,
+    context: &str,
+    field: &str,
+    report: &mut LoadReport,
+) -> f32 {
+    if (min..=max).contains(&value) {
+        return value;
+    }
+    let used = if !value.is_finite() || (value < min && min > 0.0) { default } else { value.clamp(min, max) };
+    replaced(value, used, context, field, report)
+}
+
+/// Reports that `used` stands in for `value`.
+fn replaced(value: f32, used: f32, context: &str, field: &str, report: &mut LoadReport) -> f32 {
+    report.warn(Degradation::ClampedValue {
+        context: context.to_string(),
+        field: field.to_string(),
+        detail: format!("{value} cannot be used, using {used}"),
+    });
+    used
+}
+
+fn read_setting(
+    f: &mut Fields<'_>,
+    key: &'static str,
+    default: f32,
+    range: (f32, f32),
+    report: &mut LoadReport,
+) -> f32 {
+    let value = f.f32(key, default);
+    usable(value, range, default, f.context(), key, report)
+}
+
+/// Spine 4.2.
+fn read_physics(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> Result<(), DecodeError> {
+    let Some(value) = f.get("physics") else { return Ok(()) };
+    let Some(list) = value.as_array() else {
+        report.note(format!("physics: expected an array of constraints, found {}", animation::json_type(value)));
+        return Ok(());
+    };
+    for (i, value) in list.iter().enumerate() {
+        let mut c = Fields::new(value, format!("physics[{i}]"));
+        let name = c.require_str("name")?.to_string();
+        let bone_name = c.require_str("bone")?;
+        let Some(bone) = ir.bone_by_name(bone_name) else {
+            report.warn(Degradation::MissingReference { kind: "physics bone".into(), name: bone_name.into() });
+            continue;
+        };
+        let fps = c.f32("fps", 60.0);
+        // A rate that is not whole has no nearest end to go to.
+        let fps = if fps.fract() == 0.0 {
+            usable(fps, (1.0, 255.0), 60.0, c.context(), "fps", report)
+        } else {
+            replaced(fps, 60.0, c.context(), "fps", report)
+        } as u8;
+        let constraint = PhysicsConstraint {
+            order: c.u32("order", 0),
+            skin_required: c.bool("skin", false),
+            x: read_setting(&mut c, "x", 0.0, ZERO_UP, report),
+            y: read_setting(&mut c, "y", 0.0, ZERO_UP, report),
+            rotate: read_setting(&mut c, "rotate", 0.0, ZERO_UP, report),
+            scale_x: read_setting(&mut c, "scaleX", 0.0, ZERO_UP, report),
+            shear_x: read_setting(&mut c, "shearX", 0.0, ZERO_UP, report),
+            limit: read_setting(&mut c, "limit", 5000.0, ZERO_UP, report),
+            fps,
+            inertia: read_setting(&mut c, "inertia", 1.0, ANY, report),
+            strength: read_setting(&mut c, "strength", 100.0, ZERO_UP, report),
+            damping: read_setting(&mut c, "damping", 1.0, (0.0, 1.0), report),
+            mass_inverse: 1.0 / read_setting(&mut c, "mass", 1.0, ABOVE_ZERO, report),
+            wind: read_setting(&mut c, "wind", 0.0, ANY, report),
+            gravity: read_setting(&mut c, "gravity", 0.0, ANY, report),
+            mix: read_setting(&mut c, "mix", 1.0, ANY, report),
+            inertia_global: c.bool("inertiaGlobal", false),
+            strength_global: c.bool("strengthGlobal", false),
+            damping_global: c.bool("dampingGlobal", false),
+            mass_global: c.bool("massGlobal", false),
+            wind_global: c.bool("windGlobal", false),
+            gravity_global: c.bool("gravityGlobal", false),
+            mix_global: c.bool("mixGlobal", false),
+            name,
+            bone,
+        };
+        c.finish(report);
+        ir.physics_constraints.push(constraint);
+    }
+    Ok(())
+}
+
 /// Clipping attachments name their end slot; resolution needs the slot table,
 /// so the pairs are collected here and applied once every skin is read.
 type PendingClip = (AttachmentId, String);
@@ -474,14 +592,8 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
             let bones = read_bone_list(&mut m, ir, &format!("skins.{skin_name}"), report)?;
             ir.skins[skin_id.index()].bones = bones;
             // Skin-scoped constraint lists are recorded but not yet applied.
-            for key in ["ik", "transform", "path"] {
-                if m.get(match key {
-                    "ik" => "ik",
-                    "transform" => "transform",
-                    _ => "path",
-                })
-                .is_some()
-                {
+            for key in ["ik", "transform", "path", "physics"] {
+                if m.get(key).is_some() {
                     report.warn(Degradation::UnsupportedConstraint {
                         name: skin_name.clone(),
                         kind: format!("skin-scoped {key}"),
@@ -557,6 +669,7 @@ fn read_events(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) {
 mod tests {
     use super::*;
     use crate::detect;
+    use a2d_core::ir::ids::PhysicsConstraintId;
     use a2d_core::ir::spine::Timeline;
     use a2d_core::ir::spine::DEFAULT_SKIN;
 
@@ -1070,6 +1183,373 @@ mod tests {
         assert_eq!(ir.events[0].string_value, "s");
         assert_eq!(ir.events[1].int_value, 1);
         assert!(report.is_empty(), "{report}");
+    }
+
+    fn skeleton_42(body: &str) -> Vec<u8> {
+        String::from_utf8(skeleton(body)).unwrap().replace("3.8.99", "4.2.22").into_bytes()
+    }
+
+    fn one_bone_physics(constraints: &str) -> (SpineIr, LoadReport) {
+        decode_str(&skeleton_42(&format!(r#""bones":[{{"name":"root"}}],"physics":[{constraints}]"#)))
+    }
+
+    #[test]
+    fn a_physics_constraint_takes_the_defaults() {
+        let (ir, report) = one_bone_physics(r#"{"name":"p","bone":"root"}"#);
+        let expected = PhysicsConstraint {
+            name: "p".into(),
+            order: 0,
+            skin_required: false,
+            bone: BoneId(0),
+            x: 0.0,
+            y: 0.0,
+            rotate: 0.0,
+            scale_x: 0.0,
+            shear_x: 0.0,
+            limit: 5000.0,
+            fps: 60,
+            inertia: 1.0,
+            strength: 100.0,
+            damping: 1.0,
+            mass_inverse: 1.0,
+            wind: 0.0,
+            gravity: 0.0,
+            mix: 1.0,
+            inertia_global: false,
+            strength_global: false,
+            damping_global: false,
+            mass_global: false,
+            wind_global: false,
+            gravity_global: false,
+            mix_global: false,
+        };
+        assert_eq!(ir.physics_constraints, [expected]);
+        assert_eq!(ir.reference_scale, 100.0);
+        assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn every_physics_key_reaches_its_field() {
+        let bytes = String::from_utf8(skeleton_42(
+            r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
+               "physics":[{"name":"p","bone":"a","order":3,"skin":true,"x":0.1,"y":0.2,"rotate":0.3,"scaleX":0.4,
+                           "shearX":0.5,"limit":600,"fps":30,"inertia":0.6,"strength":70,"damping":0.8,"mass":4,
+                           "wind":9,"gravity":-10,"mix":0.25,"inertiaGlobal":true},
+                          {"name":"g1","bone":"a","strengthGlobal":true},{"name":"g2","bone":"a","dampingGlobal":true},
+                          {"name":"g3","bone":"a","massGlobal":true},{"name":"g4","bone":"a","windGlobal":true},
+                          {"name":"g5","bone":"a","gravityGlobal":true},{"name":"g6","bone":"a","mixGlobal":true}]"#,
+        ))
+        .unwrap()
+        .replace(r#""hash":"abc""#, r#""hash":"abc","referenceScale":250"#);
+        let (ir, report) = decode_str(bytes.as_bytes());
+        assert!(report.is_empty(), "{report}");
+        assert_eq!(ir.reference_scale, 250.0);
+        let c = &ir.physics_constraints[0];
+        assert_eq!((c.order, c.skin_required, c.bone, c.fps), (3, true, BoneId(1), 30));
+        assert_eq!((c.x, c.y, c.rotate, c.scale_x, c.shear_x, c.limit), (0.1, 0.2, 0.3, 0.4, 0.5, 600.0));
+        assert_eq!((c.inertia, c.strength, c.damping, c.mass_inverse), (0.6, 70.0, 0.8, 0.25));
+        assert_eq!((c.wind, c.gravity, c.mix), (9.0, -10.0, 0.25));
+        let globals: Vec<_> = ir
+            .physics_constraints
+            .iter()
+            .map(|c| {
+                [
+                    c.inertia_global,
+                    c.strength_global,
+                    c.damping_global,
+                    c.mass_global,
+                    c.wind_global,
+                    c.gravity_global,
+                    c.mix_global,
+                ]
+            })
+            .collect();
+        let only = |i: usize| std::array::from_fn::<bool, 7, _>(|j| i == j);
+        assert_eq!(globals, (0..7).map(only).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_unusable_physics_value_is_reported_and_replaced() {
+        for (fps, used) in [("0", 60), ("-3", 60), ("256", 255), ("300", 255), ("1.5", 60), ("300.5", 60)] {
+            let (ir, report) = one_bone_physics(&format!(r#"{{"name":"p","bone":"root","fps":{fps}}}"#));
+            assert_eq!(ir.physics_constraints[0].fps, used, "{fps}");
+            assert!(report.to_string().contains("fps"), "{fps}: {report}");
+        }
+        for fps in [1u8, 255] {
+            let (ir, report) = one_bone_physics(&format!(r#"{{"name":"p","bone":"root","fps":{fps}}}"#));
+            assert_eq!(ir.physics_constraints[0].fps, fps);
+            assert!(report.is_empty(), "{report}");
+        }
+        for (key, value) in [
+            ("mass", "0"),
+            ("mass", "-2"),
+            ("mass", "1e39"),
+            ("x", "-1"),
+            ("y", "-1"),
+            ("rotate", "-1"),
+            ("scaleX", "-1"),
+            ("shearX", "-1"),
+            ("inertia", "\"NaN\""),
+            ("wind", "1e39"),
+            ("gravity", "1e39"),
+            ("mix", "1e39"),
+        ] {
+            let (ir, report) = one_bone_physics(&format!(r#"{{"name":"p","bone":"root","{key}":{value}}}"#));
+            let (plain, _) = one_bone_physics(r#"{"name":"p","bone":"root"}"#);
+            assert_eq!(ir.physics_constraints, plain.physics_constraints, "{key} {value}");
+            assert!(report.to_string().contains(key), "{key} {value}: {report}");
+        }
+        // A finite value outside its range goes to the nearest end of it.
+        for (key, value, used) in
+            [("limit", -1.0, 0.0), ("strength", -1.0, 0.0), ("damping", -0.1, 0.0), ("damping", 2.0, 1.0)]
+        {
+            let (ir, report) = one_bone_physics(&format!(r#"{{"name":"p","bone":"root","{key}":{value}}}"#));
+            let c = &ir.physics_constraints[0];
+            let read = match key {
+                "limit" => c.limit,
+                "strength" => c.strength,
+                _ => c.damping,
+            };
+            assert_eq!(read, used, "{key} {value}");
+            let expected = format!("{value} cannot be used, using {used}");
+            assert!(report.to_string().contains(&expected), "{key} {value}: {report}");
+        }
+        let bytes = String::from_utf8(skeleton_42(r#""bones":[{"name":"root"}]"#)).unwrap();
+        let (ir, report) =
+            decode_str(bytes.replace(r#""hash":"abc""#, r#""hash":"abc","referenceScale":0"#).as_bytes());
+        assert_eq!(ir.reference_scale, 100.0);
+        assert!(report.to_string().contains("referenceScale"), "{report}");
+    }
+
+    #[test]
+    fn usable_physics_values_are_kept_without_a_report() {
+        for (key, value) in [
+            ("damping", 0.0),
+            ("strength", 0.0),
+            ("limit", 0.0),
+            ("inertia", -0.5),
+            ("mix", -0.5),
+            ("mix", 1.5),
+            ("wind", -1.0),
+            ("gravity", -1.0),
+        ] {
+            let (ir, report) = one_bone_physics(&format!(r#"{{"name":"p","bone":"root","{key}":{value}}}"#));
+            let c = &ir.physics_constraints[0];
+            let read = match key {
+                "damping" => c.damping,
+                "strength" => c.strength,
+                "limit" => c.limit,
+                "inertia" => c.inertia,
+                "mix" => c.mix,
+                "wind" => c.wind,
+                _ => c.gravity,
+            };
+            assert_eq!(read, value, "{key}");
+            assert!(report.is_empty(), "{key} {value}: {report}");
+            // `limit` has no timeline.
+            if key == "limit" {
+                continue;
+            }
+            let (ir, report) = decode_str(&skeleton_42(&format!(
+                r#""bones":[{{"name":"root"}}],"physics":[{{"name":"p","bone":"root"}}],
+                   "animations":{{"idle":{{"physics":{{"p":{{"{key}":[{{"value":{value}}}]}}}}}}}}"#
+            )));
+            let Timeline::Physics { keys, .. } = &ir.animations[0].timelines[0] else { panic!("physics") };
+            assert_eq!(keys[0].value, value, "{key}");
+            assert!(report.is_empty(), "{key} {value}: {report}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_physics_constraints_with_a_name_gets_its_timeline() {
+        let (ir, _) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root"},{"name":"p","bone":"root"}],
+               "animations":{"idle":{"physics":{"p":{"wind":[{"value":1}]}}}}"#,
+        ));
+        let Timeline::Physics { constraint, .. } = &ir.animations[0].timelines[0] else { panic!("physics") };
+        assert_eq!(*constraint, Some(PhysicsConstraintId(0)));
+    }
+
+    #[test]
+    fn a_skin_ik_list_is_reported() {
+        let (_, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"ik":[{"name":"i","bones":["root"],"target":"root","skin":true}],
+               "skins":[{"name":"a","ik":["i"]}]"#,
+        ));
+        assert!(report.to_string().contains("skin-scoped ik"), "{report}");
+    }
+
+    #[test]
+    fn a_constraints_key_that_is_no_array_does_not_refuse_the_file() {
+        let (ir, report) = decode_str(&skeleton_42(r#""bones":[{"name":"root"}],"constraints":{}"#));
+        assert_eq!(ir.bones.len(), 1);
+        assert!(report.to_string().contains("constraints"), "{report}");
+    }
+
+    #[test]
+    fn physics_data_of_the_wrong_type_is_noted() {
+        for (body, at) in [
+            (r#""physics":{}"#, "physics: expected an array"),
+            (r#""animations":{"idle":{"physics":[]}}"#, "idle.physics: expected an object"),
+            (r#""animations":{"idle":{"physics":{"":1}}}"#, "physics.: expected an object"),
+            (r#""animations":{"idle":{"physics":{"":{"wind":{}}}}}"#, "physics..wind: expected an array"),
+            (r#""animations":{"idle":{"physics":{"":{"reset":2}}}}"#, "physics..reset: expected an array"),
+        ] {
+            let (ir, report) = decode_str(&skeleton_42(&format!(r#""bones":[{{"name":"root"}}],{body}"#)));
+            assert!(report.to_string().contains(at), "{body}: {report}");
+            assert!(ir.physics_constraints.is_empty() && ir.animations.iter().all(|a| a.timelines.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_physics_constraint_on_a_missing_bone_is_reported() {
+        let (ir, report) = one_bone_physics(r#"{"name":"p","bone":"ghost"},{"name":"q","bone":"root"}"#);
+        assert_eq!(ir.physics_constraints.len(), 1);
+        assert!(report.to_string().contains("ghost"), "{report}");
+    }
+
+    #[test]
+    fn physics_constraints_are_merged_into_the_update_order() {
+        let (ir, _) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
+               "ik":[{"name":"i","bones":["a"],"target":"root","order":1}],
+               "physics":[{"name":"tie","bone":"a","order":1},{"name":"first","bone":"a"}]"#,
+        ));
+        use a2d_core::ir::spine::ConstraintKind::{Ik, Physics};
+        let order: Vec<_> = ir.constraint_order.iter().map(|s| (s.kind, s.index)).collect();
+        assert_eq!(order, [(Physics, 1), (Ik, 0), (Physics, 0)]);
+    }
+
+    #[test]
+    fn physics_timelines_are_read_with_their_curves() {
+        use a2d_core::ir::ids::PhysicsConstraintId;
+        use a2d_core::ir::spine::PhysicsProperty::*;
+        let keys = r#"[{"value":0.25,"curve":[0.25,0.25,0.75,0.75]},{"time":1,"value":0.75}]"#;
+        let body = r#""bones":[{"name":"root"}],"physics":[{"name":"other","bone":"root"},{"name":"p","bone":"root"}],
+            "animations":{"idle":{"physics":{
+              "p":{"inertia":K,"strength":K,"damping":K,"mass":K,"wind":K,"gravity":K,"mix":K,
+                   "reset":[{"time":2},{}]},
+              "":{"wind":[{"time":1}],"reset":[{"time":0.5}]}}}}"#
+            .replace('K', keys);
+        let (ir, report) = decode_str(&skeleton_42(&body));
+        assert!(report.is_empty(), "{report}");
+        assert_eq!(ir.animations[0].duration, 2.0);
+        let mut named = Vec::new();
+        for timeline in &ir.animations[0].timelines {
+            match timeline {
+                Timeline::Physics { constraint: Some(id), property, keys } => {
+                    assert_eq!(*id, PhysicsConstraintId(1));
+                    assert_eq!((keys[0].value, keys[1].value, keys[1].time), (0.25, 0.75, 1.0));
+                    let third = a2d_core::math::Bezier::new(0.25, 0.0, 0.75, 1.0);
+                    assert_eq!(keys[0].interp, a2d_core::Interpolation::Bezier(third));
+                    named.push(*property);
+                }
+                Timeline::Physics { constraint: None, property, keys } => {
+                    assert_eq!((*property, keys[0].time, keys[0].value), (Wind, 1.0, 0.0));
+                }
+                Timeline::PhysicsReset { constraint: Some(id), times } => {
+                    assert_eq!((*id, times.as_slice()), (PhysicsConstraintId(1), [0.0, 2.0].as_slice()));
+                }
+                Timeline::PhysicsReset { constraint: None, times } => assert_eq!(times, &[0.5]),
+                other => panic!("unexpected timeline {other:?}"),
+            }
+        }
+        assert_eq!(named, [Inertia, Strength, Damping, Mass, Wind, Gravity, Mix]);
+        assert_eq!(ir.animations[0].timelines.len(), 10);
+    }
+
+    #[test]
+    fn a_physics_curve_that_comes_back_gets_a_key_of_its_own() {
+        let (ir, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root"}],
+               "animations":{"idle":{"physics":{"p":{"wind":[{"value":1,"curve":[0.25,3,0.75,3]},
+                                                            {"time":1,"value":1}]}}}}"#,
+        ));
+        assert!(report.is_empty(), "{report}");
+        let Timeline::Physics { keys, .. } = &ir.animations[0].timelines[0] else { panic!("physics") };
+        assert_eq!(keys.len(), 3);
+    }
+
+    #[test]
+    fn unknown_physics_names_are_reported_and_the_rest_is_read() {
+        let (ir, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root"}],
+               "animations":{"idle":{"physics":{
+                 "ghost":{"wind":[{}]},"p":{"spin":[{}],"wind":[{}]}}}}"#,
+        ));
+        assert_eq!(ir.animations[0].timelines.len(), 1);
+        let text = report.to_string();
+        assert!(text.contains("ghost") && text.contains("`spin`"), "{text}");
+    }
+
+    #[test]
+    fn unusable_physics_keys_are_reported_and_replaced() {
+        // A key without a value is 0, which no mass can be.
+        let (ir, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root"}],
+               "animations":{"idle":{"physics":{"p":{
+                 "mass":[{}],"strength":[{"value":-1}],"damping":[{"value":2}],"inertia":[{"value":1e39}],
+                 "wind":[{"value":1e39}],"gravity":[{"value":1e39}],"mix":[{"value":1e39}]}}}}"#,
+        ));
+        let values: Vec<_> = ir.animations[0]
+            .timelines
+            .iter()
+            .map(|t| match t {
+                Timeline::Physics { keys, .. } => keys[0].value,
+                other => panic!("unexpected timeline {other:?}"),
+            })
+            .collect();
+        assert_eq!(values, [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(report.to_string().matches("cannot be used").count(), 7, "{report}");
+    }
+
+    #[test]
+    fn inherit_keys_are_read_and_an_unknown_mode_is_skipped() {
+        use TransformInherit::*;
+        let (ir, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],
+               "animations":{"idle":{"bones":{"root":{"inherit":[
+                 {"time":1,"inherit":"onlyTranslation"},{"inherit":"noScale"},{"time":2},
+                 {"time":3,"inherit":"sideways"},{"time":4,"inherit":"noRotationOrReflection"},
+                 {"time":5,"inherit":"noScaleOrReflection"}]}}}}"#,
+        ));
+        let [Timeline::BoneInherit { bone: BoneId(0), keys }] = ir.animations[0].timelines.as_slice() else {
+            panic!("{:?}", ir.animations[0].timelines);
+        };
+        let read: Vec<_> = keys.iter().map(|k| (k.time, k.inherit)).collect();
+        let expected = [
+            (0.0, NoScale),
+            (1.0, OnlyTranslation),
+            (2.0, Normal),
+            (4.0, NoRotationOrReflection),
+            (5.0, NoScaleOrReflection),
+        ];
+        assert_eq!(read, expected);
+        assert!(report.to_string().contains("sideways"), "{report}");
+    }
+
+    #[test]
+    fn skin_physics_lists_are_reported_and_editor_keys_are_not() {
+        let (_, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root","visible":false,"icon":"x"}],
+               "slots":[{"name":"s","bone":"root","visible":false}]"#,
+        ));
+        assert!(report.is_empty(), "{report}");
+        let (_, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root","skin":true}],
+               "skins":[{"name":"a","physics":["p"]}]"#,
+        ));
+        assert!(report.to_string().contains("skin-scoped physics"), "{report}");
+    }
+
+    #[test]
+    fn spine_43_is_refused() {
+        for (version, extra) in [("4.3.00-beta", ""), ("4.3.1", ""), ("4.2.22", r#","constraints":[]"#)] {
+            let bytes = format!(r#"{{"skeleton":{{"spine":"{version}"}},"bones":[{{"name":"root"}}]{extra}}}"#);
+            let d = detect::detect(bytes.as_bytes()).expect("detectable");
+            let err = decode(bytes.as_bytes(), &d, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+            assert!(matches!(err, DecodeError::UnsupportedVersion { .. }), "{version}: {err}");
+        }
     }
 
     #[test]

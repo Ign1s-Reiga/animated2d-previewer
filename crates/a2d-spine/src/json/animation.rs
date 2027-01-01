@@ -5,10 +5,10 @@
 //! keyframe. Each timeline is therefore read into [`RawKey`] values first and
 //! converted afterwards.
 
-use a2d_core::ir::ids::{BoneId, EventId, SlotId};
+use a2d_core::ir::ids::{BoneId, EventId, PhysicsConstraintId, SlotId};
 use a2d_core::ir::spine::{
-    Animation, AttachmentKey, Axes, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventKey, IkKey, PathMixKey,
-    ScalarKey, SpineIr, Timeline, TransformKey, TwoColorKey, Vec2Key,
+    Animation, AttachmentKey, Axes, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventKey, IkKey, InheritKey,
+    PathMixKey, PhysicsProperty, ScalarKey, SpineIr, Timeline, TransformInherit, TransformKey, TwoColorKey, Vec2Key,
 };
 use a2d_core::{DecodeError, Degradation, Interpolation, LoadReport, Rgb, Rgba, Vec2};
 use serde_json::Value;
@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::detect::SpineFamily;
 use crate::json::curve::{keep_apart, read_raw_curve, resolve, RawCurve};
 use crate::json::fields::Fields;
+use crate::json::{usable, ABOVE_ZERO, ANY, ZERO_UP};
 
 /// The values of an IK key. The first two have a curve, the flags are discrete.
 #[derive(Clone)]
@@ -78,6 +79,9 @@ fn read_animation(
     // 3.6 and 3.7 write `paths`.
     if let Some(path) = f.get("path").or_else(|| f.get("paths")) {
         read_path_timelines(path, &context, ir, family, &mut anim, report);
+    }
+    if let Some(physics) = f.get("physics") {
+        read_physics_timelines(physics, &context, ir, family, &mut anim, report)?;
     }
     // Spine 4.1 moved deform timelines into `attachments`, as one object of
     // named timelines (`deform`, `sequence`) per attachment.
@@ -166,9 +170,31 @@ fn read_bone_timelines(
                 anim.timelines.push(kind.build(bone, axis, keys));
             }
         }
+        if let Some(keys) = f.get("inherit") {
+            anim.timelines.push(Timeline::BoneInherit { bone, keys: read_inherit_keys(keys, &context, report) });
+        }
         f.finish(report);
     }
     Ok(())
+}
+
+/// A key with a mode that cannot be read is left out, so the one before it holds.
+fn read_inherit_keys(value: &Value, context: &str, report: &mut LoadReport) -> Vec<InheritKey> {
+    let mut keys = Vec::new();
+    for (i, key) in array_of(value).iter().enumerate() {
+        let mut f = Fields::new(key, format!("{context}.inherit[{i}]"));
+        let time = f.f32("time", 0.0);
+        match f.get("inherit") {
+            None => keys.push(InheritKey { time, inherit: TransformInherit::Normal }),
+            Some(mode) => match mode.as_str().and_then(TransformInherit::parse) {
+                Some(inherit) => keys.push(InheritKey { time, inherit }),
+                None => report.note(format!("{}: unknown inherit mode {mode}, key skipped", f.context())),
+            },
+        }
+        f.finish(report);
+    }
+    sort_by_time(&mut keys, &format!("{context}.inherit"), report, |k| k.time);
+    keys
 }
 
 #[derive(Clone, Copy)]
@@ -389,6 +415,83 @@ fn read_path_timelines(
         }
         f.finish(report);
     }
+}
+
+/// The key, property, range and stand-in for an unusable value of each physics
+/// timeline, shared with the binary decoder.
+pub(crate) const PHYSICS_KEYS: [(&str, PhysicsProperty, (f32, f32), f32); 7] = [
+    ("inertia", PhysicsProperty::Inertia, ANY, 1.0),
+    ("strength", PhysicsProperty::Strength, ZERO_UP, 100.0),
+    ("damping", PhysicsProperty::Damping, (0.0, 1.0), 1.0),
+    ("mass", PhysicsProperty::Mass, ABOVE_ZERO, 1.0),
+    ("wind", PhysicsProperty::Wind, ANY, 0.0),
+    ("gravity", PhysicsProperty::Gravity, ANY, 0.0),
+    ("mix", PhysicsProperty::Mix, ANY, 1.0),
+];
+
+/// Spine 4.2. The name `""` stands for every constraint.
+fn read_physics_timelines(
+    value: &Value,
+    context: &str,
+    ir: &SpineIr,
+    family: SpineFamily,
+    anim: &mut Animation,
+    report: &mut LoadReport,
+) -> Result<(), DecodeError> {
+    if !value.is_object() {
+        report.note(format!("{context}.physics: expected an object of constraints, found {}", json_type(value)));
+        return Ok(());
+    }
+    for (name, channels) in Fields::new(value, context).entries() {
+        let constraint = if name.is_empty() {
+            None
+        } else {
+            let index = ir.physics_constraints.iter().position(|c| c.name == *name);
+            let Some(id) = index.and_then(PhysicsConstraintId::from_index) else {
+                report.warn(Degradation::MissingReference { kind: "physics constraint".into(), name: name.clone() });
+                continue;
+            };
+            Some(id)
+        };
+        let context = format!("{context}.physics.{name}");
+        if !channels.is_object() {
+            report.note(format!("{context}: expected an object of timelines, found {}", json_type(channels)));
+            continue;
+        }
+        let mut f = Fields::new(channels, context.clone());
+        let is_array = |keys: &Value, what: &str, report: &mut LoadReport| {
+            if !keys.is_array() {
+                report.note(format!("{context}.{what}: expected an array of keys, found {}", json_type(keys)));
+            }
+            keys.is_array()
+        };
+
+        for (key, property, range, fallback) in PHYSICS_KEYS {
+            let Some(keys) = f.get(key) else { continue };
+            if !is_array(keys, key, report) {
+                continue;
+            }
+            let context = format!("{context}.{key}");
+            let mut raw = read_scalar_keys(keys, &context, family, 1, &["value"], 0.0, report)?;
+            for k in &mut raw {
+                k.value = usable(k.value, range, fallback, &context, "value", report);
+            }
+            anim.timelines.push(Timeline::Physics { constraint, property, keys: resolve_scalar(raw) });
+        }
+
+        if let Some(keys) = f.get("reset").filter(|keys| is_array(keys, "reset", report)) {
+            let mut times = Vec::new();
+            for (i, key) in array_of(keys).iter().enumerate() {
+                let mut kf = Fields::new(key, format!("{context}.reset[{i}]"));
+                times.push(kf.f32("time", 0.0));
+                kf.finish(report);
+            }
+            sort_by_time(&mut times, &format!("{context}.reset"), report, |t| *t);
+            anim.timelines.push(Timeline::PhysicsReset { constraint, times });
+        }
+        f.finish(report);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- deform
@@ -937,7 +1040,7 @@ fn resolve_one(raw: &RawCurve, component: usize, t0: f32, v0: f32, next: Option<
     }
 }
 
-fn json_type(v: &Value) -> &'static str {
+pub(super) fn json_type(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",

@@ -105,8 +105,9 @@ Known limits, none of them checked against the official runtime:
 
 ## What 4.2 added, as the IR holds it
 
-From reading the reference runtimes, not compared with a real 4.2 file. The 4.2 binary layout
-is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown.
+From reading the reference runtimes. The 4.2 binary layout is refused. The JSON decoder reads
+what 4.2 added; it loaded the official 4.2.22 example exports with no unknown key, which says
+nothing about how they play.
 
 - **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
   round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
@@ -126,6 +127,17 @@ is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown
   22; an older package of a 4.x source does not keep it, import again to get it).
 - **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
   skeleton's reference scale (100 where none is stated).
+- **In JSON:** physics constraints are the root `physics` array, and `mass` is stored as its
+  inverse. An animation's `physics` object is keyed by constraint name, `""` meaning all that
+  have the value's global flag (`reset`: all). A value key without `value` is 0. Inherit keys
+  are the bone timeline `inherit`. Skins may list `physics`; like `ik`, `transform` and `path`
+  lists they are reported, not applied.
+- **Values that cannot be used** are reported and replaced: a finite number
+  outside the range of its setting by the nearest end of the range (a negative strength by 0, a
+  rate of 300 by 255); a number that is not finite, a mass or reference scale of 0 or less, and a
+  rate below 1 or not whole by the setting's default. A mass key without a value is one of them.
+- **4.3** puts all constraints in one root `constraints` array. A file of 4.3 or later, or with
+  that array, is refused as an unsupported version.
 
 ## Physics
 
@@ -141,9 +153,10 @@ formulas. Not compared with a real file yet.
   `preview` are scrubs too.
 - **Our own choices:** at most one second is simulated per update; a changed skeleton scale (a
   mirrored character) starts the swing over; a constraint whose values stop being finite or
-  pass 1e9 starts over and leaves the bone alone; settings out of range are held to the
-  nearest usable value, except that an unusable reference scale counts as 100 and a rate of 0
-  as 60. `validate` reports all of them.
+  pass 1e9 starts over and leaves the bone alone; settings out of range in a package are held to
+  the nearest usable value (the JSON decoder does the same with a source file, see above), except that
+  an unusable reference scale counts as 100 and a rate of 0 as 60. `validate` reports all of
+  them.
 
 ## Two-bone IK: stretch and uniform
 
