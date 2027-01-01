@@ -105,6 +105,23 @@ fn apply_timeline(
             }
         }
 
+        Timeline::BoneInherit { bone, keys } => {
+            // Discrete and stepped, like an attachment switch.
+            if alpha < 1.0 && blend != MixBlend::Setup {
+                return;
+            }
+            let i = bone.index();
+            let Some(setup) = pose.ir().bones.get(i).map(|b| b.inherit) else { return };
+            let mode = match search_keys(keys, time, |k| k.time) {
+                Some(key) => keys[key].inherit,
+                None if blend == MixBlend::Setup => setup,
+                None => return,
+            };
+            if let Some(b) = pose.bones.get_mut(i) {
+                b.inherit = mode;
+            }
+        }
+
         Timeline::BoneTranslate { bone, axes, keys } => {
             apply_bone_vec2(pose, bone.index(), *axes, keys, time, alpha, blend, Channel::Translate)
         }
@@ -385,7 +402,7 @@ fn apply_timeline(
         }
 
         // Stored, not played yet.
-        Timeline::BoneInherit { .. } | Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => {}
+        Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => {}
     }
 }
 
@@ -606,7 +623,7 @@ mod tests {
     use a2d_core::ir::ids::{AttachmentId, BoneId, EventId, SlotId};
     use a2d_core::ir::spine::{
         Attachment, AttachmentKey, AttachmentKind, Bone, BoneLocal, ColorChannels, DeformKey, DrawOrderKey, EventData,
-        MeshAttachment, PointAttachment, Skin, SkinEntry, Slot, SpineIr, VertexData,
+        InheritKey, MeshAttachment, PointAttachment, Skin, SkinEntry, Slot, SpineIr, TransformInherit, VertexData,
     };
     use a2d_core::Interpolation;
     use std::sync::Arc;
@@ -832,6 +849,19 @@ mod tests {
             MixBlend::Replace,
         );
         assert_eq!(pose.bones[1].local.rotation, 999.0);
+    }
+
+    #[test]
+    fn before_its_first_key_an_inherit_timeline_restores_the_setup_mode_or_leaves_the_pose_alone() {
+        for (blend, want) in
+            [(MixBlend::Setup, TransformInherit::Normal), (MixBlend::Replace, TransformInherit::NoScale)]
+        {
+            let mut pose = test_pose();
+            pose.bones[1].inherit = TransformInherit::NoScale;
+            let keys = vec![InheritKey { time: 5.0, inherit: TransformInherit::OnlyTranslation }];
+            apply(&mut pose, Timeline::BoneInherit { bone: BoneId(1), keys }, 0.0, 1.0, blend);
+            assert_eq!(pose.bones[1].inherit, want, "{blend:?}");
+        }
     }
 
     #[test]

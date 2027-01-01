@@ -28,8 +28,8 @@ pub use state::AnimationState;
 ///
 /// A crossfade poses the outgoing and incoming animations each at full weight
 /// and mixes the two poses: continuous values lerp (rotation the short way
-/// round, a scale sign flip at once), while attachments, draw order and IK flags
-/// are discrete and follow the incoming side from the first faded frame. Events
+/// round, a scale sign flip at once), while attachments, draw order, inherit
+/// modes and IK flags are discrete and follow the incoming side from the first faded frame. Events
 /// fire from both sides, outgoing first, except the outgoing side's final step.
 ///
 /// Queued entries follow the shared contract of [`PlayOptions::queued`] and

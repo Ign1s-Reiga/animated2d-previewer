@@ -286,7 +286,7 @@ fn check_path_coverage(ir: &SpineIr, c: &PathConstraint, report: &mut LoadReport
 
 /// Whether the runtime applies a timeline of this type.
 ///
-/// Inherit keys and physics are stored and not played yet. The match is exhaustive on
+/// Physics is stored and not played yet. The match is exhaustive on
 /// purpose: a timeline type added to the IR does not compile here until someone
 /// decides whether the runtime plays it, so `validate` cannot fall silent about
 /// a type it has never heard of.
@@ -307,8 +307,9 @@ fn runtime_applies(timeline: &Timeline) -> bool {
         | Timeline::TransformConstraint { .. }
         | Timeline::PathPosition { .. }
         | Timeline::PathSpacing { .. }
-        | Timeline::PathMix { .. } => true,
-        Timeline::BoneInherit { .. } | Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => false,
+        | Timeline::PathMix { .. }
+        | Timeline::BoneInherit { .. } => true,
+        Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => false,
     }
 }
 
@@ -1075,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn physics_and_inherit_keys_are_reported_as_not_played() {
+    fn physics_is_reported_as_not_played() {
         use a2d_core::ir::ids::PhysicsConstraintId;
         let far = Some(PhysicsConstraintId(7));
         let mut ir = healthy();
@@ -1115,7 +1116,6 @@ mod tests {
         for expected in [
             "physics constraint \"hair\" unsupported",
             "missing physics constraint bone: hair",
-            "bone inherit",
             "missing bone for bone inherit timeline",
             "physics reset",
             "missing physics constraint for physics timeline",
@@ -1123,7 +1123,7 @@ mod tests {
         ] {
             assert!(text.contains(expected), "expected {expected:?} in:\n{text}");
         }
-        assert_eq!(text.matches("unsupported").count(), 4, "{text}");
+        assert_eq!(text.matches("unsupported").count(), 3, "{text}");
     }
 
     #[test]

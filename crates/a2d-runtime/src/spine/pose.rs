@@ -21,6 +21,8 @@ pub struct BonePose {
     /// Local transform after animation and after any constraint that writes
     /// back to local space. This is the reference runtime's "applied" transform.
     pub local: BoneLocal,
+    /// The mode in force, which timelines can change.
+    pub inherit: TransformInherit,
     pub world: Affine2,
 }
 
@@ -164,7 +166,11 @@ impl UpdatePlans {
 
 impl SkeletonPose {
     pub fn new(ir: Arc<SpineIr>) -> Self {
-        let bones = ir.bones.iter().map(|b| BonePose { local: b.setup, world: Affine2::IDENTITY }).collect();
+        let bones = ir
+            .bones
+            .iter()
+            .map(|b| BonePose { local: b.setup, inherit: b.inherit, world: Affine2::IDENTITY })
+            .collect();
         let slots = ir
             .slots
             .iter()
@@ -248,6 +254,7 @@ impl SkeletonPose {
     pub fn reset_to_setup(&mut self) {
         for (pose, data) in self.bones.iter_mut().zip(&self.ir.bones) {
             pose.local = data.setup;
+            pose.inherit = data.inherit;
         }
         for (pose, data) in self.slots.iter_mut().zip(&self.ir.slots) {
             pose.color = data.color;
@@ -355,6 +362,7 @@ impl SkeletonPose {
         dirs.resize(self.bones.len(), 0.0);
         for (i, bone) in self.bones.iter_mut().enumerate() {
             let (Some(a), Some(b)) = (from.bones.get(i), to.bones.get(i)) else { continue };
+            bone.inherit = b.inherit;
             let (a, b) = (&a.local, &b.local);
             let reference = dirs[i];
             let d = reference + wrap_degrees(b.rotation - a.rotation - reference);
@@ -436,6 +444,7 @@ impl SkeletonPose {
     /// current world transform. Pure: nothing is written.
     fn compose_world(&self, index: usize, local: BoneLocal) -> Affine2 {
         let data = &self.ir.bones[index];
+        let inherit = self.bones[index].inherit;
         let (sx, sy) = (self.scale.x, self.scale.y);
 
         let Some(parent_id) = data.parent else {
@@ -458,7 +467,7 @@ impl SkeletonPose {
         let tx = pa * local.position.x + pb * local.position.y + p.tx;
         let ty = pc * local.position.x + pd * local.position.y + p.ty;
 
-        let (a, b, c, d) = match data.inherit {
+        let (a, b, c, d) = match inherit {
             TransformInherit::Normal => {
                 let rx = (local.rotation + local.shear.x).to_radians();
                 let ry = (local.rotation + 90.0 + local.shear.y).to_radians();
@@ -516,9 +525,7 @@ impl SkeletonPose {
                 zc *= s;
                 s = (za * za + zc * zc).sqrt();
                 // Reflection is preserved only in `NoScale` mode.
-                if data.inherit == TransformInherit::NoScale
-                    && ((pa * pd - pb * pc < 0.0) != ((sx < 0.0) != (sy < 0.0)))
-                {
+                if inherit == TransformInherit::NoScale && ((pa * pd - pb * pc < 0.0) != ((sx < 0.0) != (sy < 0.0))) {
                     s = -s;
                 }
                 let r = std::f32::consts::FRAC_PI_2 + zc.atan2(za);
@@ -547,7 +554,7 @@ impl SkeletonPose {
     /// found by composing an identity probe, and `L` is then decomposed exactly.
     fn local_from_world(&mut self, index: usize) {
         let (Some(data), Some(pose)) = (self.ir.bones.get(index), self.bones.get(index)) else { return };
-        let (inherit, parent) = (data.inherit, data.parent);
+        let (inherit, parent) = (pose.inherit, data.parent);
         let (cur, w) = (pose.local, pose.world);
 
         let position = match parent {
@@ -659,9 +666,6 @@ impl SkeletonPose {
     /// - A 2-bone IK at mix 0: the reference's `child.updateWorldTransform()`
     ///   drops an earlier local-mode result on the child; the early return
     ///   here keeps it.
-    /// - 2-bone IK follows the 3.8 solver. From 4.1 the reference also places the
-    ///   child at local Y zero when `stretch` is on under a uniform parent, and
-    ///   stretches the parent's Y when the constraint is `uniform`.
     /// - `skin_required` constraints are always applied (pre-existing).
     ///
     /// Two details carry over from the reference on purpose:
@@ -751,7 +755,18 @@ impl SkeletonPose {
             }
             _ => {
                 let (parent, child) = (constraint.bones[0], constraint.bones[1]);
-                self.apply_ik_two(parent, child, target, bend_dir, pose.stretch, pose.softness, pose.mix);
+                let zero_child_y = pose.stretch && constraint.stretch_zeroes_child_y;
+                self.apply_ik_two(
+                    parent,
+                    child,
+                    target,
+                    bend_dir,
+                    pose.stretch,
+                    zero_child_y,
+                    constraint.uniform,
+                    pose.softness,
+                    pose.mix,
+                );
             }
         }
     }
@@ -771,7 +786,7 @@ impl SkeletonPose {
             Some(parent_id) => {
                 let p = self.bones[parent_id.index()].world;
                 let (mut pa, mut pb, mut pc, mut pd) = (p.a, p.b, p.c, p.d);
-                if data.inherit == TransformInherit::NoRotationOrReflection {
+                if self.bones[i].inherit == TransformInherit::NoRotationOrReflection {
                     let s = (pa * pd - pb * pc).abs() / (pa * pa + pc * pc).max(1e-9);
                     let sa = pa / self.scale.x;
                     let sc = pc / self.scale.y;
@@ -826,13 +841,15 @@ impl SkeletonPose {
         target: Vec2,
         bend_dir: f32,
         stretch: bool,
+        zero_child_y: bool,
+        uniform: bool,
         softness: f32,
         alpha: f32,
     ) {
         let (pi, ci) = (parent.index(), child.index());
         // The solver assumes that both inherit normally. 4.2 leaves other bones
         // alone, and earlier editors did not allow them here.
-        if [pi, ci].iter().any(|&i| self.ir.bones[i].inherit != TransformInherit::Normal) {
+        if [pi, ci].iter().any(|&i| self.bones[i].inherit != TransformInherit::Normal) {
             return;
         }
         let Some(grandparent) = self.ir.bones[pi].parent else {
@@ -848,6 +865,7 @@ impl SkeletonPose {
         let c_local = self.bones[ci].local;
         let (px, py) = (p_local.position.x, p_local.position.y);
         let mut sx = p_local.scale.x;
+        let mut sy = p_local.scale.y;
         let mut psx = p_local.scale.x;
         let mut psy = p_local.scale.y;
         let mut csx = c_local.scale.x;
@@ -874,8 +892,9 @@ impl SkeletonPose {
         // With non-uniform parent scale the solver works on the parent's own axis
         // and the child is placed there too: its local Y becomes zero, not only
         // for solving. Keeping the authored Y would leave the tip off the target.
+        // `zero_child_y` asks for the same under any parent scale.
         let uniform_parent = (psx - psy).abs() <= 0.0001;
-        let (cy, cwx, cwy) = if uniform_parent {
+        let (cy, cwx, cwy) = if uniform_parent && !zero_child_y {
             let cy = c_local.position.y;
             (cy, pw.a * cx + pw.b * cy + pw.tx, pw.c * cx + pw.d * cy + pw.ty)
         } else {
@@ -931,7 +950,11 @@ impl SkeletonPose {
             } else if cos > 1.0 {
                 cos = 1.0;
                 if stretch {
-                    sx *= (dd.sqrt() / (l1 + l2) - 1.0) * alpha + 1.0;
+                    let s = (dd.sqrt() / (l1 + l2) - 1.0) * alpha + 1.0;
+                    sx *= s;
+                    if uniform {
+                        sy *= s;
+                    }
                 }
             }
             let a2 = cos.acos() * bend_dir;
@@ -946,12 +969,8 @@ impl SkeletonPose {
         let rotation = p_local.rotation;
         let mut a1 = (a1 - os).to_degrees() + os1 - rotation;
         a1 = a2d_core::math::wrap_degrees(a1);
-        self.bones[pi].local = BoneLocal {
-            rotation: rotation + a1 * alpha,
-            scale: Vec2::new(sx, p_local.scale.y),
-            shear: Vec2::ZERO,
-            ..p_local
-        };
+        self.bones[pi].local =
+            BoneLocal { rotation: rotation + a1 * alpha, scale: Vec2::new(sx, sy), shear: Vec2::ZERO, ..p_local };
         self.update_bone_world(pi);
 
         let rotation = c_local.rotation;
@@ -1117,6 +1136,7 @@ impl SkeletonPose {
     /// hangs off them.
     fn apply_transform_absolute_local(&mut self, constraint: &TransformConstraint, mix: TransformPose) {
         let t = self.bones[constraint.target.index()].local;
+        let turn = |r: f32| if constraint.shortest_turn { wrap_degrees(r) } else { r };
 
         for bone_id in &constraint.bones {
             let i = bone_id.index();
@@ -1124,7 +1144,7 @@ impl SkeletonPose {
             let mut l = pose.local;
 
             if mix.mix_rotate != 0.0 {
-                let r = wrap_degrees(t.rotation - l.rotation + constraint.offset_rotation);
+                let r = turn(t.rotation - l.rotation + constraint.offset_rotation);
                 l.rotation += r * mix.mix_rotate;
             }
             l.position.x += (t.position.x - l.position.x + constraint.offset_x) * mix.mix_x;
@@ -1140,7 +1160,7 @@ impl SkeletonPose {
                 l.scale.y = (s + (t.scale.y - s + constraint.offset_scale_y) * mix.mix_scale_y) / s;
             }
             if mix.mix_shear_y != 0.0 {
-                let r = wrap_degrees(t.shear.y - l.shear.y + constraint.offset_shear_y);
+                let r = turn(t.shear.y - l.shear.y + constraint.offset_shear_y);
                 l.shear.y += r * mix.mix_shear_y;
             }
 
@@ -2104,6 +2124,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_bone_ik_goes_by_the_posed_inherit_mode() {
+        for odd in [1, 2] {
+            let mut pose = two_bone_ik(Vec2::new(100.0, 100.0), true);
+            pose.reset_to_setup();
+            pose.bones[odd].inherit = TransformInherit::NoScale;
+            pose.update_world_transforms();
+            let tip = end_effector(&pose);
+            assert_close(tip.x, 200.0, "x");
+            assert_close(tip.y, 0.0, "y");
+        }
+    }
+
+    #[test]
+    fn one_bone_ik_goes_by_the_posed_inherit_mode() {
+        // Under a root turned 30 degrees the solver has to add that turn back for
+        // a bone that does not take it over.
+        let mut ir = SpineIr::clone(one_bone_ik(Vec2::new(0.0, 50.0), 1.0).ir());
+        ir.bones[0].setup.rotation = 30.0;
+        let mut pose = SkeletonPose::new(Arc::new(ir));
+        pose.reset_to_setup();
+        pose.bones[1].inherit = TransformInherit::NoRotationOrReflection;
+        pose.update_world_transforms();
+        // The target at (0, 50) under the turned root is 120 degrees in the world.
+        assert_close(pose.bones[1].world.rotation_x_rad().to_degrees(), 120.0, "rotation");
+    }
+
+    #[test]
+    fn without_the_shortest_turn_rotation_and_shear_go_straight_to_the_target() {
+        // From 170 to -170 at half mix: 20 the short way (180), -340 straight (0).
+        for (shortest_turn, want) in [(true, 180.0), (false, 0.0)] {
+            let mut tc = Tc::new(true, false);
+            tc.constrained = BoneLocal { shear: Vec2::new(0.0, 170.0), ..spun(170.0) };
+            tc.target = BoneLocal { shear: Vec2::new(0.0, -170.0), ..spun(-170.0) };
+            tc.mix = 0.5;
+            tc.mix_shear_y = 0.5;
+            let mut ir = SpineIr::clone(tc.pose().ir());
+            ir.transform_constraints[0].shortest_turn = shortest_turn;
+            let l = SkeletonPose::new(Arc::new(ir)).bones[2].local;
+            assert_close(l.rotation, want, "rotation");
+            assert_close(l.shear.y, want, "shear");
+        }
+    }
+
+    #[test]
+    fn a_stretched_two_bone_limb_follows_the_4x_rules() {
+        // A child at (60, 80), 100 long, so the parent's segment is 100, or 60
+        // with y taken as 0. The target (400, 0) is past the end, so both bones
+        // lie along one line and s = 400 / (segment + 100): 2, or 2.5. With y
+        // kept the parent turns by -atan2(80, 60), whose cos and sin are 0.6 and
+        // -0.8, and the child by as much back.
+        // (stretch, zero y, uniform) -> parent scale, child origin, tip.
+        let cases = [
+            ((false, true, true), (1.0, 1.0), (100.0, 0.0), (200.0, 0.0)),
+            // Only x scales, so (120, 80) turns to (136, -48) and the child is skewed.
+            ((true, false, false), (2.0, 1.0), (136.0, -48.0), (272.0, -96.0)),
+            ((true, false, true), (2.0, 2.0), (200.0, 0.0), (400.0, 0.0)),
+            ((true, true, false), (2.5, 1.0), (150.0, 0.0), (400.0, 0.0)),
+            ((true, true, true), (2.5, 2.5), (150.0, 0.0), (400.0, 0.0)),
+        ];
+        for (flags, scale, child, tip) in cases {
+            let mut ir = SpineIr::clone(two_bone_ik(Vec2::new(400.0, 0.0), true).ir());
+            ir.bones[2].setup.position = Vec2::new(60.0, 80.0);
+            let ik = &mut ir.ik_constraints[0];
+            (ik.stretch, ik.stretch_zeroes_child_y, ik.uniform) = flags;
+            let pose = SkeletonPose::new(Arc::new(ir));
+            let got = [pose.bones[1].local.scale, pose.bones[2].world.translation(), end_effector(&pose)];
+            for (got, want) in got.into_iter().zip([scale, child, tip]) {
+                assert_close(got.x, want.0, &format!("{flags:?} x"));
+                assert_close(got.y, want.1, &format!("{flags:?} y"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_keyed_off_keeps_the_childs_y() {
+        let mut ir = SpineIr::clone(two_bone_ik(Vec2::new(400.0, 0.0), true).ir());
+        ir.bones[2].setup.position = Vec2::new(60.0, 80.0);
+        (ir.ik_constraints[0].stretch, ir.ik_constraints[0].stretch_zeroes_child_y) = (true, true);
+        let mut pose = SkeletonPose::new(Arc::new(ir));
+        pose.reset_to_setup();
+        pose.ik[0].stretch = false;
+        pose.update_world_transforms();
+        // The parent's segment is 100 long with y kept, and 60 without it.
+        let (child, tip) = (pose.bones[2].world.translation(), end_effector(&pose));
+        assert_close(child.x, 100.0, "child x");
+        assert_close(tip.x, 200.0, "tip x");
+    }
+
     /// World position of the chain's end effector.
     fn end_effector(pose: &SkeletonPose) -> Vec2 {
         pose.bones[2].world.transform_point(Vec2::new(pose.ir().bones[2].length, 0.0))
@@ -2864,9 +2973,11 @@ mod tests {
             for inherit in INHERITS {
                 let ir = chain_ir(vec![
                     bone("root", None, random_local(&mut rng), 0.0),
-                    Bone { inherit, ..bone("child", Some(0), random_local(&mut rng), 0.0) },
+                    bone("child", Some(0), random_local(&mut rng), 0.0),
                 ]);
                 let mut pose = SkeletonPose::new(ir);
+                // The mode in force, not the setup one, decides both directions.
+                pose.bones[1].inherit = inherit;
                 pose.position = Vec2::new(rng.range(-50.0, 50.0), rng.range(-50.0, 50.0));
                 pose.scale = Vec2::new(rng.range(0.5, 2.0), rng.range(0.5, 2.0));
                 if round % 3 == 1 {

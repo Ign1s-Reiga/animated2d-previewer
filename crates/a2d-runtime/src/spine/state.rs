@@ -147,8 +147,8 @@ enum Frozen {
 /// While the track crossfades, the outgoing and incoming animations are each
 /// posed at full strength on their own copy of the pose beneath this track, and
 /// the two copies are mixed by the fade weight (see [`AnimationState::apply`]).
-/// Continuous values blend; attachments, draw order and IK flags are discrete
-/// and take the incoming side from the first faded frame. A fade that starts
+/// Continuous values blend; attachments, draw order, inherit modes and IK flags are
+/// discrete and take the incoming side from the first faded frame. A fade that starts
 /// while another is running fades out of the pose last shown instead.
 #[derive(Debug, Clone, Default)]
 pub struct Track {
@@ -569,7 +569,7 @@ impl AnimationState {
 
             // Fading: pose each side alone at full strength on its own copy of
             // what lower tracks left, then mix the copies by the fade weight.
-            // Attachments, draw order and IK flags do not interpolate: they take
+            // Attachments, draw order, inherit modes and IK flags do not interpolate: they take
             // the incoming side from the first faded frame, so the outgoing
             // side's switches never show. Events are not mixed either: both
             // sides fire their own, outgoing first (but see `final_window`).
@@ -1545,8 +1545,9 @@ mod fade_tests {
     };
     use a2d_core::ir::spine::{
         Animation, Attachment, AttachmentKey, AttachmentKind, Axes, Bone, ColorChannels, DeformKey, DrawOrderKey,
-        EventData, EventKey, IkConstraint, IkKey, MeshAttachment, PathConstraint, PathMixKey, ScalarKey, Skin,
-        SkinEntry, Slot, Timeline, TransformConstraint, TransformKey, TwoColorKey, Vec2Key, VertexData,
+        EventData, EventKey, IkConstraint, IkKey, InheritKey, MeshAttachment, PathConstraint, PathMixKey, ScalarKey,
+        Skin, SkinEntry, Slot, Timeline, TransformConstraint, TransformInherit, TransformKey, TwoColorKey, Vec2Key,
+        VertexData,
     };
     use a2d_core::{Interpolation, Rgb, Rgba, Vec2};
     use std::sync::Arc;
@@ -1977,6 +1978,44 @@ mod fade_tests {
         // Outgoing flips every flag, incoming does not key them: setup.
         let (_, _, pose) = fade(vec![flags(false, true, true)], vec![], 0.0);
         assert_eq!(got(&pose), (true, false, false));
+    }
+
+    /// Bone 2 takes on `OnlyTranslation` at `time`; its setup mode is `Normal`.
+    fn only_translation_at(time: f32) -> Timeline {
+        let keys = vec![InheritKey { time, inherit: TransformInherit::OnlyTranslation }];
+        Timeline::BoneInherit { bone: BoneId(2), keys }
+    }
+
+    /// The posed mode of bone 2 and the angle of its x axis under a root turned 90.
+    fn mode_and_angle(pose: &SkeletonPose) -> (TransformInherit, f32) {
+        (pose.bones[2].inherit, pose.bones[2].world.rotation_x_rad().to_degrees().round())
+    }
+
+    #[test]
+    fn an_inherit_key_holds_from_its_time_and_only_in_its_animation() {
+        let turned = || rot(0, vec![key(0.0, 90.0)]);
+        let ir = rig(vec![("keyed", vec![turned(), only_translation_at(1.0)]), ("plain", vec![turned()])]);
+        let mut state = AnimationState::new();
+        state.set_animation(0, index(&ir, "keyed"), true, 1.0, 0.0, 0.0);
+        let mut pose = SkeletonPose::new(ir.clone());
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        assert_eq!(mode_and_angle(&pose), (TransformInherit::Normal, 90.0));
+        state.update(&ir, 0.5);
+        state.apply(&mut pose);
+        assert_eq!(mode_and_angle(&pose), (TransformInherit::OnlyTranslation, 0.0));
+        state.set_animation(0, index(&ir, "plain"), true, 1.0, 0.0, 0.0);
+        state.apply(&mut pose);
+        assert_eq!(mode_and_angle(&pose), (TransformInherit::Normal, 90.0));
+    }
+
+    #[test]
+    fn inherit_modes_follow_the_incoming_side_from_the_first_frame() {
+        let turned = || rot(0, vec![key(0.0, 90.0)]);
+        let (_, _, pose) = fade(vec![turned()], vec![turned(), only_translation_at(0.0)], 0.0);
+        assert_eq!(mode_and_angle(&pose), (TransformInherit::OnlyTranslation, 0.0));
+        let (_, _, pose) = fade(vec![turned(), only_translation_at(0.0)], vec![turned()], 0.0);
+        assert_eq!(mode_and_angle(&pose), (TransformInherit::Normal, 90.0));
     }
 
     #[test]
