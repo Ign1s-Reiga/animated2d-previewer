@@ -24,8 +24,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use a2d_core::{AnimatedModel, RenderList};
+use a2d_core::{Aabb, AnimatedModel, RenderList, Vec2};
 use a2d_render::{Camera, FrameSettings, GpuContext, OffscreenTarget, Renderer, Rgba8Image, SamplerConfig, Viewport};
 use a2d_runtime::GenericSpineModel;
 
@@ -60,8 +61,12 @@ struct Harness {
 
 impl Harness {
     fn build(gpu: GpuContext, label: &str) -> Harness {
+        Harness::of(gpu, label, Fixture::spine_json())
+    }
+
+    fn of(gpu: GpuContext, label: &str, fixture: Fixture) -> Harness {
         let dir = temp_dir(label);
-        Fixture::spine_json().write_to(dir.path());
+        fixture.write_to(dir.path());
         let package_dir = dir.path().join("hero.a2dpack");
 
         let mut sink = Vec::new();
@@ -93,6 +98,11 @@ impl Harness {
     /// Poses at `time` and renders, returning the pixels.
     fn frame(&mut self, time: f32) -> Rgba8Image {
         self.model.pose_at("idle", time).expect("idle should exist");
+        self.draw()
+    }
+
+    /// Renders the model as it stands.
+    fn draw(&mut self) -> Rgba8Image {
         let mut list = RenderList::new();
         self.model.emit(&mut list);
         self.renderer
@@ -221,4 +231,50 @@ fn preview_writes_a_png_per_timestamp() {
         assert!(coverage(&image) > 0.02, "t={time}: the written frame is blank");
     }
     assert!(Path::new(&frames).is_dir());
+}
+
+/// Spine 4.2: an arm that gravity pulls down, and nothing keyed.
+const PHYSICS_JSON: &str = r#"{
+  "skeleton": { "spine": "4.2.22" },
+  "bones": [ { "name": "root" }, { "name": "arm", "parent": "root", "length": 60 } ],
+  "slots": [ { "name": "hand", "bone": "arm", "attachment": "body" } ],
+  "skins": [ { "name": "default", "attachments": { "hand": { "body": { "x": 60, "width": 32, "height": 32 } } } } ],
+  "physics": [ { "name": "fall", "bone": "arm", "rotate": 1, "strength": 20, "damping": 0.85, "gravity": 20 } ],
+  "animations": { "idle": { "bones": { "arm": { "rotate": [ {}, { "time": 1 } ] } } } }
+}"#;
+
+#[test]
+fn physics_swings_in_the_picture_while_played_and_rests_when_scrubbed() {
+    let Some(gpu) = gpu() else { return };
+    let mut played = Vec::new();
+    for label in ["physics-a", "physics-b"] {
+        let fixture = Fixture { skeleton: PHYSICS_JSON.into(), ..Fixture::spine_json() };
+        let mut harness = Harness::of(gpu.clone(), label, fixture);
+        let around = Aabb { min: Vec2::new(-100.0, -100.0), max: Vec2::new(100.0, 100.0) };
+        harness.camera = Camera::fit(around, harness.viewport, 0.0);
+
+        // The square sits 60 to the right of the middle, 77 of 256 pixels.
+        let rest = harness.frame(0.5);
+        assert!((middle(&rest).1 - 128.0).abs() < 1.0, "at rest it is level: {:?}", middle(&rest));
+        harness.model.update(Duration::ZERO).unwrap();
+        // Steps of the constraint's own rate, so that no time is left over.
+        (0..30).for_each(|_| harness.model.update(Duration::from_secs_f64(1.0 / 60.0)).unwrap());
+        let swung = harness.draw();
+        let (x, y) = middle(&swung);
+        // Worked out from the formulas: 0.39 radians below level.
+        assert!((x - 199.0).abs() < 1.5 && (y - 157.2).abs() < 1.5, "gravity pulls it down: {:?}", (x, y));
+        assert!(harness.frame(0.5).diff(&rest).expect("same size").is_identical(), "a scrub shows it at rest");
+        played.push(swung);
+    }
+    let diff = played[0].diff(&played[1]).expect("same size");
+    assert!(diff.is_identical(), "the same steps give the same picture: {diff}");
+}
+
+/// The mean position of the pixels that are drawn.
+fn middle(image: &Rgba8Image) -> (f32, f32) {
+    let drawn = (0..image.width * image.height).filter(|i| image.pixels[(i * 4 + 3) as usize] > 127);
+    let (n, x, y) = drawn.fold((0.0, 0.0, 0.0), |(n, x, y), i| {
+        (n + 1.0, x + (i % image.width) as f32 + 0.5, y + (i / image.width) as f32 + 0.5)
+    });
+    (x / n, y / n)
 }

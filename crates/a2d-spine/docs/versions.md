@@ -100,7 +100,8 @@ Known limits, none of them checked against the official runtime:
   the next key's time, the curve, then that key's value count, offset and values. 3.x writes the
   curve after the values.
 - **IR:** no difference. 4.1 fills an attachment's `sequence`; sequence playback is not modelled, so
-  a sequence timeline is reported and skipped.
+  a sequence timeline is reported and skipped, and where the atlas holds only numbered frames the
+  attachment is reported as missing its region and not drawn.
 - **Basis:** reading the 4.0 and 4.1 runtimes' readers. The official 4.0 and 4.1 example exports
   decode to their last byte and give the same skeleton as the JSON beside each, as far as its
   rounded numbers go.
@@ -110,7 +111,8 @@ Known limits, none of them checked against the official runtime:
 From reading the reference runtimes. Both the JSON and the binary decoder read what 4.2 added.
 The official 4.2.22 example exports (26 skeletons in both formats) decode from both: each `.skel`
 to its last byte, giving the skeleton its JSON gives within the rounding of the JSON numbers.
-That says nothing about how they play; nothing is compared with the official runtime.
+Played, both files of a pair also draw the same (`real_spine_examples` in a2d-cli). Nothing is
+compared with the official runtime.
 
 - **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
   round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
@@ -158,7 +160,8 @@ That says nothing about how they play; nothing is compared with the official run
 ## Physics
 
 From reading the 4.2 runtimes; the tests hold the numbers that follow by hand from the
-formulas. Not compared with a real file yet.
+formulas. Four official examples with physics were looked at by eye; nothing is compared with the
+official runtime.
 
 - **What is simulated:** the time the host passes to `update`, in steps of the constraint's own
   rate. The time left over waits for the next update. The speed of an animation does not
