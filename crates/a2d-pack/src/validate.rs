@@ -188,8 +188,8 @@ fn check_slot_references(ir: &SpineIr, report: &mut LoadReport) {
 /// not exist.
 ///
 /// The runtime evaluates IK, transform constraints in all four modes (world or
-/// local, absolute or relative) and path constraints in every position,
-/// spacing and rotate mode, so none of those is reported merely for being
+/// local, absolute or relative), path constraints in every position, spacing
+/// and rotate mode, and physics, so none of those is reported merely for being
 /// present. What it cannot solve is an IK chain longer than two bones: it
 /// solves the first two and leaves the rest alone. The Spine editor never
 /// writes such a chain, so seeing one means the source data is off.

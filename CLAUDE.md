@@ -27,10 +27,9 @@ packages and their motions play in the shared viewer; Phase 5 discovery done; Ph
 implemented. Phase 2's goal — idle playing correctly across several characters — was
 confirmed by eye for Spine on 2026-12-24.
 
-Implemented: `a2d-core`, `a2d-spine` (atlas, detection, JSON 2.x/3.x/4.x, binary 3.x and 4.0/4.1),
-`a2d-runtime` (transforms, timelines, skinning, deform, IK, transform constraints in all four
-modes, path constraints, mixing,
-idle), `a2d-pack`, `a2d-import` (generic + spine_bytes + unity_spine + cubism_files; `import` turns a Unity-packaged Spine bundle into a package), `a2d-render` (wgpu, batching, blend
+Implemented: `a2d-core`, `a2d-spine` (atlas, detection, JSON 2.x/3.x/4.0 to 4.2, binary 3.x and
+4.0 to 4.2), `a2d-runtime` (transforms, timelines, skinning, deform, IK, transform constraints in
+all four modes, path constraints, physics constraints, mixing, idle), `a2d-pack`, `a2d-import` (generic + spine_bytes + unity_spine + cubism_files; `import` turns a Unity-packaged Spine bundle into a package), `a2d-render` (wgpu, batching, blend
 modes, stencil clipping, offscreen render + read-back), `a2d-desktop` (transparent frameless
 window — on Windows through a DirectComposition surface — drag, scale, click-through,
 always-on-top, tray, config persistence, frame pacing, click-to-react, playback speed, a second
@@ -38,9 +37,7 @@ character in its own window from the tray), `a2d-cli`.
 
 **The Spine binary 3.8 decoder is now validated against real exports.** 24 Unity-packaged
 rigs from one source decode without a single failure, and the rigs come out coherent — one
-has 189 bones, 86 slots and animations of sensible duration. That is the first time any
-Spine path has been checked against a file the Spine editor wrote rather than against our
-own fixture writer. It says nothing about 4.0/4.1, which remains unvalidated.
+has 189 bones, 86 slots and animations of sensible duration.
 
 The Cubism path is implemented end to end: `a2d-unity` (UnityFS container, serialized
 files, object inventory, MonoBehaviour bodies, `AnimationClip` decoding with CRC-32
@@ -63,7 +60,9 @@ against the SDK's own hit testing. Where areas overlap, the one with the smalles
 the areas its `model3.json` lists, or, when it lists none, infers them from drawables named like a touch motion
 (`TouchHead`, `touch_head`); import the model again to get them.
 
-Known gaps, all reported rather than silently ignored: the Spine 2.x and 4.2 binary layouts;
+Known gaps, all reported rather than silently ignored: the Spine 2.x binary layout, Spine 4.3
+and later, sequences (their images are not drawn where the atlas holds only numbered frames) and
+skin-scoped constraints in Spine;
 for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
 Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
@@ -120,20 +119,22 @@ loops under whichever other motion plays (format 20; import again to get it): th
 that only holds the resting value of a parameter the scenery moves is dropped at import. This too is inferred, from 228
 real models, and stated by no file.
 
-**The 4.0/4.1 binary decoder has not been checked against a real export.** Its tests
-round-trip through the fixture writer, which proves the decoder and the writer agree with
-each other and nothing about whether either matches a file the Spine editor wrote — the
-fixture is authored from the same understanding of the layout that the decoder is. It
-therefore validates hard (counts against remaining bytes, string references against the
-table, and an exact end-of-file check) so a wrong layout fails loudly instead of returning
-a skeleton that animates wrongly, and every load reports the caveat. Decoding one real
-4.0 or 4.1 `.skel` is what would settle it; until then prefer the 4.x JSON dialect.
+**All Spine decoders from 3.8 to 4.2 agree with the editor's own exports.** The official example
+projects hold 86 skeletons as both `.skel` and `.json`: every `.skel` of 4.0 to 4.2 decodes to its
+last byte, and both files of a pair draw the same while played, with no visible vertex more than 5.6
+units apart, which is the rounding of the JSON (`real_spine_examples` in a2d-cli, opt-in). That does not cover a mistake both
+decoders share, nor what those files lack (inherit keys, a reference scale other than 100). The
+4.x binary decoder still validates hard (counts against remaining bytes, string references against the
+table, an exact end-of-file check, which the 3.x one lacks), so a wrong layout fails loudly. 4.2 beta binaries below 4.2.48
+are refused: the layout changed during the beta.
 
-The Spine constraint set is now complete: IK, transform in all four modes, and path.
-The transform modes and the path control-point layout are pinned by property tests and by
-hand-computed geometry, not by comparison against the official runtime. The §11
-cross-implementation check is still outstanding and is what would catch a term in the
-wrong place or a misread vertex layout.
+The Spine constraint set is complete: IK, transform in all four modes, path, and the physics of 4.2.
+They are pinned by property tests and hand-computed numbers, and physics by eye on four official
+examples, not by comparison against the official runtime. The §11 cross-implementation check is still
+outstanding. Physics is stepped only while a model plays; a pose that is only looked at (a scrub, the
+frames of `preview -o`) shows it at rest. In Spine 4.x a bone placed by one constraint keeps that place
+when a later constraint moves something above it (package format 22; import again to get it); 3.8 does not.
+Window dragging does not push physics.
 
 The Cubism Core decision in §13.1 is settled (independent MOC3 parser), and §12's first task —
 the bundle inspector — is done (`animated2d inspect`).
@@ -268,7 +269,7 @@ Source-version-independent. The runtime must never learn whether the source was 
 ```
 GenericSpineModel
 ├─ metadata      ├─ bones[]      ├─ slots[]     ├─ skins[]
-├─ attachments[] ├─ constraints { ik[], transform[], path[] }
+├─ attachments[] ├─ constraints { ik[], transform[], path[], physics[] }
 ├─ animations[]  ├─ events[]     ├─ draw_order  └─ texture_atlases[]
 ```
 
@@ -279,7 +280,7 @@ GenericSpineModel
 - **Timelines (minimum)**: bone translate/rotate/scale/shear, slot color+alpha, attachment switch,
   draw order, mesh deform, events.
 - **Interpolation**: linear, stepped, Bezier.
-- **Constraints, in this order**: IK → Transform → Path.
+- **Constraints, in this order**: IK → Transform → Path → Physics.
 
 Version decoders own all historical quirks. Each decoder translates *up* to the **latest** IR shape.
 Prioritize only versions actually found in target assets. **Do not implement unused versions
@@ -347,7 +348,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 20,
+  "formatVersion": 22,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",
