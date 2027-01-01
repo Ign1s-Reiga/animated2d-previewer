@@ -320,6 +320,7 @@ fn read_ik(r: &mut BinaryReader<'_>, ir: &mut SpineIr, report: &mut LoadReport) 
             compress,
             stretch,
             uniform,
+            stretch_zeroes_child_y: true,
         });
     }
     Ok(())
@@ -368,6 +369,7 @@ fn read_transform(r: &mut BinaryReader<'_>, ir: &mut SpineIr) -> Result<(), Deco
             mix_shear_y,
             relative,
             local,
+            shortest_turn: true,
         });
     }
     Ok(())
@@ -1085,7 +1087,7 @@ fn read_ik_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animatio
                         bend_positive,
                         compress,
                         stretch,
-                        interp: Interpolation::Linear,
+                        interp: [Interpolation::Linear; 2],
                     });
                     break;
                 }
@@ -1100,7 +1102,7 @@ fn read_ik_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animatio
                     bend_positive,
                     compress,
                     stretch,
-                    interp: resolve(&raw, 0, time, mix, time2, mix2),
+                    interp: [resolve(&raw, 0, time, mix, time2, mix2); 2],
                 });
                 time = time2;
                 mix = mix2;
@@ -1128,8 +1130,8 @@ fn read_transform_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut A
                 let time2 = r.f32()?;
                 let mixes2 = read_six(r)?;
                 let raw = read_curve(r, 6)?;
-                // The IR carries one curve for the whole keyframe; rotate is the
-                // channel an author is most likely to have eased deliberately.
+                // Only rotate's curve is kept so far and copied to all six; it is
+                // the channel an author is most likely to have eased deliberately.
                 let interp = resolve(&raw, 0, time, mixes[0], time2, mixes2[0]);
                 keys.push(transform_key(time, mixes, interp));
                 time = time2;
@@ -1154,7 +1156,7 @@ fn transform_key(time: f32, m: [f32; 6], interp: Interpolation) -> TransformKey 
         mix_scale_x: m[3],
         mix_scale_y: m[4],
         mix_shear_y: m[5],
-        interp,
+        interp: [interp; 6],
     }
 }
 
@@ -1185,7 +1187,7 @@ fn read_path_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
                                     mix_rotate: m[0],
                                     mix_x: m[1],
                                     mix_y: m[2],
-                                    interp: Interpolation::Linear,
+                                    interp: [Interpolation::Linear; 3],
                                 });
                                 break;
                             }
@@ -1197,7 +1199,7 @@ fn read_path_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
                                 mix_rotate: m[0],
                                 mix_x: m[1],
                                 mix_y: m[2],
-                                interp: resolve(&raw, 0, time, m[0], time2, m2[0]),
+                                interp: [resolve(&raw, 0, time, m[0], time2, m2[0]); 3],
                             });
                             time = time2;
                             m = m2;
@@ -1573,6 +1575,22 @@ mod tests {
         decode_keys(2048).unwrap();
         let err = decode_keys(2049).unwrap_err().to_string();
         assert!(err.contains("draw-order keys"), "{err}");
+    }
+
+    #[test]
+    fn the_4x_decoder_keeps_uniform_on_two_ik_bones_and_zeroes_the_child_y() {
+        for minor in [0, 1] {
+            let mut bytes = empty_default_skin_fixture(minor, 0);
+            let at = bytes.windows(3).position(|w| w == b"\x03ik").expect("the ik constraint");
+            // After the name: order, skin, bone count, bone, target, two
+            // floats, then bend, compress, stretch and uniform.
+            bytes[at + 19] = 1;
+            bytes[at + 5] = 2;
+            bytes.insert(at + 7, 0);
+            let (ir, _) = decode_minor(&bytes, minor).expect("should decode");
+            let c = &ir.ik_constraints[0];
+            assert_eq!((c.bones.len(), c.uniform, c.stretch_zeroes_child_y), (2, true, true), "4.{minor}");
+        }
     }
 
     #[test]

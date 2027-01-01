@@ -22,8 +22,12 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
+use a2d_core::ir::ids::{BoneId, PhysicsConstraintId};
+use a2d_core::ir::spine::{
+    InheritKey, PhysicsConstraint, PhysicsProperty, ScalarKey, SpineIr, Timeline, TransformInherit,
+};
 use a2d_core::sweep::sweep;
-use a2d_core::{AnimatedModel, LoadReport, PlayOptions, RenderList};
+use a2d_core::{AnimatedModel, Interpolation, LoadReport, PlayOptions, RenderList};
 use a2d_pack::{Package, PackageModel};
 
 #[path = "support/mod.rs"]
@@ -119,7 +123,54 @@ fn spine_package() -> Package {
     let (ir, _) = a2d_spine::decode_skeleton(SPINE_JSON.as_bytes(), atlas, &mut report).expect("fixture decodes");
     assert!(!ir.ik_constraints.is_empty() && !ir.transform_constraints.is_empty() && !ir.path_constraints.is_empty());
     assert_eq!(ir.animations.len(), 2, "{report}");
+    let mut ir = ir;
+    add_physics_and_inherit_keys(&mut ir);
     Package::from_spine(ir, "Rig")
+}
+
+/// What no decoder here writes yet, so the sweep damages it too.
+fn add_physics_and_inherit_keys(ir: &mut SpineIr) {
+    ir.physics_constraints.push(PhysicsConstraint {
+        name: "sway".into(),
+        order: 4,
+        skin_required: false,
+        bone: BoneId(5),
+        x: 0.0,
+        y: 0.0,
+        rotate: 1.0,
+        scale_x: 0.0,
+        shear_x: 0.0,
+        limit: 5000.0,
+        fps: 60,
+        inertia: 1.0,
+        strength: 100.0,
+        damping: 1.0,
+        mass_inverse: 1.0,
+        wind: 0.0,
+        gravity: 10.0,
+        mix: 1.0,
+        inertia_global: false,
+        strength_global: false,
+        damping_global: false,
+        mass_global: false,
+        wind_global: true,
+        gravity_global: false,
+        mix_global: false,
+    });
+    let constraint = Some(PhysicsConstraintId(0));
+    ir.animations[0].timelines.extend([
+        Timeline::BoneInherit {
+            bone: BoneId(5),
+            keys: vec![InheritKey { time: 0.25, inherit: TransformInherit::NoScale }],
+        },
+        Timeline::Physics {
+            constraint,
+            property: PhysicsProperty::Wind,
+            keys: vec![ScalarKey { time: 0.0, value: 1.0, interp: Interpolation::Linear }],
+        },
+        Timeline::PhysicsReset { constraint, times: vec![0.5] },
+    ]);
+    ir.rebuild_derived();
 }
 
 #[test]

@@ -64,6 +64,10 @@ define_id! {
     PathConstraintId, u16
 }
 define_id! {
+    /// Index into [`SpineIr::physics_constraints`](crate::ir::spine::SpineIr::physics_constraints).
+    PhysicsConstraintId, u16
+}
+define_id! {
     /// Index into [`Atlas::pages`](crate::ir::atlas::Atlas::pages).
     AtlasPageId, u16
 }

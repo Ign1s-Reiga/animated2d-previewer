@@ -20,7 +20,7 @@ pub mod skeleton;
 
 pub use animation::{
     search_keys, Animation, AttachmentKey, Axes, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventData, EventKey,
-    IkKey, PathMixKey, ScalarKey, Timeline, TransformKey, TwoColorKey, Vec2Key,
+    IkKey, InheritKey, PathMixKey, PhysicsProperty, ScalarKey, Timeline, TransformKey, TwoColorKey, Vec2Key,
 };
 pub use attachment::{
     Attachment, AttachmentKind, BoundingBoxAttachment, ClippingAttachment, LinkedMesh, MeshAttachment, PathAttachment,
@@ -28,14 +28,14 @@ pub use attachment::{
 };
 pub use constraint::{
     build_update_order, ConstraintKind, ConstraintSlot, IkConstraint, PathConstraint, PathPositionMode, PathRotateMode,
-    PathSpacingMode, TransformConstraint,
+    PathSpacingMode, PhysicsConstraint, TransformConstraint,
 };
 pub use skeleton::{Bone, BoneLocal, SkeletonMetadata, Skin, SkinEntry, Slot, TransformInherit, DEFAULT_SKIN};
 
 use crate::ir::atlas::Atlas;
 use crate::ir::ids::{
-    AtlasPageId, AtlasRegionId, AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, SkinId, SlotId,
-    TransformConstraintId,
+    AtlasPageId, AtlasRegionId, AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, PhysicsConstraintId,
+    SkinId, SlotId, TransformConstraintId,
 };
 use crate::DecodeError;
 
@@ -44,7 +44,7 @@ use crate::DecodeError;
 pub const MAX_FRAME_GEOMETRY: usize = 1 << 20;
 
 /// A fully normalised Spine skeleton.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpineIr {
     pub metadata: SkeletonMetadata,
     /// Parent-before-child, so world transforms need a single forward pass.
@@ -59,12 +59,41 @@ pub struct SpineIr {
     pub ik_constraints: Vec<IkConstraint>,
     pub transform_constraints: Vec<TransformConstraint>,
     pub path_constraints: Vec<PathConstraint>,
+    pub physics_constraints: Vec<PhysicsConstraint>,
+    /// The unit of length of physics. Wind and gravity on x and y are
+    /// multiplied by it, whatever the bone's length; for rotation the bone's
+    /// length is divided by it. Scale does not use it.
+    pub reference_scale: f32,
     /// Sorted by name, so lookup is a binary search.
     pub animations: Vec<Animation>,
     pub events: Vec<EventData>,
     /// Merged constraint evaluation order, built by [`SpineIr::rebuild_derived`].
     pub constraint_order: Vec<ConstraintSlot>,
     pub atlas: Atlas,
+}
+
+/// The reference scale of a source that states none.
+pub const DEFAULT_REFERENCE_SCALE: f32 = 100.0;
+
+impl Default for SpineIr {
+    fn default() -> Self {
+        SpineIr {
+            metadata: SkeletonMetadata::default(),
+            bones: Vec::new(),
+            slots: Vec::new(),
+            skins: Vec::new(),
+            attachments: Vec::new(),
+            ik_constraints: Vec::new(),
+            transform_constraints: Vec::new(),
+            path_constraints: Vec::new(),
+            physics_constraints: Vec::new(),
+            reference_scale: DEFAULT_REFERENCE_SCALE,
+            animations: Vec::new(),
+            events: Vec::new(),
+            constraint_order: Vec::new(),
+            atlas: Atlas::default(),
+        }
+    }
 }
 
 impl SpineIr {
@@ -123,7 +152,7 @@ impl SpineIr {
     pub fn check_handles(&self) -> Result<(), DecodeError> {
         // Whether the handle type can address this index.
         type Addressable = fn(usize) -> bool;
-        let arenas: [(&str, usize, Addressable); 10] = [
+        let arenas: [(&str, usize, Addressable); 11] = [
             ("bones", self.bones.len(), |i| BoneId::from_index(i).is_some()),
             ("slots", self.slots.len(), |i| SlotId::from_index(i).is_some()),
             ("skins", self.skins.len(), |i| SkinId::from_index(i).is_some()),
@@ -133,6 +162,7 @@ impl SpineIr {
                 TransformConstraintId::from_index(i).is_some()
             }),
             ("path constraints", self.path_constraints.len(), |i| PathConstraintId::from_index(i).is_some()),
+            ("physics constraints", self.physics_constraints.len(), |i| PhysicsConstraintId::from_index(i).is_some()),
             ("events", self.events.len(), |i| EventId::from_index(i).is_some()),
             ("atlas pages", self.atlas.pages.len(), |i| AtlasPageId::from_index(i).is_some()),
             ("atlas regions", self.atlas.regions.len(), |i| AtlasRegionId::from_index(i).is_some()),
@@ -199,8 +229,12 @@ impl SpineIr {
         }
         self.animations.sort_by(|a, b| a.name.cmp(&b.name));
         self.atlas.sort_regions();
-        self.constraint_order =
-            build_update_order(&self.ik_constraints, &self.transform_constraints, &self.path_constraints);
+        self.constraint_order = build_update_order(
+            &self.ik_constraints,
+            &self.transform_constraints,
+            &self.path_constraints,
+            &self.physics_constraints,
+        );
     }
 
     /// Total attachment count across all skins, counting shared attachments once.

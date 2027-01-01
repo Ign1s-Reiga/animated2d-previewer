@@ -57,7 +57,12 @@ use serde::{Deserialize, Serialize};
 ///   folder imported before has none. Spine is unchanged.
 /// * 20 -- Cubism `model.bin` gains its underlay, the motion that loops under the
 ///   others; a loose folder imported before has none. Spine is unchanged.
-pub const FORMAT_VERSION: u32 = 20;
+/// * 21 -- Spine `model.bin` gains physics constraints, the reference scale, the
+///   shortest-turn and stretch flags, inherit and physics timelines and one
+///   curve per value on constraint keys. An older package reads with none, a
+///   scale of 100, shortest turn set, the stretch flag clear, `uniform` clear
+///   on two-bone IK and its one curve copied. Cubism is unchanged.
+pub const FORMAT_VERSION: u32 = 21;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

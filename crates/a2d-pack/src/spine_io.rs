@@ -10,8 +10,8 @@
 
 use a2d_core::ir::atlas::{Atlas, AtlasPage, AtlasRegion, TextureFilter, TextureWrap};
 use a2d_core::ir::ids::{
-    AtlasPageId, AtlasRegionId, AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, SkinId, SlotId,
-    TransformConstraintId,
+    AtlasPageId, AtlasRegionId, AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, PhysicsConstraintId,
+    SkinId, SlotId, TransformConstraintId,
 };
 use a2d_core::ir::spine::*;
 use a2d_core::math::Bezier;
@@ -19,9 +19,15 @@ use a2d_core::{BlendMode, DecodeError, Interpolation, Rgb, Rgba, Vec2};
 
 use crate::bin_io::{Reader, Writer};
 
+/// First format with physics constraints, the reference scale, the two
+/// behaviour flags of constraints, inherit keys and one curve per constraint
+/// value.
+const PHYSICS_FORMAT: u32 = 21;
+
 /// Writes a whole skeleton.
 pub fn write(w: &mut Writer, ir: &SpineIr) {
     write_metadata(w, &ir.metadata);
+    w.f32(ir.reference_scale);
     w.seq(&ir.bones, write_bone);
     w.seq(&ir.slots, write_slot);
     w.seq(&ir.skins, write_skin);
@@ -29,24 +35,29 @@ pub fn write(w: &mut Writer, ir: &SpineIr) {
     w.seq(&ir.ik_constraints, write_ik);
     w.seq(&ir.transform_constraints, write_transform);
     w.seq(&ir.path_constraints, write_path);
+    w.seq(&ir.physics_constraints, write_physics);
     w.seq(&ir.events, write_event_data);
     w.seq(&ir.animations, write_animation);
     write_atlas(w, &ir.atlas);
 }
 
-/// Reads a whole skeleton and restores its derived invariants.
-pub fn read(r: &mut Reader<'_>) -> Result<SpineIr, DecodeError> {
+/// Reads a whole skeleton written as format `version` and restores its derived
+/// invariants.
+pub fn read(r: &mut Reader<'_>, version: u32) -> Result<SpineIr, DecodeError> {
+    let new = version >= PHYSICS_FORMAT;
     let mut ir = SpineIr {
         metadata: read_metadata(r)?,
+        reference_scale: if new { r.f32()? } else { DEFAULT_REFERENCE_SCALE },
         bones: r.seq("bone", 24, read_bone)?,
         slots: r.seq("slot", 16, read_slot)?,
         skins: r.seq("skin", 8, read_skin)?,
         attachments: r.seq("attachment", 8, read_attachment)?,
-        ik_constraints: r.seq("ik constraint", 24, read_ik)?,
-        transform_constraints: r.seq("transform constraint", 48, read_transform)?,
+        ik_constraints: r.seq("ik constraint", 24, |r| read_ik(r, version))?,
+        transform_constraints: r.seq("transform constraint", 48, |r| read_transform(r, version))?,
         path_constraints: r.seq("path constraint", 32, read_path)?,
+        physics_constraints: if new { r.seq("physics constraint", 32, read_physics)? } else { Vec::new() },
         events: r.seq("event", 16, read_event_data)?,
-        animations: r.seq("animation", 8, read_animation)?,
+        animations: r.seq("animation", 8, |r| read_animation(r, version))?,
         atlas: read_atlas(r)?,
         constraint_order: Vec::new(),
     };
@@ -113,6 +124,18 @@ fn validate_references(ir: &SpineIr) -> Result<(), DecodeError> {
         missing_bone("path", &c.name, &c.bones, None)?;
         if c.target_slot.index() >= ir.slots.len() {
             return fail(format!("path constraint {:?} targets slot {} which does not exist", c.name, c.target_slot.0));
+        }
+    }
+    for c in &ir.physics_constraints {
+        missing_bone("physics", &c.name, &[c.bone], None)?;
+    }
+    for timeline in ir.animations.iter().flat_map(|a| &a.timelines) {
+        if let Timeline::Physics { constraint: Some(id), .. } | Timeline::PhysicsReset { constraint: Some(id), .. } =
+            timeline
+        {
+            if id.index() >= ir.physics_constraints.len() {
+                return fail(format!("a timeline names physics constraint {} which does not exist", id.0));
+            }
         }
     }
     Ok(())
@@ -228,13 +251,7 @@ fn write_bone(w: &mut Writer, b: &Bone) {
     w.f32(b.setup.rotation);
     write_vec2(w, b.setup.scale);
     write_vec2(w, b.setup.shear);
-    w.u8(match b.inherit {
-        TransformInherit::Normal => 0,
-        TransformInherit::OnlyTranslation => 1,
-        TransformInherit::NoRotationOrReflection => 2,
-        TransformInherit::NoScale => 3,
-        TransformInherit::NoScaleOrReflection => 4,
-    });
+    write_inherit(w, b.inherit);
     w.bool(b.skin_required);
 }
 
@@ -246,9 +263,7 @@ fn read_bone(r: &mut Reader<'_>) -> Result<Bone, DecodeError> {
     let rotation = r.f32()?;
     let scale = read_vec2(r)?;
     let shear = read_vec2(r)?;
-    let ordinal = r.u8()? as u32;
-    let inherit = TransformInherit::from_ordinal(ordinal)
-        .ok_or_else(|| DecodeError::corrupt(format!("unknown transform inherit tag {ordinal}")))?;
+    let inherit = read_inherit(r)?;
     Ok(Bone {
         name,
         parent,
@@ -257,6 +272,22 @@ fn read_bone(r: &mut Reader<'_>) -> Result<Bone, DecodeError> {
         inherit,
         skin_required: r.bool()?,
     })
+}
+
+fn write_inherit(w: &mut Writer, inherit: TransformInherit) {
+    w.u8(match inherit {
+        TransformInherit::Normal => 0,
+        TransformInherit::OnlyTranslation => 1,
+        TransformInherit::NoRotationOrReflection => 2,
+        TransformInherit::NoScale => 3,
+        TransformInherit::NoScaleOrReflection => 4,
+    });
+}
+
+fn read_inherit(r: &mut Reader<'_>) -> Result<TransformInherit, DecodeError> {
+    let ordinal = u32::from(r.u8()?);
+    TransformInherit::from_ordinal(ordinal)
+        .ok_or_else(|| DecodeError::corrupt(format!("unknown transform inherit tag {ordinal}")))
 }
 
 fn write_slot(w: &mut Writer, s: &Slot) {
@@ -491,10 +522,11 @@ fn write_ik(w: &mut Writer, c: &IkConstraint) {
     w.bool(c.compress);
     w.bool(c.stretch);
     w.bool(c.uniform);
+    w.bool(c.stretch_zeroes_child_y);
 }
 
-fn read_ik(r: &mut Reader<'_>) -> Result<IkConstraint, DecodeError> {
-    Ok(IkConstraint {
+fn read_ik(r: &mut Reader<'_>, version: u32) -> Result<IkConstraint, DecodeError> {
+    let mut c = IkConstraint {
         name: r.str()?,
         order: r.u32()?,
         skin_required: r.bool()?,
@@ -506,7 +538,13 @@ fn read_ik(r: &mut Reader<'_>) -> Result<IkConstraint, DecodeError> {
         compress: r.bool()?,
         stretch: r.bool()?,
         uniform: r.bool()?,
-    })
+        stretch_zeroes_child_y: if version >= PHYSICS_FORMAT { r.bool()? } else { false },
+    };
+    // Older packages kept the flag of sources whose two-bone solver ignores it.
+    if version < PHYSICS_FORMAT && c.bones.len() >= 2 {
+        c.uniform = false;
+    }
+    Ok(c)
 }
 
 fn write_transform(w: &mut Writer, c: &TransformConstraint) {
@@ -523,9 +561,10 @@ fn write_transform(w: &mut Writer, c: &TransformConstraint) {
     }
     w.bool(c.relative);
     w.bool(c.local);
+    w.bool(c.shortest_turn);
 }
 
-fn read_transform(r: &mut Reader<'_>) -> Result<TransformConstraint, DecodeError> {
+fn read_transform(r: &mut Reader<'_>, version: u32) -> Result<TransformConstraint, DecodeError> {
     Ok(TransformConstraint {
         name: r.str()?,
         order: r.u32()?,
@@ -546,6 +585,7 @@ fn read_transform(r: &mut Reader<'_>) -> Result<TransformConstraint, DecodeError
         mix_shear_y: r.f32()?,
         relative: r.bool()?,
         local: r.bool()?,
+        shortest_turn: if version >= PHYSICS_FORMAT { r.bool()? } else { true },
     })
 }
 
@@ -617,6 +657,66 @@ fn read_path(r: &mut Reader<'_>) -> Result<PathConstraint, DecodeError> {
     })
 }
 
+fn write_physics(w: &mut Writer, c: &PhysicsConstraint) {
+    w.str(&c.name);
+    w.u32(c.order);
+    w.bool(c.skin_required);
+    w.u16(c.bone.0);
+    for v in [c.x, c.y, c.rotate, c.scale_x, c.shear_x, c.limit] {
+        w.f32(v);
+    }
+    w.u8(c.fps);
+    for v in [c.inertia, c.strength, c.damping, c.mass_inverse, c.wind, c.gravity, c.mix] {
+        w.f32(v);
+    }
+    for v in [
+        c.inertia_global,
+        c.strength_global,
+        c.damping_global,
+        c.mass_global,
+        c.wind_global,
+        c.gravity_global,
+        c.mix_global,
+    ] {
+        w.bool(v);
+    }
+}
+
+fn read_physics(r: &mut Reader<'_>) -> Result<PhysicsConstraint, DecodeError> {
+    let c = PhysicsConstraint {
+        name: r.str()?,
+        order: r.u32()?,
+        skin_required: r.bool()?,
+        bone: BoneId(r.u16()?),
+        x: r.f32()?,
+        y: r.f32()?,
+        rotate: r.f32()?,
+        scale_x: r.f32()?,
+        shear_x: r.f32()?,
+        limit: r.f32()?,
+        fps: r.u8()?,
+        inertia: r.f32()?,
+        strength: r.f32()?,
+        damping: r.f32()?,
+        mass_inverse: r.f32()?,
+        wind: r.f32()?,
+        gravity: r.f32()?,
+        mix: r.f32()?,
+        inertia_global: r.bool()?,
+        strength_global: r.bool()?,
+        damping_global: r.bool()?,
+        mass_global: r.bool()?,
+        wind_global: r.bool()?,
+        gravity_global: r.bool()?,
+        mix_global: r.bool()?,
+    };
+    // A simulation of no steps a second would never catch up with the time.
+    if c.fps == 0 {
+        return Err(DecodeError::corrupt(format!("physics constraint {:?} takes 0 steps a second", c.name)));
+    }
+    Ok(c)
+}
+
 // ---------------------------------------------------------------- animations
 
 fn write_event_data(w: &mut Writer, e: &EventData) {
@@ -679,8 +779,48 @@ fn write_animation(w: &mut Writer, a: &Animation) {
     w.seq(&a.timelines, write_timeline);
 }
 
-fn read_animation(r: &mut Reader<'_>) -> Result<Animation, DecodeError> {
-    Ok(Animation { name: r.str()?, duration: r.f32()?, timelines: r.seq("timeline", 5, read_timeline)? })
+fn read_animation(r: &mut Reader<'_>, version: u32) -> Result<Animation, DecodeError> {
+    Ok(Animation {
+        name: r.str()?,
+        duration: r.f32()?,
+        timelines: r.seq("timeline", 5, |r| read_timeline(r, version))?,
+    })
+}
+
+/// The curves of one constraint key. Older formats hold one for all values.
+fn read_curves<const N: usize>(r: &mut Reader<'_>, version: u32) -> Result<[Interpolation; N], DecodeError> {
+    let mut curves = [read_interp(r)?; N];
+    if version >= PHYSICS_FORMAT {
+        for curve in curves.iter_mut().skip(1) {
+            *curve = read_interp(r)?;
+        }
+    }
+    Ok(curves)
+}
+
+fn write_physics_property(w: &mut Writer, p: PhysicsProperty) {
+    w.u8(match p {
+        PhysicsProperty::Inertia => 0,
+        PhysicsProperty::Strength => 1,
+        PhysicsProperty::Damping => 2,
+        PhysicsProperty::Mass => 3,
+        PhysicsProperty::Wind => 4,
+        PhysicsProperty::Gravity => 5,
+        PhysicsProperty::Mix => 6,
+    });
+}
+
+fn read_physics_property(r: &mut Reader<'_>) -> Result<PhysicsProperty, DecodeError> {
+    Ok(match r.u8()? {
+        0 => PhysicsProperty::Inertia,
+        1 => PhysicsProperty::Strength,
+        2 => PhysicsProperty::Damping,
+        3 => PhysicsProperty::Mass,
+        4 => PhysicsProperty::Wind,
+        5 => PhysicsProperty::Gravity,
+        6 => PhysicsProperty::Mix,
+        other => return Err(DecodeError::corrupt(format!("unknown physics property tag {other}"))),
+    })
 }
 
 fn write_timeline(w: &mut Writer, t: &Timeline) {
@@ -775,7 +915,9 @@ fn write_timeline(w: &mut Writer, t: &Timeline) {
                 w.bool(k.bend_positive);
                 w.bool(k.compress);
                 w.bool(k.stretch);
-                write_interp(w, k.interp);
+                for i in k.interp {
+                    write_interp(w, i);
+                }
             });
         }
         Timeline::TransformConstraint { constraint, keys } => {
@@ -786,7 +928,9 @@ fn write_timeline(w: &mut Writer, t: &Timeline) {
                 for v in [k.mix_rotate, k.mix_x, k.mix_y, k.mix_scale_x, k.mix_scale_y, k.mix_shear_y] {
                     w.f32(v);
                 }
-                write_interp(w, k.interp);
+                for i in k.interp {
+                    write_interp(w, i);
+                }
             });
         }
         Timeline::PathPosition { constraint, keys } => {
@@ -807,8 +951,29 @@ fn write_timeline(w: &mut Writer, t: &Timeline) {
                 w.f32(k.mix_rotate);
                 w.f32(k.mix_x);
                 w.f32(k.mix_y);
-                write_interp(w, k.interp);
+                for i in k.interp {
+                    write_interp(w, i);
+                }
             });
+        }
+        Timeline::BoneInherit { bone, keys } => {
+            w.u8(16);
+            w.u16(bone.0);
+            w.seq(keys, |w, k| {
+                w.f32(k.time);
+                write_inherit(w, k.inherit);
+            });
+        }
+        Timeline::Physics { constraint, property, keys } => {
+            w.u8(17);
+            w.opt(*constraint, |w, id| w.u16(id.0));
+            write_physics_property(w, *property);
+            w.seq(keys, write_scalar_key);
+        }
+        Timeline::PhysicsReset { constraint, times } => {
+            w.u8(18);
+            w.opt(*constraint, |w, id| w.u16(id.0));
+            w.f32_seq(times);
         }
     }
 }
@@ -841,7 +1006,7 @@ fn read_vec2_keys(r: &mut Reader<'_>) -> Result<Vec<Vec2Key>, DecodeError> {
     })
 }
 
-fn read_timeline(r: &mut Reader<'_>) -> Result<Timeline, DecodeError> {
+fn read_timeline(r: &mut Reader<'_>, version: u32) -> Result<Timeline, DecodeError> {
     Ok(match r.u8()? {
         0 => Timeline::BoneRotate { bone: BoneId(r.u16()?), keys: read_scalar_keys(r)? },
         1 => Timeline::BoneTranslate { bone: BoneId(r.u16()?), axes: read_axes(r)?, keys: read_vec2_keys(r)? },
@@ -912,7 +1077,7 @@ fn read_timeline(r: &mut Reader<'_>) -> Result<Timeline, DecodeError> {
                     bend_positive: r.bool()?,
                     compress: r.bool()?,
                     stretch: r.bool()?,
-                    interp: read_interp(r)?,
+                    interp: read_curves(r, version)?,
                 })
             })?,
         },
@@ -927,7 +1092,7 @@ fn read_timeline(r: &mut Reader<'_>) -> Result<Timeline, DecodeError> {
                     mix_scale_x: r.f32()?,
                     mix_scale_y: r.f32()?,
                     mix_shear_y: r.f32()?,
-                    interp: read_interp(r)?,
+                    interp: read_curves(r, version)?,
                 })
             })?,
         },
@@ -941,10 +1106,22 @@ fn read_timeline(r: &mut Reader<'_>) -> Result<Timeline, DecodeError> {
                     mix_rotate: r.f32()?,
                     mix_x: r.f32()?,
                     mix_y: r.f32()?,
-                    interp: read_interp(r)?,
+                    interp: read_curves(r, version)?,
                 })
             })?,
         },
+        16 if version >= PHYSICS_FORMAT => Timeline::BoneInherit {
+            bone: BoneId(r.u16()?),
+            keys: r.seq("keyframe", 5, |r| Ok(InheritKey { time: r.f32()?, inherit: read_inherit(r)? }))?,
+        },
+        17 if version >= PHYSICS_FORMAT => Timeline::Physics {
+            constraint: r.opt(|r| r.u16())?.map(PhysicsConstraintId),
+            property: read_physics_property(r)?,
+            keys: read_scalar_keys(r)?,
+        },
+        18 if version >= PHYSICS_FORMAT => {
+            Timeline::PhysicsReset { constraint: r.opt(|r| r.u16())?.map(PhysicsConstraintId), times: r.f32_seq()? }
+        }
         other => return Err(DecodeError::corrupt(format!("unknown timeline tag {other}"))),
     })
 }

@@ -229,7 +229,8 @@ fn read_ik(r: &mut BinaryReader<'_>, ir: &mut SpineIr, report: &mut LoadReport) 
         let bend_positive = r.i8()? > 0;
         let compress = r.bool()?;
         let stretch = r.bool()?;
-        let uniform = r.bool()?;
+        // The 3.x two-bone solver does not know `uniform`.
+        let uniform = r.bool()? && bones.len() < 2;
         if bones.len() > 2 {
             report.warn(Degradation::UnsupportedConstraint {
                 name: name.clone(),
@@ -248,6 +249,7 @@ fn read_ik(r: &mut BinaryReader<'_>, ir: &mut SpineIr, report: &mut LoadReport) 
             compress,
             stretch,
             uniform,
+            stretch_zeroes_child_y: false,
         });
     }
     Ok(())
@@ -295,6 +297,7 @@ fn read_transform(r: &mut BinaryReader<'_>, ir: &mut SpineIr) -> Result<(), Deco
             mix_shear_y: mix_shear,
             relative,
             local,
+            shortest_turn: true,
         });
     }
     Ok(())
@@ -783,7 +786,7 @@ fn read_animation(
             let compress = r.bool()?;
             let stretch = r.bool()?;
             let interp = if i < frames - 1 { read_curve(r)? } else { Interpolation::Linear };
-            keys.push(IkKey { time, mix, softness, bend_positive, compress, stretch, interp });
+            keys.push(IkKey { time, mix, softness, bend_positive, compress, stretch, interp: [interp; 2] });
         }
         anim.timelines.push(Timeline::IkConstraint { constraint, keys });
     }
@@ -808,7 +811,7 @@ fn read_animation(
                 mix_scale_x: mix_scale,
                 mix_scale_y: mix_scale,
                 mix_shear_y: mix_shear,
-                interp,
+                interp: [interp; 6],
             });
         }
         anim.timelines.push(Timeline::TransformConstraint { constraint, keys });
@@ -842,7 +845,13 @@ fn read_animation(
                         let mix_rotate = r.f32()?;
                         let mix_translate = r.f32()?;
                         let interp = if i < frames - 1 { read_curve(r)? } else { Interpolation::Linear };
-                        keys.push(PathMixKey { time, mix_rotate, mix_x: mix_translate, mix_y: mix_translate, interp });
+                        keys.push(PathMixKey {
+                            time,
+                            mix_rotate,
+                            mix_x: mix_translate,
+                            mix_y: mix_translate,
+                            interp: [interp; 3],
+                        });
                     }
                     anim.timelines.push(Timeline::PathMix { constraint, keys });
                 }

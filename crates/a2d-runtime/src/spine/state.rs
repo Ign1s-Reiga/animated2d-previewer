@@ -1603,6 +1603,7 @@ mod fade_tests {
                 compress: false,
                 stretch: false,
                 uniform: false,
+                stretch_zeroes_child_y: false,
             }],
             transform_constraints: vec![TransformConstraint {
                 name: "tc".into(),
@@ -1624,6 +1625,7 @@ mod fade_tests {
                 mix_shear_y: 0.0,
                 relative: false,
                 local: false,
+                shortest_turn: true,
             }],
             path_constraints: vec![PathConstraint {
                 name: "pc".into(),
@@ -1791,7 +1793,7 @@ mod fade_tests {
                     bend_positive: true,
                     compress: false,
                     stretch: false,
-                    interp: Interpolation::Linear,
+                    interp: [Interpolation::Linear; 2],
                 }],
             },
             Timeline::TransformConstraint {
@@ -1804,7 +1806,7 @@ mod fade_tests {
                     mix_scale_x: 0.7,
                     mix_scale_y: 0.6,
                     mix_shear_y: 0.5,
-                    interp: Interpolation::Linear,
+                    interp: [Interpolation::Linear; 6],
                 }],
             },
             Timeline::PathPosition { constraint: PathConstraintId(0), keys: vec![key(0.0, 10.0)] },
@@ -1816,7 +1818,7 @@ mod fade_tests {
                     mix_rotate: 0.4,
                     mix_x: 0.3,
                     mix_y: 0.2,
-                    interp: Interpolation::Linear,
+                    interp: [Interpolation::Linear; 3],
                 }],
             },
         ]
@@ -1965,7 +1967,7 @@ mod fade_tests {
                 bend_positive: bend,
                 compress,
                 stretch,
-                interp: Interpolation::Linear,
+                interp: [Interpolation::Linear; 2],
             }],
         };
         let got = |pose: &SkeletonPose| (pose.ik[0].bend_positive, pose.ik[0].compress, pose.ik[0].stretch);

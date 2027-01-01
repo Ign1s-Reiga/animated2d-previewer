@@ -383,6 +383,9 @@ fn apply_timeline(
             p.mix_x = lerp(from[1], k.mix_x, alpha);
             p.mix_y = lerp(from[2], k.mix_y, alpha);
         }
+
+        // Stored, not played yet.
+        Timeline::BoneInherit { .. } | Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => {}
     }
 }
 
@@ -391,7 +394,8 @@ fn interpolate_path_mix(keys: &[PathMixKey], i: usize, time: f32) -> PathMixKey 
     let a = keys[i];
     let Some(t) = span_t(keys, i, time, |k| k.time) else { return a };
     let b = keys[i + 1];
-    let t = a.interp.apply(t);
+    // One curve for all values until per-value curves are played.
+    let t = a.interp[0].apply(t);
     PathMixKey {
         mix_rotate: lerp(a.mix_rotate, b.mix_rotate, t),
         mix_x: lerp(a.mix_x, b.mix_x, t),
@@ -577,7 +581,7 @@ fn interpolate_ik(keys: &[IkKey], i: usize, time: f32) -> IkKey {
     let a = keys[i];
     let Some(t) = span_t(keys, i, time, |k| k.time) else { return a };
     let b = keys[i + 1];
-    let t = a.interp.apply(t);
+    let t = a.interp[0].apply(t);
     IkKey { mix: lerp(a.mix, b.mix, t), softness: lerp(a.softness, b.softness, t), ..a }
 }
 
@@ -585,7 +589,7 @@ fn interpolate_transform(keys: &[TransformKey], i: usize, time: f32) -> Transfor
     let a = keys[i];
     let Some(t) = span_t(keys, i, time, |k| k.time) else { return a };
     let b = keys[i + 1];
-    let t = a.interp.apply(t);
+    let t = a.interp[0].apply(t);
     TransformKey {
         mix_rotate: lerp(a.mix_rotate, b.mix_rotate, t),
         mix_x: lerp(a.mix_x, b.mix_x, t),

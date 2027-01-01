@@ -225,6 +225,12 @@ fn check_constraints(ir: &SpineIr, report: &mut LoadReport) {
         }
         check_path_coverage(ir, c, report);
     }
+    for c in &ir.physics_constraints {
+        report.warn(Degradation::UnsupportedConstraint { name: c.name.clone(), kind: "physics".into() });
+        if bone_missing(&c.bone) {
+            report.warn(Degradation::MissingReference { kind: "physics constraint bone".into(), name: c.name.clone() });
+        }
+    }
 }
 
 /// Fewest control points a path attachment needs before the runtime can cut a
@@ -280,7 +286,7 @@ fn check_path_coverage(ir: &SpineIr, c: &PathConstraint, report: &mut LoadReport
 
 /// Whether the runtime applies a timeline of this type.
 ///
-/// Every timeline the IR can hold is applied today. The match is exhaustive on
+/// Inherit keys and physics are stored and not played yet. The match is exhaustive on
 /// purpose: a timeline type added to the IR does not compile here until someone
 /// decides whether the runtime plays it, so `validate` cannot fall silent about
 /// a type it has never heard of.
@@ -302,6 +308,7 @@ fn runtime_applies(timeline: &Timeline) -> bool {
         | Timeline::PathPosition { .. }
         | Timeline::PathSpacing { .. }
         | Timeline::PathMix { .. } => true,
+        Timeline::BoneInherit { .. } | Timeline::Physics { .. } | Timeline::PhysicsReset { .. } => false,
     }
 }
 
@@ -338,8 +345,9 @@ fn check_timelines(ir: &SpineIr, report: &mut LoadReport) {
 ///
 /// Playback skips a timeline whose target is out of range without a word, so
 /// this is the only place the gap is said out loud. A package read from disk
-/// does not range-check timelines, and the binary decoders take timeline
-/// targets as raw indices, so an out-of-range one can reach here.
+/// range-checks only the constraint of a physics timeline, and the binary
+/// decoders take timeline targets as raw indices, so an out-of-range one can
+/// reach here.
 fn check_timeline_targets(ir: &SpineIr, animation: &str, timeline: &Timeline, report: &mut LoadReport) {
     let mut check = |what: &str, index: usize, len: usize| {
         if index >= len {
@@ -353,7 +361,8 @@ fn check_timeline_targets(ir: &SpineIr, animation: &str, timeline: &Timeline, re
         Timeline::BoneRotate { bone, .. }
         | Timeline::BoneTranslate { bone, .. }
         | Timeline::BoneScale { bone, .. }
-        | Timeline::BoneShear { bone, .. } => check("bone", bone.index(), ir.bones.len()),
+        | Timeline::BoneShear { bone, .. }
+        | Timeline::BoneInherit { bone, .. } => check("bone", bone.index(), ir.bones.len()),
         Timeline::SlotColor { slot, .. }
         | Timeline::SlotTwoColor { slot, .. }
         | Timeline::SlotAlpha { slot, .. }
@@ -383,6 +392,11 @@ fn check_timeline_targets(ir: &SpineIr, animation: &str, timeline: &Timeline, re
         | Timeline::PathSpacing { constraint, .. }
         | Timeline::PathMix { constraint, .. } => {
             check("path constraint", constraint.index(), ir.path_constraints.len())
+        }
+        Timeline::Physics { constraint, .. } | Timeline::PhysicsReset { constraint, .. } => {
+            if let Some(constraint) = constraint {
+                check("physics constraint", constraint.index(), ir.physics_constraints.len())
+            }
         }
     }
 }
@@ -867,6 +881,7 @@ mod tests {
             mix_shear_y: 1.0,
             relative,
             local,
+            shortest_turn: true,
         }
     }
 
@@ -883,6 +898,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         }
     }
 
@@ -1056,6 +1072,58 @@ mod tests {
             assert!(text.contains(expected), "expected {expected:?} in:\n{text}");
             assert!(text.contains("77 (in animation \"idle\")"), "{text}");
         }
+    }
+
+    #[test]
+    fn physics_and_inherit_keys_are_reported_as_not_played() {
+        use a2d_core::ir::ids::PhysicsConstraintId;
+        let far = Some(PhysicsConstraintId(7));
+        let mut ir = healthy();
+        ir.physics_constraints.push(PhysicsConstraint {
+            name: "hair".into(),
+            order: 0,
+            skin_required: false,
+            bone: BoneId(42),
+            x: 0.0,
+            y: 0.0,
+            rotate: 1.0,
+            scale_x: 0.0,
+            shear_x: 0.0,
+            limit: 5000.0,
+            fps: 60,
+            inertia: 1.0,
+            strength: 100.0,
+            damping: 1.0,
+            mass_inverse: 1.0,
+            wind: 0.0,
+            gravity: 0.0,
+            mix: 1.0,
+            inertia_global: false,
+            strength_global: false,
+            damping_global: false,
+            mass_global: false,
+            wind_global: false,
+            gravity_global: false,
+            mix_global: false,
+        });
+        ir.animations[0].timelines.extend([
+            Timeline::BoneInherit { bone: BoneId(42), keys: vec![] },
+            Timeline::Physics { constraint: far, property: PhysicsProperty::Mix, keys: vec![] },
+            Timeline::PhysicsReset { constraint: far, times: vec![] },
+        ]);
+        let text = run(&ir, &page_file());
+        for expected in [
+            "physics constraint \"hair\" unsupported",
+            "missing physics constraint bone: hair",
+            "bone inherit",
+            "missing bone for bone inherit timeline",
+            "physics reset",
+            "missing physics constraint for physics timeline",
+            "missing physics constraint for physics reset timeline",
+        ] {
+            assert!(text.contains(expected), "expected {expected:?} in:\n{text}");
+        }
+        assert_eq!(text.matches("unsupported").count(), 4, "{text}");
     }
 
     #[test]

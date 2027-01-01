@@ -582,6 +582,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_3x_decoder_keeps_uniform_on_one_ik_bone_and_clears_it_on_two() {
+        let mut one = fixture(true);
+        let at = one.windows(4).position(|w| w == b"\x04aim").expect("the ik constraint");
+        // After the name: order, skin, bone count, bone, target, two floats,
+        // then bend, compress, stretch and uniform.
+        one[at + 20] = 1;
+        let mut two = one.clone();
+        two[at + 6] = 2;
+        two.insert(at + 8, 1);
+        for (bytes, bones) in [(one, 1), (two, 2)] {
+            let d = crate::detect::detect(&bytes).expect("detectable");
+            let ir = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).expect("decodable");
+            let c = &ir.ik_constraints[0];
+            assert_eq!((c.bones.len(), c.uniform, c.stretch_zeroes_child_y), (bones, bones == 1, false));
+        }
+    }
+
+    #[test]
     fn the_transform_constraint_expands_grouped_mixes_per_axis() {
         let (ir, _) = decode_fixture(true);
         let c = &ir.transform_constraints[0];
