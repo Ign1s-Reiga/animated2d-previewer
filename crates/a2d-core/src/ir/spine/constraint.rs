@@ -49,11 +49,10 @@ pub struct IkConstraint {
     pub stretch: bool,
     /// Apply stretch to both axes rather than along the bone only; for two
     /// bones the parent's y. Decoders clear it on two bones where the source's
-    /// solver ignores it there. The runtime ignores it for two bones so far.
+    /// solver ignores it there.
     pub uniform: bool,
     /// Two bones: whenever `stretch` is on, the child sits at local y 0.
     /// Without this it does so only where the parent's x and y scale differ.
-    /// The runtime does not act on this yet.
     pub stretch_zeroes_child_y: bool,
 }
 

@@ -40,7 +40,7 @@ weight on its own copy of the pose beneath the track, then mixes the two poses b
   neither side has one), IK mix and softness, transform mixes, path position, spacing and mixes**
   lerp. Deform lerps with a missing value counting as 0; if the two sides show different
   attachments the outgoing deform counts as zeros.
-- **Attachments, draw order and IK flags** do not interpolate. They follow the incoming side from
+- **Attachments, draw order, inherit modes and IK flags** do not interpolate. They follow the incoming side from
   the first faded frame, or what the tracks below left (setup on the lowest track) if it does not key
   them.
 - **A fade that starts while another is running** (a switch with a mix, or a queued takeover)
@@ -50,8 +50,8 @@ weight on its own copy of the pose beneath the track, then mixes the two poses b
   bone only a lower track keys is held at its last shown value and eases to the live lower track
   over the new fade. If the running fade was never shown (two switches with no frame between),
   the new fade fades out of what the earlier one was fading out of, still playing, with its clock
-  starting now. Directions start fresh, attachments, draw order and IK flags follow the incoming
-  side, and the deform rule uses the held pose's attachment. A third interruption works the same
+  starting now. Directions start fresh, attachments, draw order, inherit modes and IK flags follow
+  the incoming side, and the deform rule uses the held pose's attachment. A third interruption works the same
   way. A fade that has already completed leaves the live entry as the outgoing side. This is the
   Cubism model's rule for a switch by hand, not checked against the official Spine runtime. At a
   queued takeover Cubism freezes the mix at the takeover moment, where this holds the last frame
@@ -82,9 +82,11 @@ Known limits, none of them checked against the official runtime:
   once (the pose drops to the incoming animation alone); in the second case the interrupted
   entry's later events do not fire.
 - Rotation is mixed along the short way, so the result can sit a multiple of 360 degrees away from
-  the incoming value. Transform constraints in relative-local mode scale the raw target angle, so
+  the incoming value. Transform constraints in relative-local mode, and absolute-local ones
+  from 4.2, scale the raw target angle, so
   the constrained bone can jump when such a fade ends (a target going 0 to 360 with a rotate mix of
-  0.5 shows no turn during the fade and then 180). The constraint is unchanged.
+  0.5 shows no turn during the fade and then 180).
+  The constraints are unchanged.
 
 ## 4.0 and 4.1 binary layouts
 
@@ -104,8 +106,8 @@ Known limits, none of them checked against the official runtime:
 ## What 4.2 added, as the IR holds it
 
 From reading the reference runtimes, not compared with a real 4.2 file. The 4.2 binary layout
-is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown. The flags
-below are stored and not yet played.
+is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown. Physics
+constraints and the reference scale are stored and not yet played.
 
 - **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
   round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
@@ -126,9 +128,8 @@ From reading the reference runtimes, not compared with a real file.
 
 - **Child y:** 4.0, 4.1 and 4.2 put the child at local y 0 whenever `stretch` is on; 3.8 only
   when the parent's x and y scale differ. `IkConstraint::stretch_zeroes_child_y` is set by the
-  4.x decoders and clear for 3.x, 2.x and packages below format 21. The runtime does not act on
-  it yet.
+  4.x decoders and clear for 3.x, 2.x and packages below format 21.
 - **`uniform`:** in 4.x it also scales the parent's y; the 3.8 two-bone solver does not know it.
   The decoders before 4.x, and the package reader below format 21, clear it on two-bone
   constraints, so the IR's `uniform` means one thing. An older package of a 4.x source loses it
-  too until imported again. The runtime ignores it for two bones.
+  too until imported again.
