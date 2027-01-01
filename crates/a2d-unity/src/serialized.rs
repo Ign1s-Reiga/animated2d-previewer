@@ -1,14 +1,15 @@
 //! Unity's serialized file: the object table inside a bundle node.
 //!
 //! The header is big-endian and declares the byte order of everything after it.
-//! Layout, by file version (2022.3 writes version 22):
+//! Layout, by file version (2022.3 writes version 22; files from before version 17
+//! have other object and type entries and are refused):
 //!
 //! ```text
 //! u32   metadata size          (superseded at v22)
 //! u32   file size              (superseded at v22)
 //! u32   version
 //! u32   data offset            (superseded at v22)
-//! v>=9: u8 endianness, u8[3] reserved
+//! u8    endianness, u8[3] reserved
 //! v>=22: u32 metadata size, i64 file size, i64 data offset, i64 unknown
 //! ```
 //!
@@ -177,6 +178,11 @@ impl SerializedFile {
         let mut metadata_size = r.u32()? as u64;
         let mut file_size = r.u32()? as u64;
         let version = r.u32()?;
+        if version < 17 {
+            return Err(DecodeError::UnsupportedFormat(format!(
+                "Unity serialized file version {version}; only version 17 and later (about Unity 5.5) can be read"
+            )));
+        }
         let mut data_offset = r.u32()? as u64;
 
         if version >= 22 {
@@ -188,7 +194,7 @@ impl SerializedFile {
             r.skip(8)?; // reserved
                         // Metadata is little-endian from here in every 22+ file seen.
             r.set_endian(Endian::Little);
-        } else if version >= 9 {
+        } else {
             let big_endian = r.u8()? != 0;
             r.skip(3)?;
             r.set_endian(if big_endian { Endian::Big } else { Endian::Little });
@@ -202,14 +208,14 @@ impl SerializedFile {
             )));
         }
 
-        let unity_version = if version >= 7 { r.cstring()? } else { String::new() };
-        let target_platform = if version >= 8 { r.i32()? } else { 0 };
-        let has_type_tree = if version >= 13 { r.bool()? } else { true };
+        let unity_version = r.cstring()?;
+        let target_platform = r.i32()?;
+        let has_type_tree = r.bool()?;
 
         let types = read_types(&mut r, version, has_type_tree)?;
         let objects = read_objects(&mut r, version, &types)?;
-        read_script_types(&mut r, version)?;
-        let externals = read_externals(&mut r, version)?;
+        read_script_types(&mut r)?;
+        let externals = read_externals(&mut r)?;
 
         Ok(SerializedFile {
             version,
@@ -244,22 +250,14 @@ fn read_type(
     is_ref_type: bool,
 ) -> Result<TypeEntry, DecodeError> {
     let class_id = ClassId(r.i32()?);
-    let is_stripped = if version >= 16 { r.bool()? } else { false };
-    let script_type_index = if version >= 17 { r.i16()? } else { -1 };
+    let is_stripped = r.bool()?;
+    let script_type_index = r.i16()?;
 
-    if version >= 13 {
-        let needs_script_hash = if is_ref_type {
-            script_type_index >= 0
-        } else {
-            // Pre-16 files hashed every negative class id; from 16 the marker is
-            // MonoBehaviour itself.
-            (version < 16 && class_id.0 < 0) || (version >= 16 && class_id == ClassId::MONO_BEHAVIOUR)
-        };
-        if needs_script_hash {
-            r.skip(16)?; // script id hash
-        }
-        r.skip(16)?; // old type hash
+    let needs_script_hash = if is_ref_type { script_type_index >= 0 } else { class_id == ClassId::MONO_BEHAVIOUR };
+    if needs_script_hash {
+        r.skip(16)?; // script id hash
     }
+    r.skip(16)?; // old type hash
 
     if has_type_tree {
         skip_type_tree(r, version)?;
@@ -289,17 +287,12 @@ fn read_type(
 /// Nothing here needs the schema — the objects that matter are parsed by hand
 /// from their class — but the bytes have to be consumed to stay in step.
 fn skip_type_tree(r: &mut Reader<'_>, version: u32) -> Result<(), DecodeError> {
-    if version < 12 && version != 10 {
-        return Err(DecodeError::corrupt(format!(
-            "type trees in file version {version} use the older recursive layout, which is not read here"
-        )));
-    }
     let node_count = r.i32()?;
     let string_size = r.i32()?;
     if node_count < 0 || string_size < 0 {
         return Err(DecodeError::corrupt("a type tree declares a negative size".to_string()));
     }
-    // Each node is 24 bytes at version 12+, 32 from version 19.
+    // Each node is 24 bytes, 32 from version 19.
     let node_size = if version >= 19 { 32 } else { 24 };
     r.skip(node_count as usize * node_size)?;
     r.skip(string_size as usize)?;
@@ -313,10 +306,8 @@ fn read_objects(r: &mut Reader<'_>, version: u32, types: &[TypeEntry]) -> Result
     }
     let mut out = Vec::with_capacity(count.min(65536) as usize);
     for _ in 0..count {
-        if version >= 14 {
-            r.align(4)?;
-        }
-        let path_id = if version >= 14 { r.i64()? } else { r.i32()? as i64 };
+        r.align(4)?;
+        let path_id = r.i64()?;
         let byte_start = if version >= 22 { r.u64()? } else { r.u32()? as u64 };
         let byte_size = r.u32()?;
         let type_index = r.i32()?;
@@ -329,40 +320,29 @@ fn read_objects(r: &mut Reader<'_>, version: u32, types: &[TypeEntry]) -> Result
     Ok(out)
 }
 
-fn read_script_types(r: &mut Reader<'_>, version: u32) -> Result<(), DecodeError> {
-    if version < 11 {
-        return Ok(());
-    }
+fn read_script_types(r: &mut Reader<'_>) -> Result<(), DecodeError> {
     let count = r.i32()?;
     if !(0..=1_000_000).contains(&count) {
         return Err(DecodeError::corrupt(format!("the file declares {count} script types")));
     }
     for _ in 0..count {
         r.i32()?; // local serialized file index
-        if version < 14 {
-            r.i32()?;
-        } else {
-            r.align(4)?;
-            r.i64()?;
-        }
+        r.align(4)?;
+        r.i64()?;
     }
     Ok(())
 }
 
-fn read_externals(r: &mut Reader<'_>, version: u32) -> Result<Vec<External>, DecodeError> {
+fn read_externals(r: &mut Reader<'_>) -> Result<Vec<External>, DecodeError> {
     let count = r.i32()?;
     if !(0..=1_000_000).contains(&count) {
         return Err(DecodeError::corrupt(format!("the file declares {count} externals")));
     }
     let mut out = Vec::with_capacity(count.min(1024) as usize);
     for _ in 0..count {
-        if version >= 6 {
-            let _temp = r.cstring()?;
-        }
-        if version >= 5 {
-            r.skip(16)?; // guid
-            r.i32()?; // type
-        }
+        let _temp = r.cstring()?;
+        r.skip(16)?; // guid
+        r.i32()?; // type
         out.push(External { path: r.cstring()? });
     }
     Ok(out)
@@ -391,8 +371,21 @@ mod tests {
 
     #[test]
     fn a_truncated_header_is_an_error_and_never_a_panic() {
+        let mut bytes = [0u8; 64];
+        bytes[11] = 22; // the version, big-endian
         for cut in 0..64 {
-            let _ = SerializedFile::parse(&vec![0u8; cut]);
+            let _ = SerializedFile::parse(&bytes[..cut]);
+        }
+    }
+
+    #[test]
+    fn files_from_before_version_17_are_refused_by_their_version() {
+        for (version, refused) in [(15u32, true), (16, true), (17, false)] {
+            let mut b = [0u32, 0, version, 0].map(u32::to_be_bytes).concat();
+            b.extend_from_slice(&[0; 64]);
+            let result = SerializedFile::parse(&b);
+            assert_eq!(matches!(result, Err(DecodeError::UnsupportedFormat(_))), refused, "{version}: {result:?}");
+            assert_eq!(result.is_ok(), !refused, "{version}: {result:?}");
         }
     }
 
