@@ -8,9 +8,10 @@
 
 use std::collections::VecDeque;
 
-use a2d_core::ir::spine::SpineIr;
+use a2d_core::ir::spine::{SpineIr, Timeline};
 
 use crate::spine::apply::{apply_animation, collect_animation_events, FiredEvent, MixBlend};
+use crate::spine::physics::PhysicsState;
 use crate::spine::pose::SkeletonPose;
 
 /// One animation playing on a track.
@@ -32,6 +33,9 @@ pub struct TrackEntry {
     /// For a queued entry: the takeover happens when the entry ahead of it
     /// reaches this time within its current pass. `None` is the end of the pass.
     pub handover_at: Option<f32>,
+    /// The raw time up to which physics reset keys have fired; negative before
+    /// any, so that a key at 0 counts.
+    reset_from: f32,
     /// Whether the entry has been advanced yet. A backwards entry starts at the
     /// end of its animation, which is only known on its first step.
     started: bool,
@@ -48,6 +52,7 @@ impl TrackEntry {
             delay: 0.0,
             mix_duration: 0.0,
             handover_at: None,
+            reset_from: -1.0,
             started: false,
         }
     }
@@ -134,6 +139,8 @@ impl TrackEntry {
 /// Where the outgoing pose of a fade that interrupted an earlier fade comes
 /// from. Without one, the outgoing side is `mixing_from` posed live.
 #[derive(Debug, Clone)]
+// One per track at most, and a box would allocate at every switch.
+#[allow(clippy::large_enum_variant)]
 enum Frozen {
     /// The pose the track's mix showed on the last applied frame, held still.
     Pose(SkeletonPose),
@@ -161,6 +168,8 @@ pub struct Track {
     /// last event window, as (animation, previous time, time). Fired by the
     /// next [`AnimationState::apply`] so a large step cannot swallow events.
     final_window: Option<(usize, f32, f32)>,
+    /// The same entry, for the reset keys of its last step.
+    final_entry: Option<TrackEntry>,
     queue: VecDeque<TrackEntry>,
     /// Per-bone rotation turn chosen for the running fade (see
     /// `SkeletonPose::mix_from`). Only holds values while `mixing_from` is set,
@@ -273,10 +282,12 @@ impl AnimationState {
     /// Whether every track shows an animation without length, or none, and no
     /// crossfade runs: the pose stays until another entry, or a delayed one, starts.
     pub fn is_still(&self, ir: &SpineIr) -> bool {
-        self.tracks.iter().all(|track| {
-            let playing = track.current.as_ref().and_then(|e| ir.animations.get(e.animation));
-            track.mixing_from.is_none() && playing.is_none_or(|a| a.duration <= 0.0)
-        })
+        // Physics goes on swinging whatever plays.
+        ir.physics_constraints.is_empty()
+            && self.tracks.iter().all(|track| {
+                let playing = track.current.as_ref().and_then(|e| ir.animations.get(e.animation));
+                track.mixing_from.is_none() && playing.is_none_or(|a| a.duration <= 0.0)
+            })
     }
 
     fn track_mut(&mut self, index: usize) -> &mut Track {
@@ -447,6 +458,7 @@ impl AnimationState {
                 if !entry.looping && entry.has_ended(duration) {
                     track.final_window =
                         Some((entry.animation, entry.last_time_in(duration), entry.animation_time(duration)));
+                    track.final_entry = Some(entry.clone());
                     // A fade out of an older entry has nothing left to fade into.
                     // Its own last window is not fired, as before.
                     track.current = None;
@@ -465,6 +477,7 @@ impl AnimationState {
             outgoing.looping = false;
             outgoing.time -= start;
             outgoing.last_time = before - start;
+            outgoing.reset_from -= start;
 
             // Time past the takeover moment belongs to the incoming entry, and to
             // its crossfade, so the result does not depend on where step
@@ -504,8 +517,33 @@ impl AnimationState {
         }
     }
 
-    /// Rebuilds the pose from the setup pose plus every active track.
+    /// Rebuilds the pose from the setup pose plus every active track, with
+    /// physics at rest. Reset keys it passes stay due for the next `play`.
     pub fn apply(&mut self, pose: &mut SkeletonPose) {
+        self.rebuild(pose);
+        pose.update_world_transforms();
+    }
+
+    /// [`AnimationState::apply`] for playback: fires the reset keys crossed
+    /// since the last call and advances the simulations by `dt` real seconds.
+    pub(crate) fn play(&mut self, pose: &mut SkeletonPose, physics: &mut [PhysicsState], dt: f32) {
+        let ir = pose.ir().clone();
+        let scanned = if physics.is_empty() { 0 } else { self.tracks.len() };
+        for track in &mut self.tracks[..scanned] {
+            if let Some(mut entry) = track.final_entry.take() {
+                fire_resets(&mut entry, &ir, physics);
+            }
+            let started = track.current.as_mut().filter(|e| e.delay <= 0.0);
+            for entry in track.mixing_from.iter_mut().chain(started) {
+                fire_resets(entry, &ir, physics);
+            }
+        }
+        self.rebuild(pose);
+        pose.update_world_transforms_with(Some((physics, dt)));
+    }
+
+    /// Everything of [`AnimationState::apply`] before the world transforms.
+    fn rebuild(&mut self, pose: &mut SkeletonPose) {
         self.events.clear();
         pose.reset_to_setup();
 
@@ -616,8 +654,46 @@ impl AnimationState {
             t.frozen = frozen;
             t.shown = Some(pose.clone());
         }
+    }
+}
 
-        pose.update_world_transforms();
+/// Resets the simulations named by the reset keys `entry` crossed since the
+/// last call, in any pass of a loop. Like events, a backwards entry fires none.
+fn fire_resets(entry: &mut TrackEntry, ir: &SpineIr, physics: &mut [PhysicsState]) {
+    let (from, to) = (entry.reset_from, entry.time);
+    entry.reset_from = to;
+    if entry.speed < 0.0 {
+        return;
+    }
+    let Some(animation) = ir.animations.get(entry.animation) else { return };
+    let duration = animation.duration;
+    for timeline in &animation.timelines {
+        let Timeline::PhysicsReset { constraint, times } = timeline else { continue };
+        // Counted in passes, and in f64: in f32 the division reaches the next
+        // whole pass a frame before the pose does once a loop has run for long.
+        let crossed = times.iter().any(|&key| {
+            let passes = |t: f32| {
+                if entry.looping && duration > 0.0 {
+                    ((f64::from(t) - f64::from(key)) / f64::from(duration)).floor().max(-1.0)
+                } else if t >= key {
+                    0.0
+                } else {
+                    -1.0
+                }
+            };
+            passes(to) > passes(from)
+        });
+        if !crossed {
+            continue;
+        }
+        match constraint {
+            Some(id) => {
+                if let Some(state) = physics.get_mut(id.index()) {
+                    *state = PhysicsState::default();
+                }
+            }
+            None => physics.fill(PhysicsState::default()),
+        }
     }
 }
 
@@ -705,6 +781,39 @@ mod tests {
     /// Index of an animation after the IR's name sort.
     fn index_of(ir: &SpineIr, name: &str) -> usize {
         ir.animations.iter().position(|a| a.name == name).expect("animation should exist")
+    }
+
+    #[test]
+    fn a_reset_key_fires_on_the_frame_the_pose_passes_it_even_after_a_day() {
+        let duration = 0.466_7;
+        for (start, key) in [(0.0, 0.0), (0.0, 0.1), (0.0, duration), (80_000.0, 0.0), (80_000.0, 0.1)] {
+            let ir = ir_with(vec![Animation {
+                duration,
+                timelines: vec![Timeline::PhysicsReset { constraint: None, times: vec![key] }],
+                ..Animation::new("idle")
+            }]);
+            let mut entry = TrackEntry::new(0);
+            entry.looping = true;
+            (entry.time, entry.reset_from) = (start, start);
+            let mut physics = [PhysicsState::default()];
+            let mut fired = 0;
+            for i in 0..216_000u32 {
+                let before = entry.animation_time(duration);
+                // Up to 5% either side of a frame.
+                entry.time += (1.0 / 60.0) * (1.0 + 0.1 * ((i * 7919 % 101) as f32 / 101.0 - 0.5));
+                let now = entry.animation_time(duration);
+                // The pose wraps exactly, so it says when the key is passed.
+                let wrapped = now < before;
+                let passed =
+                    if key == 0.0 || key == duration { wrapped } else { (wrapped || before < key) && now >= key };
+                physics[0] = PhysicsState::dirty();
+                fire_resets(&mut entry, &ir, &mut physics);
+                let reset = physics[0] == PhysicsState::default();
+                assert_eq!(reset, passed, "start {start}, key {key}, step {i}: {before} to {now}");
+                fired += u32::from(reset);
+            }
+            assert!(fired > 7000, "{fired}");
+        }
     }
 
     #[test]

@@ -10,10 +10,12 @@ use std::sync::Arc;
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
 use a2d_core::ir::spine::{
     AttachmentKind, BoneLocal, ConstraintKind, PathConstraint, PathPositionMode, PathRotateMode, PathSpacingMode,
-    SpineIr, TransformConstraint, TransformInherit, VertexData, DEFAULT_SKIN,
+    PhysicsConstraint, PhysicsProperty, SpineIr, TransformConstraint, TransformInherit, VertexData, DEFAULT_SKIN,
 };
 use a2d_core::math::lerp;
 use a2d_core::{Affine2, Degradation, LoadReport, Rgb, Rgba, Vec2};
+
+use crate::spine::physics::{PhysicsState, Step};
 
 /// Per-bone pose: the applied local transform plus the derived world transform.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +76,57 @@ pub struct PathPose {
     pub mix_y: f32,
 }
 
+/// The values of one physics constraint that timelines can animate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsPose {
+    pub inertia: f32,
+    pub strength: f32,
+    pub damping: f32,
+    pub mass_inverse: f32,
+    pub wind: f32,
+    pub gravity: f32,
+    pub mix: f32,
+}
+
+impl PhysicsPose {
+    pub(crate) fn setup(c: &PhysicsConstraint) -> Self {
+        PhysicsPose {
+            inertia: c.inertia,
+            strength: c.strength,
+            damping: c.damping,
+            mass_inverse: c.mass_inverse,
+            wind: c.wind,
+            gravity: c.gravity,
+            mix: c.mix,
+        }
+    }
+
+    /// The value `property` animates; for mass that is its inverse.
+    pub(crate) fn value_mut(&mut self, property: PhysicsProperty) -> &mut f32 {
+        match property {
+            PhysicsProperty::Inertia => &mut self.inertia,
+            PhysicsProperty::Strength => &mut self.strength,
+            PhysicsProperty::Damping => &mut self.damping,
+            PhysicsProperty::Mass => &mut self.mass_inverse,
+            PhysicsProperty::Wind => &mut self.wind,
+            PhysicsProperty::Gravity => &mut self.gravity,
+            PhysicsProperty::Mix => &mut self.mix,
+        }
+    }
+}
+
+/// Blends two inverse masses as the masses they stand for, `w` of the way from
+/// `a` to `b`. An inverse of 0, an endless mass, stays 0 until the far end.
+pub(crate) fn mix_mass_inverse(a: f32, b: f32, w: f32) -> f32 {
+    if a == b || w <= 0.0 {
+        a
+    } else if w >= 1.0 {
+        b
+    } else {
+        1.0 / ((1.0 - w) / a + w / b)
+    }
+}
+
 /// The mutable pose of one skeleton instance.
 ///
 /// Several instances can share one [`SpineIr`], which is why the data is behind
@@ -93,6 +146,7 @@ pub struct SkeletonPose {
     pub ik: Vec<IkPose>,
     pub transform: Vec<TransformPose>,
     pub path: Vec<PathPose>,
+    pub physics: Vec<PhysicsPose>,
     /// Set once when an unsupported constraint mode is first encountered, so
     /// the report is not spammed once per frame.
     reported_unsupported: Vec<String>,
@@ -118,6 +172,7 @@ struct UpdatePlans {
     ik: Vec<Box<[UpdateStep]>>,
     transform: Vec<Box<[UpdateStep]>>,
     path: Vec<Box<[UpdateStep]>>,
+    physics: Vec<Box<[UpdateStep]>>,
 }
 
 /// Bones to recompute after a constraint on `roots`, parents before children:
@@ -161,6 +216,7 @@ impl UpdatePlans {
             ik: ir.ik_constraints.iter().map(|c| build_plan(ir, &c.bones, false)).collect(),
             transform: ir.transform_constraints.iter().map(|c| build_plan(ir, &c.bones, c.local)).collect(),
             path: ir.path_constraints.iter().map(|c| build_plan(ir, &c.bones, false)).collect(),
+            physics: ir.physics_constraints.iter().map(|c| build_plan(ir, &[c.bone], false)).collect(),
         }
     }
 }
@@ -213,6 +269,8 @@ impl SkeletonPose {
             })
             .collect();
 
+        let physics = ir.physics_constraints.iter().map(PhysicsPose::setup).collect();
+
         let plans = Arc::new(UpdatePlans::new(&ir));
         let mut pose = SkeletonPose {
             ir,
@@ -225,6 +283,7 @@ impl SkeletonPose {
             ik,
             transform,
             path,
+            physics,
             reported_unsupported: Vec::new(),
             animated: Vec::new(),
             plans,
@@ -283,6 +342,9 @@ impl SkeletonPose {
             pose.mix_rotate = data.mix_rotate;
             pose.mix_x = data.mix_x;
             pose.mix_y = data.mix_y;
+        }
+        for (pose, data) in self.physics.iter_mut().zip(&self.ir.physics_constraints) {
+            *pose = PhysicsPose::setup(data);
         }
         self.reset_draw_order();
         self.reset_attachments_to_setup();
@@ -421,10 +483,25 @@ impl SkeletonPose {
             p.mix_x = lerp(a.mix_x, b.mix_x, w);
             p.mix_y = lerp(a.mix_y, b.mix_y, w);
         }
+        for ((p, a), b) in self.physics.iter_mut().zip(&from.physics).zip(&to.physics) {
+            p.inertia = lerp(a.inertia, b.inertia, w);
+            p.strength = lerp(a.strength, b.strength, w);
+            p.damping = lerp(a.damping, b.damping, w);
+            p.mass_inverse = mix_mass_inverse(a.mass_inverse, b.mass_inverse, w);
+            p.wind = lerp(a.wind, b.wind, w);
+            p.gravity = lerp(a.gravity, b.gravity, w);
+            p.mix = lerp(a.mix, b.mix, w);
+        }
     }
 
-    /// Recomputes every bone's world transform, then applies constraints.
+    /// Recomputes every bone's world transform, then applies constraints, with
+    /// physics at rest.
     pub fn update_world_transforms(&mut self) {
+        self.update_world_transforms_with(None);
+    }
+
+    /// `physics` is the model's simulations and the real time step.
+    pub(crate) fn update_world_transforms_with(&mut self, physics: Option<(&mut [PhysicsState], f32)>) {
         // What the timelines left, before any constraint touches a local
         // transform; without `keeps_constrained` descendants are put back to it
         // when they are re-updated.
@@ -433,7 +510,7 @@ impl SkeletonPose {
         for i in 0..self.bones.len() {
             self.update_bone_world(i);
         }
-        self.apply_constraints();
+        self.apply_constraints(physics);
     }
 
     /// Computes one bone's world transform from its applied local transform and
@@ -698,7 +775,7 @@ impl SkeletonPose {
     ///   because the reference then recomputes the descendant from its *animated*
     ///   local transform. Constrained bones themselves are never reset by their
     ///   own constraint.
-    fn apply_constraints(&mut self) {
+    fn apply_constraints(&mut self, mut physics: Option<(&mut [PhysicsState], f32)>) {
         let ir = Arc::clone(&self.ir);
         let plans = Arc::clone(&self.plans);
         for entry in &ir.constraint_order {
@@ -716,12 +793,39 @@ impl SkeletonPose {
                     self.apply_path_constraint(i);
                     plans.path.get(i)
                 }
-                // Stored, not simulated yet.
-                ConstraintKind::Physics => None,
+                ConstraintKind::Physics => {
+                    if let Some((states, dt)) = &mut physics {
+                        if let Some(state) = states.get_mut(i) {
+                            self.apply_physics(i, state, *dt);
+                        }
+                    }
+                    plans.physics.get(i)
+                }
             };
             if let Some(steps) = steps {
                 self.update_steps(steps);
             }
+        }
+    }
+
+    fn apply_physics(&mut self, index: usize, state: &mut PhysicsState, dt: f32) {
+        let Some(constraint) = self.ir.physics_constraints.get(index) else { return };
+        let Some(&values) = self.physics.get(index) else { return };
+        let i = constraint.bone.index();
+        let (Some(data), Some(bone)) = (self.ir.bones.get(i), self.bones.get(i)) else { return };
+        let before = bone.world;
+        let step = Step {
+            constraint,
+            values,
+            bone_length: data.length,
+            skeleton_scale: self.scale,
+            reference_scale: self.ir.reference_scale,
+            dt,
+        };
+        let world = state.apply(&step, before);
+        if world != before {
+            self.bones[i].world = world;
+            self.local_from_world(i);
         }
     }
 

@@ -38,7 +38,7 @@ weight on its own copy of the pose beneath the track, then mixes the two poses b
 - **Scale**: the incoming sign is taken at once, so a flip never shrinks through zero.
 - **Translate, shear, slot colour, alpha and dark colour (none counts as black, and stays none if
   neither side has one), IK mix and softness, transform mixes, path position, spacing and mixes**
-  lerp. Deform lerps with a missing value counting as 0; if the two sides show different
+  lerp, as do the values of physics constraints (a mass as a mass, not as its inverse). Deform lerps with a missing value counting as 0; if the two sides show different
   attachments the outgoing deform counts as zeros.
 - **Attachments, draw order, inherit modes and IK flags** do not interpolate. They follow the incoming side from
   the first faded frame, or what the tracks below left (setup on the lowest track) if it does not key
@@ -106,8 +106,7 @@ Known limits, none of them checked against the official runtime:
 ## What 4.2 added, as the IR holds it
 
 From reading the reference runtimes, not compared with a real 4.2 file. The 4.2 binary layout
-is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown. Physics
-constraints and the reference scale are stored and not yet played.
+is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown.
 
 - **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
   round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
@@ -127,6 +126,24 @@ constraints and the reference scale are stored and not yet played.
   22; an older package of a 4.x source does not keep it, import again to get it).
 - **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
   skeleton's reference scale (100 where none is stated).
+
+## Physics
+
+From reading the 4.2 runtimes; the tests hold the numbers that follow by hand from the
+formulas. Not compared with a real file yet.
+
+- **What is simulated:** the time the host passes to `update`, in steps of the constraint's own
+  rate. The time left over waits for the next update. The speed of an animation does not
+  change it. While paused the swing holds, and a move of the bone then causes none. A turn
+  does, as in the official runtime.
+- **At rest:** scrubbing to a time, the bounds of a new model and the sides of a crossfade show
+  the bone where the animation puts it, without swing, wind or gravity. Exported frames of
+  `preview` are scrubs too.
+- **Our own choices:** at most one second is simulated per update; a changed skeleton scale (a
+  mirrored character) starts the swing over; a constraint whose values stop being finite or
+  pass 1e9 starts over and leaves the bone alone; settings out of range are held to the
+  nearest usable value, except that an unusable reference scale counts as 100 and a rate of 0
+  as 60. `validate` reports all of them.
 
 ## Two-bone IK: stretch and uniform
 
