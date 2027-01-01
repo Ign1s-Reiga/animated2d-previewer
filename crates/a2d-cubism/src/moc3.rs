@@ -1007,8 +1007,8 @@ fn read_drawables(
         expect_vertex += vertex_counts[i] as u64 * 2;
         expect_index += index_counts[i] as u64;
     }
-    let declared_uv = counts_at(bytes, sections, count::UV_FLOATS)? as u64;
-    let declared_idx = counts_at(bytes, sections, count::INDICES)? as u64;
+    let declared_uv = checked_count(counts_at(bytes, sections, count::UV_FLOATS)?, 4, bytes, "uv")? as u64;
+    let declared_idx = checked_count(counts_at(bytes, sections, count::INDICES)?, 2, bytes, "vertex index")? as u64;
     if expect_vertex != declared_uv || expect_index != declared_idx {
         return Err(DecodeError::corrupt(format!(
             "the drawables account for {expect_vertex} coordinate floats and {expect_index} indices,              but the count table declares {declared_uv} and {declared_idx}"
@@ -4065,6 +4065,20 @@ pub(crate) mod tests {
         let verts = moc.keyforms.drawable(after.keyform_begin as usize, 3).expect("reachable");
         assert_eq!(verts, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0], "its keyforms were not displaced by the empty one");
         assert_eq!(moc.keyforms.drawable(empty.keyform_begin as usize, 0).expect("reachable"), &[] as &[f32]);
+    }
+
+    #[test]
+    fn a_mesh_the_file_cannot_hold_is_refused_before_it_is_reserved() {
+        for (own, total, each, text) in [
+            (section::DRAWABLE_VERTEX_COUNTS, count::UV_FLOATS, 2, "uv entries"),
+            (section::DRAWABLE_INDEX_COUNTS, count::INDICES, 1, "vertex index entries"),
+        ] {
+            let mut bytes = Builder::new().drawables(1).build();
+            patch_u32(&mut bytes, own, 0, 1_000_000);
+            patch_u32(&mut bytes, section::COUNTS, total, 1_000_000 * each);
+            let err = Moc3::parse(&bytes).unwrap_err();
+            assert!(err.to_string().contains(text), "{err}");
+        }
     }
 
     #[test]
