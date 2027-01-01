@@ -69,7 +69,7 @@ pub fn discover(path: &Path) -> Result<Vec<SpineSourceSet>, DecodeError> {
     let (dir, only_stem) = if path.is_dir() {
         (path.to_path_buf(), None)
     } else {
-        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -420,6 +420,13 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("dir");
             dir
+        }
+
+        #[test]
+        fn a_file_named_without_its_folder_is_looked_for_in_the_current_one() {
+            // Tests run in the crate's folder, which holds this file and no skeleton.
+            let err = discover(Path::new("Cargo.toml")).unwrap_err();
+            assert!(matches!(err, DecodeError::MissingSkeleton(_)), "{err}");
         }
 
         #[test]
