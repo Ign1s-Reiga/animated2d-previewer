@@ -10,6 +10,7 @@
 //! Deform keyframes are offsets in the IR for both rigid and weighted meshes,
 //! which makes blending them a plain multiply by alpha in either case.
 
+use a2d_core::ir::ids::{AttachmentId, SlotId};
 use a2d_core::ir::spine::{
     search_keys, Animation, AttachmentKind, Axes, ColorKey, EventKey, IkKey, PathMixKey, PhysicsProperty, ScalarKey,
     SequenceKey, SequenceMode, Timeline, TransformKey, TwoColorKey, Vec2Key,
@@ -18,7 +19,7 @@ use a2d_core::math::lerp;
 use a2d_core::{Rgb, Rgba, Vec2};
 
 use crate::spine::physics::is_global;
-use crate::spine::pose::{mix_mass_inverse, PhysicsPose, SkeletonPose};
+use crate::spine::pose::{mix_mass_inverse, timelines_of, PhysicsPose, SkeletonPose};
 
 /// How a timeline combines with what is already in the pose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,19 +219,10 @@ fn apply_timeline(
         // A frame is never blended, so the mix strength plays no part.
         Timeline::Sequence { slot, attachment, keys, .. } => {
             let i = slot.index();
-            let Some(shown) = pose.slots.get(i).and_then(|s| s.attachment) else { return };
-            let Some(kind) = pose.ir().attachment(shown).map(|a| &a.kind) else { return };
-            // As for a deform timeline, and also on a linked mesh that follows
-            // the named one's timelines.
-            let follows = matches!(kind, AttachmentKind::Mesh(m) if m
-                .linked_to
-                .as_ref()
-                .is_some_and(|l| l.inherit_timelines && l.resolved == Some(*attachment)));
-            if shown != *attachment && !follows {
-                return;
-            }
             // The shown attachment's count, which need not be the named one's.
-            let Some(count) = kind.sequence().map(|s| s.count) else { return };
+            let Some(count) = shown_target(pose, *slot, *attachment).and_then(|k| k.sequence()).map(|s| s.count) else {
+                return;
+            };
             let frame = search_keys(keys, time, |k| k.time).map(|k| sequence_frame(&keys[k], time, count));
             if frame.is_some() || blend == MixBlend::Setup {
                 if let Some(s) = pose.slots.get_mut(i) {
@@ -240,12 +232,8 @@ fn apply_timeline(
         }
         Timeline::Deform { slot, attachment, keys, .. } => {
             let i = slot.index();
-            // A deform timeline only applies while its own attachment is shown.
-            if pose.slots.get(i).map(|s| s.attachment) != Some(Some(*attachment)) {
-                return;
-            }
             let Some(len) =
-                pose.ir().attachment(*attachment).and_then(|a| a.kind.deformable_vertices()).map(|v| v.deform_len())
+                shown_target(pose, *slot, *attachment).and_then(|k| k.deformable_vertices()).map(|v| v.deform_len())
             else {
                 return;
             };
@@ -594,6 +582,14 @@ fn collect_events(pose: &SkeletonPose, keys: &[EventKey], last_time: f32, time: 
             });
         }
     }
+}
+
+/// What `slot` shows, if a timeline made for `attachment` moves it: that
+/// attachment itself, or a linked mesh that follows its timelines.
+fn shown_target(pose: &SkeletonPose, slot: SlotId, attachment: AttachmentId) -> Option<&AttachmentKind> {
+    let shown = pose.slots.get(slot.index())?.attachment?;
+    let kind = &pose.ir().attachment(shown)?.kind;
+    (shown == attachment || timelines_of(pose.ir(), shown) == attachment).then_some(kind)
 }
 
 // ---------------------------------------------------------------- samplers
