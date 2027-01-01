@@ -5,7 +5,7 @@
 
 use a2d_core::ir::atlas::{Atlas, AtlasRegion};
 use a2d_core::ir::ids::AtlasRegionId;
-use a2d_core::ir::spine::{AttachmentKind, MeshAttachment, RegionAttachment, SpineIr, VertexData};
+use a2d_core::ir::spine::{AttachmentKind, MeshAttachment, RegionAttachment, Sequence, SpineIr, VertexData};
 use a2d_core::{Aabb, Affine2, RenderList, RenderMesh, Rgba, TextureId, Vec2};
 
 use crate::spine::pose::SkeletonPose;
@@ -56,9 +56,19 @@ pub fn emit(pose: &SkeletonPose, alpha: f32, out: &mut RenderList) {
                 }
             }
             AttachmentKind::Region(r) => {
-                if let Some(mesh) =
-                    region_mesh(ir, r, bone.world, slot_data, slot_pose.color, slot_pose.dark_color, alpha, z, out)
-                {
+                let region = shown_region(r.region, r.sequence.as_ref(), slot_pose.sequence_index);
+                if let Some(mesh) = region_mesh(
+                    ir,
+                    r,
+                    region,
+                    bone.world,
+                    slot_data,
+                    slot_pose.color,
+                    slot_pose.dark_color,
+                    alpha,
+                    z,
+                    out,
+                ) {
                     let mut mesh = mesh;
                     mesh.clipping_mask = active_mask.map(|(id, _)| id);
                     out.push_mesh(mesh);
@@ -68,6 +78,7 @@ pub fn emit(pose: &SkeletonPose, alpha: f32, out: &mut RenderList) {
                 if let Some(mesh) = skinned_mesh(
                     ir,
                     m,
+                    shown_region(m.region, m.sequence.as_ref(), slot_pose.sequence_index),
                     pose,
                     bone.world,
                     slot_data,
@@ -89,10 +100,20 @@ pub fn emit(pose: &SkeletonPose, alpha: f32, out: &mut RenderList) {
     }
 }
 
+/// The region to draw: that of the sequence frame `index` picked, else the
+/// attachment's own, which is the setup frame's.
+fn shown_region(own: Option<AtlasRegionId>, sequence: Option<&Sequence>, index: Option<u32>) -> Option<AtlasRegionId> {
+    match (sequence, index) {
+        (Some(s), Some(i)) if !s.frames.is_empty() => s.frames.get(i as usize).copied().flatten(),
+        _ => own,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn region_mesh(
     ir: &SpineIr,
     r: &RegionAttachment,
+    region_id: Option<AtlasRegionId>,
     bone: Affine2,
     slot: &a2d_core::ir::spine::Slot,
     color: Rgba,
@@ -101,7 +122,7 @@ fn region_mesh(
     z: usize,
     out: &mut RenderList,
 ) -> Option<RenderMesh> {
-    let region_id = r.region?;
+    let region_id = region_id?;
     let region = ir.atlas.region(region_id)?;
     let uvs = region_uvs(&ir.atlas, region_id)?;
 
@@ -123,6 +144,7 @@ fn region_mesh(
 fn skinned_mesh(
     ir: &SpineIr,
     m: &MeshAttachment,
+    region_id: Option<AtlasRegionId>,
     pose: &SkeletonPose,
     slot_bone: Affine2,
     slot: &a2d_core::ir::spine::Slot,
@@ -136,7 +158,7 @@ fn skinned_mesh(
     if m.triangles.is_empty() || m.uvs.is_empty() {
         return None;
     }
-    let region_id = m.region?;
+    let region_id = region_id?;
     let region = ir.atlas.region(region_id)?;
     let corners = region_uvs(&ir.atlas, region_id)?;
     let (ow, oh) = untrimmed_size(region)?;
@@ -229,7 +251,8 @@ pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
 
         match &attachment.kind {
             AttachmentKind::Region(r) if tint(slot_pose.color, r.color, 1.0).a > 0.0 => {
-                if let Some(region) = r.region.and_then(|id| ir.atlas.region(id)) {
+                let region = shown_region(r.region, r.sequence.as_ref(), slot_pose.sequence_index);
+                if let Some(region) = region.and_then(|id| ir.atlas.region(id)) {
                     for v in region_corners(r, region, bone.world).into_iter().flatten() {
                         bounds.extend(v);
                     }

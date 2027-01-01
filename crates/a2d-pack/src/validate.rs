@@ -4,8 +4,10 @@
 //! can still be opened and looked at while the gap is diagnosed.
 
 use a2d_core::ir::cubism::CubismIr;
-use a2d_core::ir::ids::BoneId;
-use a2d_core::ir::spine::{AttachmentKind, PathConstraint, PhysicsProperty, SpineIr, Timeline};
+use a2d_core::ir::ids::{AtlasRegionId, BoneId};
+use a2d_core::ir::spine::{
+    AttachmentKind, PathConstraint, PhysicsProperty, SequenceKey, SequenceMode, SpineIr, Timeline,
+};
 use a2d_core::{Degradation, LoadReport};
 
 use crate::manifest::TextureEntry;
@@ -24,6 +26,19 @@ pub fn validate_spine(ir: &SpineIr, format_version: u32, textures: &[TextureFile
     check_constraints(ir, report);
     check_timelines(ir, report);
     check_rotate_keys_unwrapped(ir, format_version, report);
+    check_sequences_imported(ir, format_version, report);
+}
+
+/// Packages older than format 23 hold one image per sequence, under the
+/// attachment's bare name, which most atlases do not have.
+fn check_sequences_imported(ir: &SpineIr, format_version: u32, report: &mut LoadReport) {
+    let has_sequence = ir.attachments.iter().any(|a| a.kind.sequence().is_some());
+    if format_version < 23 && has_sequence {
+        report.note(
+            "imported before image sequences (package format 23): parts whose images are numbered frames are not \
+             drawn; re-import the source",
+        );
+    }
 }
 
 /// Spine 3.x rotate keys cross the 360 degree seam the short way; the importer
@@ -89,7 +104,19 @@ fn check_attachments(ir: &SpineIr, report: &mut LoadReport) {
     for attachment in &ir.attachments {
         match &attachment.kind {
             AttachmentKind::Region(_) | AttachmentKind::Mesh(_) => {
-                if attachment.kind.region().is_none() {
+                let exists = |id: &AtlasRegionId| ir.atlas.region(*id).is_some();
+                // With frames of its own, `region` is only one of them.
+                if let Some(s) = attachment.kind.sequence().filter(|s| !s.frames.is_empty()) {
+                    let absent =
+                        (s.count as usize).saturating_sub(s.frames.iter().flatten().filter(|id| exists(id)).count());
+                    if absent > 0 {
+                        let path = attachment.kind.region_path().unwrap_or(&attachment.name);
+                        report.warn(Degradation::MissingReference {
+                            kind: format!("atlas region for {absent} sequence frame(s) of attachment"),
+                            name: path.to_string(),
+                        });
+                    }
+                } else if !attachment.kind.region().is_some_and(|id| exists(&id)) {
                     let path = attachment.kind.region_path().unwrap_or(&attachment.name);
                     report.warn(Degradation::MissingReference {
                         kind: "atlas region for attachment".into(),
@@ -355,6 +382,7 @@ fn runtime_applies(timeline: &Timeline) -> bool {
         | Timeline::SlotAlpha { .. }
         | Timeline::SlotAttachment { .. }
         | Timeline::Deform { .. }
+        | Timeline::Sequence { .. }
         | Timeline::DrawOrder { .. }
         | Timeline::Event { .. }
         | Timeline::IkConstraint { .. }
@@ -393,7 +421,22 @@ fn check_timelines(ir: &SpineIr, report: &mut LoadReport) {
                 });
             }
             check_timeline_targets(ir, &animation.name, timeline, report);
+            check_sequence_keys(ir, &animation.name, timeline, report);
         }
+    }
+}
+
+/// Keys of a sequence timeline that name no frame or no usable delay.
+fn check_sequence_keys(ir: &SpineIr, animation: &str, timeline: &Timeline, report: &mut LoadReport) {
+    let Timeline::Sequence { attachment, keys, .. } = timeline else { return };
+    let count = ir.attachment(*attachment).and_then(|a| a.kind.sequence()).map(|s| s.count);
+    if let Some(key) = count.and_then(|count| keys.iter().find(|k| k.index >= count)) {
+        report.note(format!("animation {animation:?} has a sequence key for frame {}, past the last", key.index));
+    }
+    let usable =
+        |k: &SequenceKey| k.delay.is_finite() && (k.delay > 0.0 || (k.delay == 0.0 && k.mode == SequenceMode::Hold));
+    if let Some(key) = keys.iter().find(|k| !usable(k)) {
+        report.note(format!("animation {animation:?} has a sequence key with a delay of {}", key.delay));
     }
 }
 
@@ -423,7 +466,7 @@ fn check_timeline_targets(ir: &SpineIr, animation: &str, timeline: &Timeline, re
         | Timeline::SlotTwoColor { slot, .. }
         | Timeline::SlotAlpha { slot, .. }
         | Timeline::SlotAttachment { slot, .. } => check("slot", slot.index(), ir.slots.len()),
-        Timeline::Deform { slot, skin, attachment, .. } => {
+        Timeline::Deform { slot, skin, attachment, .. } | Timeline::Sequence { slot, skin, attachment, .. } => {
             check("slot", slot.index(), ir.slots.len());
             check("skin", skin.index(), ir.skins.len());
             check("attachment", attachment.index(), ir.attachments.len());
@@ -616,7 +659,7 @@ pub fn validate_cubism(
 mod tests {
     use super::*;
     use a2d_core::ir::atlas::{Atlas, AtlasPage, AtlasRegion};
-    use a2d_core::ir::ids::{AtlasPageId, AtlasRegionId, AttachmentId, BoneId, SlotId};
+    use a2d_core::ir::ids::{AtlasPageId, AtlasRegionId, AttachmentId, BoneId, SkinId, SlotId};
     use a2d_core::ir::spine::*;
     use a2d_core::{Interpolation, Rgba, Vec2};
 
@@ -747,12 +790,14 @@ mod tests {
 
     #[test]
     fn an_unresolved_attachment_is_reported() {
-        let mut ir = healthy();
-        if let AttachmentKind::Region(r) = &mut ir.attachments[0].kind {
-            r.region = None;
+        for region in [None, Some(AtlasRegionId(9999))] {
+            let mut ir = healthy();
+            if let AttachmentKind::Region(r) = &mut ir.attachments[0].kind {
+                r.region = region;
+            }
+            let text = run(&ir, &page_file());
+            assert!(text.contains("atlas region for attachment"), "{text}");
         }
-        let text = run(&ir, &page_file());
-        assert!(text.contains("atlas region for attachment"), "{text}");
     }
 
     #[test]
@@ -1368,5 +1413,66 @@ mod tests {
         // Marked and agreeing with the motions: nothing to say.
         ir.parameter_repeats = Some(vec![true]);
         assert!(notes(&ir).is_empty());
+    }
+
+    /// `healthy` with a two-frame sequence on its first attachment, and one key.
+    fn sequenced(frames: Vec<Option<AtlasRegionId>>, index: u32, delay: f32) -> SpineIr {
+        let mut ir = healthy();
+        let sequence = Some(Sequence { count: 2, start: 0, digits: 0, setup_index: 0, frames });
+        match &mut ir.attachments[0].kind {
+            AttachmentKind::Region(r) => r.sequence = sequence,
+            AttachmentKind::Mesh(m) => m.sequence = sequence,
+            _ => unreachable!("an image"),
+        }
+        let keys = vec![SequenceKey { time: 0.0, mode: SequenceMode::Loop, index, delay }];
+        let timeline = Timeline::Sequence { slot: SlotId(0), skin: SkinId(0), attachment: AttachmentId(0), keys };
+        ir.animations.push(Animation { timelines: vec![timeline], ..Animation::new("idle") });
+        ir
+    }
+
+    fn sequence_report(ir: &SpineIr, format_version: u32) -> String {
+        let mut report = LoadReport::new();
+        validate_spine(ir, format_version, &page_file(), &mut report);
+        report.to_string()
+    }
+
+    #[test]
+    fn a_sound_sequence_validates_cleanly() {
+        for (mode, delay) in [(SequenceMode::Loop, 0.1), (SequenceMode::Hold, 0.0)] {
+            let mut ir = sequenced(vec![Some(AtlasRegionId(0)); 2], 1, delay);
+            if let Some(Timeline::Sequence { keys, .. }) = ir.animations.last_mut().and_then(|a| a.timelines.last_mut())
+            {
+                keys[0].mode = mode;
+            }
+            assert_eq!(sequence_report(&ir, crate::FORMAT_VERSION), LoadReport::new().to_string());
+        }
+    }
+
+    #[test]
+    fn frames_without_a_region_are_reported() {
+        let first = Some(AtlasRegionId(0));
+        for frames in [vec![first], vec![None, first], vec![first, Some(AtlasRegionId(9999))]] {
+            let text = sequence_report(&sequenced(frames, 0, 0.1), crate::FORMAT_VERSION);
+            assert!(text.contains("1 sequence frame(s)"), "{text}");
+        }
+    }
+
+    #[test]
+    fn unusable_sequence_keys_are_reported() {
+        let all = vec![Some(AtlasRegionId(0)); 2];
+        let text = sequence_report(&sequenced(all.clone(), 2, 0.1), crate::FORMAT_VERSION);
+        assert!(text.contains("sequence key for frame 2, past the last"), "{text}");
+        for delay in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            let text = sequence_report(&sequenced(all.clone(), 0, delay), crate::FORMAT_VERSION);
+            assert!(text.contains("with a delay of"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_older_package_with_a_sequence_asks_for_a_new_import() {
+        let ir = sequenced(Vec::new(), 0, 0.1);
+        assert!(sequence_report(&ir, 22).contains("image sequences (package format 23)"));
+        assert!(!sequence_report(&ir, crate::FORMAT_VERSION).contains("image sequences"));
+        assert!(!sequence_report(&healthy(), 22).contains("image sequences"));
     }
 }

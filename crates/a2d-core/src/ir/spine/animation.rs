@@ -257,6 +257,30 @@ pub struct EventData {
     pub balance: f32,
 }
 
+/// How a sequence runs from its key until the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceMode {
+    Hold,
+    Once,
+    Loop,
+    PingPong,
+    OnceReverse,
+    LoopReverse,
+    PingPongReverse,
+}
+
+/// A key of a [`Timeline::Sequence`]. Never blended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SequenceKey {
+    pub time: f32,
+    pub mode: SequenceMode,
+    /// Frame at the key's own time.
+    pub index: u32,
+    /// Seconds per frame. Meaningless for `Hold`; a damaged file can hold 0,
+    /// a negative number or NaN.
+    pub delay: f32,
+}
+
 /// One animated channel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Timeline {
@@ -306,6 +330,14 @@ pub enum Timeline {
         skin: SkinId,
         attachment: AttachmentId,
         keys: Vec<DeformKey>,
+    },
+    /// Which frame of its [`Sequence`](super::attachment::Sequence) the slot
+    /// shows. Aimed like `Deform`.
+    Sequence {
+        slot: SlotId,
+        skin: SkinId,
+        attachment: AttachmentId,
+        keys: Vec<SequenceKey>,
     },
     DrawOrder {
         keys: Vec<DrawOrderKey>,
@@ -364,6 +396,7 @@ impl Timeline {
             Timeline::SlotAlpha { .. } => "slot alpha",
             Timeline::SlotAttachment { .. } => "attachment",
             Timeline::Deform { .. } => "deform",
+            Timeline::Sequence { .. } => "sequence",
             Timeline::DrawOrder { .. } => "draw order",
             Timeline::Event { .. } => "event",
             Timeline::IkConstraint { .. } => "ik constraint",
@@ -397,6 +430,7 @@ impl Timeline {
             Timeline::SlotAlpha { keys, .. } => all(keys, |k| k.time),
             Timeline::SlotAttachment { keys, .. } => all(keys, |k| k.time),
             Timeline::Deform { keys, .. } => all(keys, |k| k.time),
+            Timeline::Sequence { keys, .. } => all(keys, |k| k.time),
             Timeline::DrawOrder { keys } => all(keys, |k| k.time),
             Timeline::Event { keys } => all(keys, |k| k.time),
             Timeline::IkConstraint { keys, .. } => all(keys, |k| k.time),
@@ -420,6 +454,7 @@ impl Timeline {
             Timeline::SlotAlpha { keys, .. } => keys.is_empty(),
             Timeline::SlotAttachment { keys, .. } => keys.is_empty(),
             Timeline::Deform { keys, .. } => keys.is_empty(),
+            Timeline::Sequence { keys, .. } => keys.is_empty(),
             Timeline::DrawOrder { keys } => keys.is_empty(),
             Timeline::Event { keys } => keys.is_empty(),
             Timeline::IkConstraint { keys, .. } => keys.is_empty(),

@@ -99,12 +99,33 @@ Known limits, none of them checked against the official runtime:
 - **Both** order a deform timeline differently from every other one: after each key but the last come
   the next key's time, the curve, then that key's value count, offset and values. 3.x writes the
   curve after the values.
-- **IR:** no difference. 4.1 fills an attachment's `sequence`; sequence playback is not modelled, so
-  a sequence timeline is reported and skipped, and where the atlas holds only numbered frames the
-  attachment is reported as missing its region and not drawn.
+- **IR:** no difference between 4.0 and 4.1. For sequences see the next section.
 - **Basis:** reading the 4.0 and 4.1 runtimes' readers. The official 4.0 and 4.1 example exports
   decode to their last byte and give the same skeleton as the JSON beside each, as far as its
   rounded numbers go.
+
+## Image sequences (4.1 and 4.2), as the IR holds them
+
+From reading the 4.1 and 4.2 runtimes.
+
+- **Names:** frame `i` is the attachment's path, then `start + i` in decimal, padded with zeros to
+  `digits` characters, no separator; a longer number is not cut.
+- **Attachment:** `Sequence::frames` holds the region of each frame and the attachment's `region` is
+  the setup frame's (`setup_index`, the last frame where it is past the end). Where no numbered
+  region exists but the bare path does, `frames` is empty and the bare region is the image. A linked
+  mesh has a sequence of its own.
+- **JSON:** `sequence: { count, start (1), digits (0), setup (0) }` on the attachment; keys under
+  `attachments.<skin>.<slot>.<attachment>.sequence`, each `time` (0), `mode` ("hold"), `index` (0),
+  `delay` (that of the key before, 0 at first).
+- **Binary:** time, a big-endian i32 with the mode in the low four bits and the index above, delay.
+  Modes by number: hold, once, loop, pingpong, onceReverse, loopReverse, pingpongReverse.
+- **Playing:** a timeline acts only while its slot shows the named attachment (or a linked mesh
+  following its timelines, as for deform) and that attachment has a sequence; the frame count is the
+  shown one's. Frames are never blended. Before the first key nothing is picked; changing a slot's
+  attachment drops the pick. With `n = trunc(index + (t - key) / delay + eps)`, 4.1 uses an `eps` of
+  0.00001 and 4.2 of 0.0001; the IR has one rule, 4.2's.
+- **Damaged delay:** one that is 0, negative or NaN holds the key's frame (this player's own rule).
+- **3.x and 4.0** have no sequences.
 
 ## What 4.2 added, as the IR holds it
 

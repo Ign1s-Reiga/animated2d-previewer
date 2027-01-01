@@ -325,8 +325,8 @@ mod tests {
     use a2d_core::ir::atlas::{Atlas, AtlasPage, AtlasRegion};
     use a2d_core::ir::ids::{AtlasPageId, AttachmentId, BoneId};
     use a2d_core::ir::spine::{
-        Animation, Attachment, AttachmentKind, Bone, BoundingBoxAttachment, RegionAttachment, ScalarKey, Skin,
-        SkinEntry, Slot, Timeline, VertexData,
+        Animation, Attachment, AttachmentKey, AttachmentKind, Bone, BoundingBoxAttachment, RegionAttachment, ScalarKey,
+        SequenceKey, SequenceMode, Skin, SkinEntry, Slot, Timeline, VertexData,
     };
     use a2d_core::{Interpolation, Rgba};
 
@@ -669,5 +669,272 @@ mod tests {
         assert_eq!(m.current_animation(), Some("idle"));
         m.update(Duration::from_millis(40)).unwrap();
         assert_eq!(m.current_animation(), Some("wave"));
+    }
+
+    /// A slot that shows the image sequence "a" of four frames, 10 to 40 wide,
+    /// where frame 3 has no region. "b" has two of them and "plain" none; "own"
+    /// and "lent" are meshes linked to "a", of which only "own" does not follow
+    /// its timelines.
+    fn sequence_ir() -> SpineIr {
+        use a2d_core::ir::ids::AtlasRegionId;
+        use a2d_core::ir::spine::{LinkedMesh, MeshAttachment, Sequence};
+        let region = |i: u32| AtlasRegion {
+            name: format!("f{i}"),
+            page: AtlasPageId(0),
+            xy: (100 * i, 0),
+            size: (10 * (i + 1), 10),
+            offset: (0, 0),
+            original_size: (10 * (i + 1), 10),
+            rotate_deg: 0,
+            index: -1,
+            splits: None,
+            pads: None,
+        };
+        let sequence = |count, frames: &[Option<u32>]| Sequence {
+            count,
+            start: 0,
+            digits: 0,
+            setup_index: 1,
+            frames: frames.iter().map(|f| f.map(AtlasRegionId)).collect(),
+        };
+        let all = sequence(4, &[Some(0), Some(1), Some(2)]);
+        let image = |name: &str, own: u32, sequence: Option<Sequence>| Attachment {
+            name: name.into(),
+            kind: AttachmentKind::Region(RegionAttachment {
+                path: name.into(),
+                region: Some(AtlasRegionId(own)),
+                position: Vec2::ZERO,
+                rotation: 0.0,
+                scale: Vec2::ONE,
+                size: Vec2::new(20.0, 20.0),
+                color: Rgba::WHITE,
+                sequence,
+            }),
+        };
+        let linked = |name: &str, inherit_timelines| Attachment {
+            name: name.into(),
+            kind: AttachmentKind::Mesh(MeshAttachment {
+                path: name.into(),
+                region: Some(AtlasRegionId(1)),
+                uvs: vec![Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::ONE],
+                triangles: vec![0, 1, 2],
+                vertices: VertexData::Rigid(vec![Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)]),
+                hull_length: 3,
+                edges: Vec::new(),
+                size: Vec2::ZERO,
+                color: Rgba::WHITE,
+                linked_to: Some(LinkedMesh {
+                    skin: None,
+                    slot: SlotId(0),
+                    parent: "a".into(),
+                    inherit_timelines,
+                    resolved: Some(AttachmentId(0)),
+                }),
+                sequence: Some(all.clone()),
+            }),
+        };
+        let attachments = vec![
+            image("a", 1, Some(all.clone())),
+            image("b", 1, Some(sequence(2, &[Some(0), Some(1)]))),
+            image("plain", 0, None),
+            linked("lent", true),
+            linked("own", false),
+        ];
+        let mut skin = Skin::new("default");
+        skin.entries = (0..attachments.len() as u32)
+            .map(|i| SkinEntry {
+                slot: SlotId(0),
+                name: attachments[i as usize].name.clone(),
+                attachment: AttachmentId(i),
+            })
+            .collect();
+        let mut ir = SpineIr {
+            bones: vec![Bone::new("root", None)],
+            slots: vec![Slot { setup_attachment: Some("a".into()), ..Slot::new("image", BoneId(0)) }],
+            skins: vec![skin],
+            attachments,
+            atlas: Atlas {
+                pages: vec![AtlasPage { size: Some((1000, 10)), ..AtlasPage::new("p.png") }],
+                regions: (0..3).map(region).collect(),
+            },
+            ..Default::default()
+        };
+        ir.rebuild_derived();
+        ir
+    }
+
+    /// A sequence timeline on the attachment "a".
+    fn frame_keys(keys: &[(f32, SequenceMode, u32)]) -> Timeline {
+        Timeline::Sequence {
+            slot: SlotId(0),
+            skin: a2d_core::ir::spine::DEFAULT_SKIN,
+            attachment: AttachmentId(0),
+            keys: keys.iter().map(|&(time, mode, index)| SequenceKey { time, mode, index, delay: 0.1 }).collect(),
+        }
+    }
+
+    fn switch(keys: &[(f32, &str)]) -> Timeline {
+        let keys = keys.iter().map(|&(time, n)| AttachmentKey { time, name: Some(n.into()) }).collect();
+        Timeline::SlotAttachment { slot: SlotId(0), keys }
+    }
+
+    fn sequence_model(animations: Vec<Vec<Timeline>>) -> GenericSpineModel {
+        let mut ir = sequence_ir();
+        for (i, timelines) in animations.into_iter().enumerate() {
+            let mut a = Animation { timelines, ..Animation::new(format!("{i}")) };
+            a.duration = a.max_key_time();
+            ir.animations.push(a);
+        }
+        GenericSpineModel::load(Arc::new(ir), "T")
+    }
+
+    /// The frame of the region that is drawn, by its place on the page.
+    fn drawn(m: &GenericSpineModel) -> Option<u32> {
+        let mut list = RenderList::new();
+        m.emit(&mut list);
+        let mesh = list.meshes().first()?;
+        let left = mesh.uvs.iter().map(|uv| uv.x).fold(f32::MAX, f32::min);
+        Some((left * 10.0).round() as u32)
+    }
+
+    fn drawn_at(m: &mut GenericSpineModel, animation: &str, time: f32) -> Option<u32> {
+        m.pose_at(animation, time).unwrap();
+        drawn(m)
+    }
+
+    #[test]
+    fn a_sequence_plays_from_the_time_of_its_animation() {
+        use SequenceMode::{Hold, Loop};
+        let mut m = sequence_model(vec![vec![frame_keys(&[(0.2, Loop, 0), (1.0, Hold, 9)])]]);
+        assert_eq!(drawn(&m), Some(1), "the setup frame");
+        // The setup frame before the first key, then 0, 1, 2, and 3 has no region.
+        let times = [0.0, 0.25, 0.35, 0.45, 0.55, 0.65];
+        let shown = [Some(1), Some(0), Some(1), Some(2), None, Some(0)];
+        assert_eq!(times.map(|t| drawn_at(&mut m, "0", t)), shown);
+        // Scrubbed backwards.
+        for (t, frame) in times.into_iter().zip(shown).rev() {
+            assert_eq!(drawn_at(&mut m, "0", t), frame, "at {t}");
+        }
+        // A picked index past the last frame shows the last, which has none here.
+        assert_eq!(drawn_at(&mut m, "0", 1.0), None);
+        // The box is that of the frame that shows.
+        m.pose_at("0", 0.45).unwrap();
+        assert_close2(m.bounds().size(), Vec2::new(20.0, 20.0));
+        let mut list = RenderList::new();
+        m.emit(&mut list);
+        assert_close2(list.meshes()[0].vertices[2] - list.meshes()[0].vertices[0], Vec2::new(20.0, 20.0));
+        // Playing in steps of any size ends on the frame of the time reached.
+        for steps in [1, 3, 25] {
+            m.play_animation("0", PlayOptions::looping()).unwrap();
+            for _ in 0..steps {
+                m.update(Duration::from_secs_f32(0.45 / steps as f32)).unwrap();
+            }
+            assert_eq!(drawn(&m), Some(2), "{steps} steps");
+        }
+        assert!(!m.is_still(), "the picture changes between two keys");
+    }
+
+    #[test]
+    fn a_trimmed_frame_keeps_the_attachment_in_place() {
+        let mut ir = sequence_ir();
+        ir.atlas.regions[2] =
+            AtlasRegion { size: (10, 5), offset: (5, 5), original_size: (20, 10), ..ir.atlas.regions[2].clone() };
+        let mut a = Animation::new("0");
+        a.timelines.push(frame_keys(&[(0.0, SequenceMode::Hold, 2)]));
+        ir.animations.push(a);
+        let mut m = GenericSpineModel::load(Arc::new(ir), "T");
+        m.pose_at("0", 0.0).unwrap();
+        let b = m.bounds();
+        assert_close2(b.min, Vec2::new(-5.0, 0.0));
+        assert_close2(b.max, Vec2::new(5.0, 10.0));
+    }
+
+    #[test]
+    fn a_sequence_timeline_acts_on_what_it_names_and_what_follows_it() {
+        use SequenceMode::{Hold, Loop};
+        let keys = || frame_keys(&[(0.0, Hold, 2)]);
+        let mut m = sequence_model(vec![
+            vec![switch(&[(0.0, "lent")]), keys()],
+            vec![switch(&[(0.0, "own")]), keys()],
+            vec![switch(&[(0.0, "b")]), keys()],
+            vec![switch(&[(0.0, "plain")]), keys()],
+        ]);
+        assert_eq!(drawn_at(&mut m, "0", 0.0), Some(2), "a linked mesh that follows");
+        assert_eq!(drawn_at(&mut m, "1", 0.0), Some(1), "one that does not");
+        assert_eq!(drawn_at(&mut m, "2", 0.0), Some(1), "another attachment");
+        assert_eq!(drawn_at(&mut m, "3", 0.0), Some(0), "one without a sequence");
+
+        // The count is that of the shown mesh, not of the named attachment.
+        let mut ir = (*m.ir).clone();
+        if let AttachmentKind::Mesh(mesh) = &mut ir.attachments[3].kind {
+            if let Some(s) = &mut mesh.sequence {
+                s.count = 2;
+            }
+        }
+        ir.animations[0].timelines[1] = frame_keys(&[(0.0, Loop, 2)]);
+        // "b" has one image only, which any picked frame shows.
+        if let AttachmentKind::Region(r) = &mut ir.attachments[1].kind {
+            if let Some(s) = &mut r.sequence {
+                s.frames.clear();
+            }
+        }
+        ir.animations[2].timelines[1] = Timeline::Sequence {
+            slot: SlotId(0),
+            skin: a2d_core::ir::spine::DEFAULT_SKIN,
+            attachment: AttachmentId(1),
+            keys: vec![SequenceKey { time: 0.0, mode: Hold, index: 1, delay: 0.0 }],
+        };
+        let mut m = GenericSpineModel::load(Arc::new(ir), "T");
+        assert_eq!(drawn_at(&mut m, "0", 0.0), Some(0));
+        assert_eq!(drawn_at(&mut m, "2", 0.0), Some(1));
+    }
+
+    #[test]
+    fn a_switch_of_attachment_drops_the_frame() {
+        use SequenceMode::Hold;
+        let mut m = sequence_model(vec![
+            vec![frame_keys(&[(0.0, Hold, 2)]), switch(&[(0.0, "a")])],
+            vec![switch(&[(0.0, "a"), (0.5, "b"), (1.0, "a")]), frame_keys(&[(0.0, Hold, 2)])],
+        ]);
+        // In "1" the switch comes before the frames, as the decoders order them.
+        assert_eq!([0.0, 0.5, 1.0].map(|t| drawn_at(&mut m, "1", t)), [Some(2), Some(1), Some(2)]);
+
+        m.pose_at("0", 0.0).unwrap();
+        let mut pose = m.pose.clone();
+        pose.set_slot_attachment(SlotId(0), Some("a"));
+        assert_eq!(pose.slots[0].sequence_index, Some(2), "the same attachment keeps it");
+        pose.set_slot_attachment(SlotId(0), Some("b"));
+        assert_eq!(pose.slots[0].sequence_index, None);
+        pose.set_slot_attachment(SlotId(0), Some("a"));
+        assert_eq!(pose.slots[0].sequence_index, None, "and does not bring it back");
+
+        // The mix strength plays no part, and before the first key nothing is picked.
+        let mut a = Animation { timelines: vec![frame_keys(&[(0.5, Hold, 3)])], ..Animation::new("late") };
+        a.duration = a.max_key_time();
+        crate::spine::apply::apply_animation(&mut pose, &a, -1.0, 0.5, 0.5, MixBlend::Replace, &mut Vec::new());
+        assert_eq!(pose.slots[0].sequence_index, Some(3));
+        crate::spine::apply::apply_animation(&mut pose, &a, -1.0, 0.0, 1.0, MixBlend::Replace, &mut Vec::new());
+        assert_eq!(pose.slots[0].sequence_index, Some(3), "a higher track leaves it");
+        crate::spine::apply::apply_animation(&mut pose, &a, -1.0, 0.0, 1.0, MixBlend::Setup, &mut Vec::new());
+        assert_eq!(pose.slots[0].sequence_index, None);
+    }
+
+    #[test]
+    fn a_crossfade_takes_the_incoming_frame() {
+        use SequenceMode::Hold;
+        let mut m = sequence_model(vec![
+            vec![frame_keys(&[(0.0, Hold, 2), (1.0, Hold, 2)])],
+            vec![frame_keys(&[(0.0, Hold, 0), (1.0, Hold, 0)])],
+            vec![switch(&[(0.0, "a"), (1.0, "a")])],
+        ]);
+        let mix = PlayOptions { mix_duration: Duration::from_secs(1), ..PlayOptions::looping() };
+        let mut frames = Vec::new();
+        // The last keys no frame: the setup one shows from the first faded frame.
+        for (name, opts) in [("0", PlayOptions::looping()), ("1", mix.clone()), ("2", mix)] {
+            m.play_animation(name, opts).unwrap();
+            m.update(Duration::from_millis(100)).unwrap();
+            frames.push(drawn(&m));
+        }
+        assert_eq!(frames, [Some(2), Some(0), Some(1)]);
     }
 }

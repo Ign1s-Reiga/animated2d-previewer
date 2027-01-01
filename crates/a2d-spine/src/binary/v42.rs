@@ -1022,15 +1022,52 @@ mod tests {
         assert!(report.to_string().contains("clipping end slot"), "{report}");
     }
 
-    #[test]
-    fn a_sequence_timeline_is_reported_and_the_deform_after_it_is_read() {
-        let (plain, _) = decode(&hand_written()).expect("decodes");
+    /// The hand-written skeleton with a sequence timeline of `frames` in front
+    /// of its deform timeline.
+    fn with_sequence(frames: &[(f32, [u8; 4], f32)]) -> Vec<u8> {
         let name = r("d_mesh");
-        // One more attachment timeline in front: type 1, one frame of time, mode and index, delay.
-        let sequence = [vec![1, 0, 1, 0, 2, name, 1, 1], f(&[0.0]), vec![0, 0, 0, 0x11], f(&[0.1]), vec![name, 0]];
-        let bytes = patched(hand_written(), &[1, 0, 1, 0, 1, name, 0], &sequence.concat());
-        let (ir, report) = decode(&bytes).expect("decodes");
-        assert_eq!(ir, plain);
-        assert!(report.to_string().contains("attachment sequence"), "{report}");
+        // One more attachment timeline: type 1, then per frame time, mode and index, delay.
+        let mut sequence = vec![1, 0, 1, 0, 2, name, 1, frames.len() as u8];
+        for (time, packed, delay) in frames {
+            sequence.extend(f(&[*time]));
+            sequence.extend(packed);
+            sequence.extend(f(&[*delay]));
+        }
+        sequence.extend([name, 0]);
+        patched(hand_written(), &[1, 0, 1, 0, 1, name, 0], &sequence)
+    }
+
+    #[test]
+    fn a_sequence_timeline_decodes_the_same_from_binary_and_json() {
+        // Every mode by its number, with that number as the frame.
+        let frames: Vec<_> = (0u8..7).map(|n| (f32::from(n) * 0.5, [0, 0, 0, n * 0x11], 0.1)).collect();
+        let bytes = with_sequence(&frames);
+        let (binary, report) = decode(&bytes).expect("binary");
+        let doc = JSON.replace(
+            r#""d_mesh": {"deform""#,
+            r#""d_mesh": {"sequence": [{"delay": 0.1},
+                {"time": 0.5, "mode": "once", "index": 1}, {"time": 1, "mode": "loop", "index": 2},
+                {"time": 1.5, "mode": "pingpong", "index": 3}, {"time": 2, "mode": "onceReverse", "index": 4},
+                {"time": 2.5, "mode": "loopReverse", "index": 5},
+                {"time": 3, "mode": "pingpongReverse", "index": 6}], "deform""#,
+        );
+        assert_ne!(doc, JSON);
+        let (json, _) = decode(doc.as_bytes()).expect("json");
+        assert!(!report.to_string().contains("sequence"), "{report}");
+        assert_eq!(binary.animations, json.animations);
+        assert!(binary.animations[0].timelines.iter().any(|t| matches!(t, Timeline::Sequence { .. })));
+    }
+
+    #[test]
+    fn a_damaged_sequence_key_is_an_error_or_reported() {
+        let err = decode(&with_sequence(&[(0.0, [0, 0, 0, 0x17], 0.1)])).unwrap_err().to_string();
+        assert!(err.contains("unknown sequence mode 7"), "{err}");
+        let (ir, report) = decode(&with_sequence(&[(0.0, [0xFF, 0xFF, 0xFF, 0xF1], 0.1)])).expect("loads");
+        assert!(report.to_string().contains("-1 is before the first frame"), "{report}");
+        let keys = ir.animations[0].timelines.iter().find_map(|t| match t {
+            Timeline::Sequence { keys, .. } => Some(keys),
+            _ => None,
+        });
+        assert_eq!(keys.expect("a sequence timeline")[0].index, 0);
     }
 }

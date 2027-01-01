@@ -11,8 +11,8 @@
 //! which makes blending them a plain multiply by alpha in either case.
 
 use a2d_core::ir::spine::{
-    search_keys, Animation, Axes, ColorKey, EventKey, IkKey, PathMixKey, PhysicsProperty, ScalarKey, Timeline,
-    TransformKey, TwoColorKey, Vec2Key,
+    search_keys, Animation, AttachmentKind, Axes, ColorKey, EventKey, IkKey, PathMixKey, PhysicsProperty, ScalarKey,
+    SequenceKey, SequenceMode, Timeline, TransformKey, TwoColorKey, Vec2Key,
 };
 use a2d_core::math::lerp;
 use a2d_core::{Rgb, Rgba, Vec2};
@@ -215,6 +215,29 @@ fn apply_timeline(
             }
         }
 
+        // A frame is never blended, so the mix strength plays no part.
+        Timeline::Sequence { slot, attachment, keys, .. } => {
+            let i = slot.index();
+            let Some(shown) = pose.slots.get(i).and_then(|s| s.attachment) else { return };
+            let Some(kind) = pose.ir().attachment(shown).map(|a| &a.kind) else { return };
+            // As for a deform timeline, and also on a linked mesh that follows
+            // the named one's timelines.
+            let follows = matches!(kind, AttachmentKind::Mesh(m) if m
+                .linked_to
+                .as_ref()
+                .is_some_and(|l| l.inherit_timelines && l.resolved == Some(*attachment)));
+            if shown != *attachment && !follows {
+                return;
+            }
+            // The shown attachment's count, which need not be the named one's.
+            let Some(count) = kind.sequence().map(|s| s.count) else { return };
+            let frame = search_keys(keys, time, |k| k.time).map(|k| sequence_frame(&keys[k], time, count));
+            if frame.is_some() || blend == MixBlend::Setup {
+                if let Some(s) = pose.slots.get_mut(i) {
+                    s.sequence_index = frame;
+                }
+            }
+        }
         Timeline::Deform { slot, attachment, keys, .. } => {
             let i = slot.index();
             // A deform timeline only applies while its own attachment is shown.
@@ -574,6 +597,40 @@ fn collect_events(pose: &SkeletonPose, keys: &[EventKey], last_time: f32, time: 
 }
 
 // ---------------------------------------------------------------- samplers
+
+/// The frame of `count` that a sequence key shows at `time`, at or after its own.
+fn sequence_frame(key: &SequenceKey, time: f32, count: u32) -> u32 {
+    // In u64, so that `2 * count` of a damaged file does not overflow.
+    let count = u64::from(count.max(1));
+    let last = count - 1;
+    // A delay that no editor writes (0, negative, NaN) holds the key's frame.
+    let mode = if key.delay > 0.0 { key.mode } else { SequenceMode::Hold };
+    let mut n = u64::from(key.index);
+    if mode != SequenceMode::Hold {
+        // The 0.0001 keeps a time that is rounded down from falling a frame
+        // short. The cast saturates, and takes NaN to 0.
+        n = n.saturating_add(((time - key.time) / key.delay + 0.0001) as u64);
+    }
+    let period = 2 * last;
+    let mirrored = |n: u64| {
+        let m = n.checked_rem(period).unwrap_or(0);
+        if m > last {
+            period - m
+        } else {
+            m
+        }
+    };
+    let frame = match mode {
+        SequenceMode::Hold | SequenceMode::Once => n.min(last),
+        SequenceMode::Loop => n % count,
+        SequenceMode::PingPong => mirrored(n),
+        SequenceMode::OnceReverse => last.saturating_sub(n),
+        SequenceMode::LoopReverse => last - n % count,
+        SequenceMode::PingPongReverse => mirrored(n.saturating_add(last)),
+    };
+    // At most `last`, which came from a u32.
+    frame as u32
+}
 
 /// Normalised progress between keyframe `i` and the next one.
 fn span_t<K>(keys: &[K], i: usize, time: f32, key_time: impl Fn(&K) -> f32) -> Option<f32> {
@@ -1107,5 +1164,64 @@ mod tests {
         apply_animation(&mut pose, &animation, -1.0, 0.0, 1.0, MixBlend::Setup, &mut events);
         assert_eq!(pose.bones[1].local.rotation, 40.0);
         assert_eq!(pose.slots[0].color.a, 0.5);
+    }
+
+    /// The frames of `count` shown `0..steps` delays after a key that picks `index`.
+    fn frames(mode: SequenceMode, index: u32, count: u32, steps: u8) -> Vec<u32> {
+        let key = SequenceKey { time: 1.0, mode, index, delay: 0.5 };
+        (0..steps).map(|k| sequence_frame(&key, 1.0 + 0.5 * f32::from(k), count)).collect()
+    }
+
+    #[test]
+    fn every_sequence_mode_runs_over_several_rounds() {
+        use SequenceMode::*;
+        for (mode, shown) in [
+            (Hold, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+            (Once, [1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]),
+            (Loop, [1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1]),
+            (PingPong, [1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1, 0, 1]),
+            (OnceReverse, [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (LoopReverse, [2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2]),
+            (PingPongReverse, [2, 1, 0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 2]),
+        ] {
+            assert_eq!(frames(mode, 1, 4, 13), shown, "{mode:?}");
+            // One frame, and a count of none.
+            assert_eq!(frames(mode, 0, 1, 3), [0, 0, 0], "{mode:?}");
+            assert_eq!(frames(mode, 7, 0, 3), [0, 0, 0], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_sequence_frame_is_not_lost_to_a_time_rounded_down() {
+        // 1.3 / 0.1 is a little under 13 in f32.
+        let key = SequenceKey { time: 0.0, mode: SequenceMode::Loop, index: 0, delay: 0.1 };
+        assert_eq!(sequence_frame(&key, 1.3, 20), 13);
+    }
+
+    #[test]
+    fn damaged_sequence_values_give_a_frame_of_the_count() {
+        use SequenceMode::*;
+        for mode in [Hold, Once, Loop, PingPong, OnceReverse, LoopReverse, PingPongReverse] {
+            for delay in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::MIN_POSITIVE, 1.0] {
+                for index in [0, 5, i32::MAX as u32, u32::MAX] {
+                    for count in [0, 1, 2, 3, u32::MAX] {
+                        for time in [0.0, 1.0, f32::MAX, f32::INFINITY] {
+                            let frame = sequence_frame(&SequenceKey { time: 0.0, mode, index, delay }, time, count);
+                            assert!(frame < count.max(1), "{mode:?} {delay} {index} {count} {time}: {frame}");
+                        }
+                    }
+                }
+            }
+        }
+        // A delay that is not a positive number holds the key's frame.
+        for delay in [0.0, -0.5, f32::NAN] {
+            let key = SequenceKey { time: 0.0, mode: Loop, index: 2, delay };
+            assert_eq!([0.0, 1.0].map(|t| sequence_frame(&key, t, 4)), [2, 2], "{delay}");
+        }
+        let key = SequenceKey { time: 0.0, mode: PingPong, index: 0, delay: 1.0 };
+        assert_eq!(sequence_frame(&key, 3.0 * 1024.0, u32::MAX), 3072);
+        // Past the last of u32::MAX frames, where the period is beyond a u32.
+        let key = SequenceKey { index: u32::MAX, ..key };
+        assert_eq!(sequence_frame(&key, 0.0, u32::MAX), u32::MAX - 2);
     }
 }

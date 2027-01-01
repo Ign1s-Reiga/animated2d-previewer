@@ -22,9 +22,10 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use a2d_core::ir::ids::{BoneId, PhysicsConstraintId};
+use a2d_core::ir::ids::{AttachmentId, BoneId, PhysicsConstraintId};
 use a2d_core::ir::spine::{
-    InheritKey, PhysicsConstraint, PhysicsProperty, ScalarKey, SpineIr, Timeline, TransformInherit,
+    AttachmentKind, InheritKey, PhysicsConstraint, PhysicsProperty, ScalarKey, Sequence, SequenceKey, SequenceMode,
+    SpineIr, Timeline, TransformInherit, DEFAULT_SKIN,
 };
 use a2d_core::sweep::sweep;
 use a2d_core::{AnimatedModel, Interpolation, LoadReport, PlayOptions, RenderList};
@@ -158,6 +159,19 @@ fn add_physics_and_inherit_keys(ir: &mut SpineIr) {
         mix_global: false,
     });
     let constraint = Some(PhysicsConstraintId(0));
+    // An image sequence on every textured attachment, each with its timeline.
+    for (i, attachment) in ir.attachments.iter_mut().enumerate() {
+        let (own, sequence) = match &mut attachment.kind {
+            AttachmentKind::Region(r) => (r.region, &mut r.sequence),
+            AttachmentKind::Mesh(m) => (m.region, &mut m.sequence),
+            _ => continue,
+        };
+        *sequence = Some(Sequence { count: 3, start: 0, digits: 0, setup_index: 1, frames: vec![own, None, own] });
+        let attachment = AttachmentId(i as u32);
+        let Some(entry) = ir.skins[0].entries.iter().find(|e| e.attachment == attachment) else { continue };
+        let keys = vec![SequenceKey { time: 0.0, mode: SequenceMode::PingPong, index: 2, delay: 0.1 }];
+        ir.animations[0].timelines.push(Timeline::Sequence { slot: entry.slot, skin: DEFAULT_SKIN, attachment, keys });
+    }
     ir.animations[0].timelines.extend([
         Timeline::BoneInherit {
             bone: BoneId(5),

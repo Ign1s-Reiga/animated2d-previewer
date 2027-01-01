@@ -27,6 +27,9 @@ const PHYSICS_FORMAT: u32 = 21;
 /// First format that says whether bones keep what constraints gave them.
 const KEEPS_CONSTRAINED_FORMAT: u32 = 22;
 
+/// First format with the frames of sequences and sequence timelines.
+const SEQUENCE_FORMAT: u32 = 23;
+
 /// Writes a whole skeleton.
 pub fn write(w: &mut Writer, ir: &SpineIr) {
     write_metadata(w, &ir.metadata);
@@ -55,7 +58,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<SpineIr, DecodeError> {
         bones: r.seq("bone", 24, read_bone)?,
         slots: r.seq("slot", 16, read_slot)?,
         skins: r.seq("skin", 8, read_skin)?,
-        attachments: r.seq("attachment", 8, read_attachment)?,
+        attachments: r.seq("attachment", 8, |r| read_attachment(r, version))?,
         ik_constraints: r.seq("ik constraint", 24, |r| read_ik(r, version))?,
         transform_constraints: r.seq("transform constraint", 48, |r| read_transform(r, version))?,
         path_constraints: r.seq("path constraint", 32, read_path)?,
@@ -373,15 +376,22 @@ fn read_vertices(r: &mut Reader<'_>) -> Result<VertexData, DecodeError> {
     }
 }
 
-fn write_sequence(w: &mut Writer, s: Sequence) {
+fn write_sequence(w: &mut Writer, s: &Sequence) {
     w.u32(s.count);
     w.u32(s.start);
     w.u32(s.digits);
     w.u32(s.setup_index);
+    w.seq(&s.frames, |w, f| w.opt(*f, |w, id| w.u32(id.0)));
 }
 
-fn read_sequence(r: &mut Reader<'_>) -> Result<Sequence, DecodeError> {
-    Ok(Sequence { count: r.u32()?, start: r.u32()?, digits: r.u32()?, setup_index: r.u32()? })
+fn read_sequence(r: &mut Reader<'_>, version: u32) -> Result<Sequence, DecodeError> {
+    let (count, start, digits, setup_index) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    let frames = if version >= SEQUENCE_FORMAT {
+        r.seq("sequence frame", 1, |r| Ok(r.opt(|r| r.u32())?.map(AtlasRegionId)))?
+    } else {
+        Vec::new()
+    };
+    Ok(Sequence { count, start, digits, setup_index, frames })
 }
 
 fn write_attachment(w: &mut Writer, a: &Attachment) {
@@ -396,7 +406,7 @@ fn write_attachment(w: &mut Writer, a: &Attachment) {
             write_vec2(w, r.scale);
             write_vec2(w, r.size);
             write_rgba(w, r.color);
-            w.opt(r.sequence, write_sequence);
+            w.opt(r.sequence.as_ref(), write_sequence);
         }
         AttachmentKind::Mesh(m) => {
             w.u8(1);
@@ -416,7 +426,7 @@ fn write_attachment(w: &mut Writer, a: &Attachment) {
                 w.bool(link.inherit_timelines);
                 w.opt(link.resolved, |w, id| w.u32(id.0));
             });
-            w.opt(m.sequence, write_sequence);
+            w.opt(m.sequence.as_ref(), write_sequence);
         }
         AttachmentKind::Clipping(c) => {
             w.u8(2);
@@ -446,7 +456,7 @@ fn write_attachment(w: &mut Writer, a: &Attachment) {
     }
 }
 
-fn read_attachment(r: &mut Reader<'_>) -> Result<Attachment, DecodeError> {
+fn read_attachment(r: &mut Reader<'_>, version: u32) -> Result<Attachment, DecodeError> {
     let name = r.str()?;
     let kind = match r.u8()? {
         0 => AttachmentKind::Region(RegionAttachment {
@@ -457,7 +467,7 @@ fn read_attachment(r: &mut Reader<'_>) -> Result<Attachment, DecodeError> {
             scale: read_vec2(r)?,
             size: read_vec2(r)?,
             color: read_rgba(r)?,
-            sequence: r.opt(read_sequence)?,
+            sequence: r.opt(|r| read_sequence(r, version))?,
         }),
         1 => AttachmentKind::Mesh(MeshAttachment {
             path: r.str()?,
@@ -478,7 +488,7 @@ fn read_attachment(r: &mut Reader<'_>) -> Result<Attachment, DecodeError> {
                     resolved: r.opt(|r| r.u32())?.map(AttachmentId),
                 })
             })?,
-            sequence: r.opt(read_sequence)?,
+            sequence: r.opt(|r| read_sequence(r, version))?,
         }),
         2 => AttachmentKind::Clipping(ClippingAttachment {
             end_slot: r.opt(|r| r.u16())?.map(SlotId),
@@ -980,7 +990,44 @@ fn write_timeline(w: &mut Writer, t: &Timeline) {
             w.opt(*constraint, |w, id| w.u16(id.0));
             w.f32_seq(times);
         }
+        Timeline::Sequence { slot, skin, attachment, keys } => {
+            w.u8(19);
+            w.u16(slot.0);
+            w.u16(skin.0);
+            w.u32(attachment.0);
+            w.seq(keys, |w, k| {
+                w.f32(k.time);
+                write_sequence_mode(w, k.mode);
+                w.u32(k.index);
+                w.f32(k.delay);
+            });
+        }
     }
+}
+
+fn write_sequence_mode(w: &mut Writer, mode: SequenceMode) {
+    w.u8(match mode {
+        SequenceMode::Hold => 0,
+        SequenceMode::Once => 1,
+        SequenceMode::Loop => 2,
+        SequenceMode::PingPong => 3,
+        SequenceMode::OnceReverse => 4,
+        SequenceMode::LoopReverse => 5,
+        SequenceMode::PingPongReverse => 6,
+    });
+}
+
+fn read_sequence_mode(r: &mut Reader<'_>) -> Result<SequenceMode, DecodeError> {
+    Ok(match r.u8()? {
+        0 => SequenceMode::Hold,
+        1 => SequenceMode::Once,
+        2 => SequenceMode::Loop,
+        3 => SequenceMode::PingPong,
+        4 => SequenceMode::OnceReverse,
+        5 => SequenceMode::LoopReverse,
+        6 => SequenceMode::PingPongReverse,
+        tag => return Err(DecodeError::corrupt(format!("unknown sequence mode tag {tag}"))),
+    })
 }
 
 fn write_vec2_timeline(w: &mut Writer, tag: u8, bone: BoneId, axes: Axes, keys: &[Vec2Key]) {
@@ -1123,6 +1170,14 @@ fn read_timeline(r: &mut Reader<'_>, version: u32) -> Result<Timeline, DecodeErr
             constraint: r.opt(|r| r.u16())?.map(PhysicsConstraintId),
             property: read_physics_property(r)?,
             keys: read_scalar_keys(r)?,
+        },
+        19 if version >= SEQUENCE_FORMAT => Timeline::Sequence {
+            slot: SlotId(r.u16()?),
+            skin: SkinId(r.u16()?),
+            attachment: AttachmentId(r.u32()?),
+            keys: r.seq("keyframe", 13, |r| {
+                Ok(SequenceKey { time: r.f32()?, mode: read_sequence_mode(r)?, index: r.u32()?, delay: r.f32()? })
+            })?,
         },
         18 if version >= PHYSICS_FORMAT => {
             Timeline::PhysicsReset { constraint: r.opt(|r| r.u16())?.map(PhysicsConstraintId), times: r.f32_seq()? }

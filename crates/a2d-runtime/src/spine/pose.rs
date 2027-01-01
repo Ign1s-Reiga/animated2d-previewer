@@ -40,6 +40,18 @@ pub struct SlotPose {
     ///
     /// [`VertexData::deform_len`]: a2d_core::ir::spine::VertexData::deform_len
     pub deform: Vec<f32>,
+    /// Frame a timeline picked of the attachment's image sequence, which
+    /// belongs to that attachment. `None` shows the setup frame.
+    pub sequence_index: Option<u32>,
+}
+
+impl SlotPose {
+    fn set_attachment(&mut self, attachment: Option<AttachmentId>) {
+        if self.attachment != attachment {
+            self.attachment = attachment;
+            self.sequence_index = None;
+        }
+    }
 }
 
 /// Runtime mix values for an IK constraint, which timelines can animate.
@@ -231,7 +243,13 @@ impl SkeletonPose {
         let slots = ir
             .slots
             .iter()
-            .map(|s| SlotPose { color: s.color, dark_color: s.dark_color, attachment: None, deform: Vec::new() })
+            .map(|s| SlotPose {
+                color: s.color,
+                dark_color: s.dark_color,
+                attachment: None,
+                deform: Vec::new(),
+                sequence_index: None,
+            })
             .collect();
         let draw_order = (0..ir.slots.len()).filter_map(SlotId::from_index).collect();
         let ik = ir
@@ -320,6 +338,7 @@ impl SkeletonPose {
             pose.color = data.color;
             pose.dark_color = data.dark_color;
             pose.deform.clear();
+            pose.sequence_index = None;
         }
         for (pose, data) in self.ik.iter_mut().zip(&self.ir.ik_constraints) {
             pose.mix = data.mix;
@@ -397,7 +416,7 @@ impl SkeletonPose {
             let resolved = data.setup_attachment.as_ref().and_then(|name| {
                 SlotId::from_index(i).and_then(|slot| self.ir.resolve_attachment(self.skin, slot, name))
             });
-            self.slots[i].attachment = resolved;
+            self.slots[i].set_attachment(resolved);
         }
     }
 
@@ -406,7 +425,7 @@ impl SkeletonPose {
     pub fn set_slot_attachment(&mut self, slot: SlotId, name: Option<&str>) {
         let resolved = name.and_then(|n| self.ir.resolve_attachment(self.skin, slot, n));
         if let Some(s) = self.slots.get_mut(slot.index()) {
-            s.attachment = resolved;
+            s.set_attachment(resolved);
         }
     }
 
@@ -451,7 +470,9 @@ impl SkeletonPose {
                 (None, None) => None,
                 (x, y) => Some(x.unwrap_or(Rgb::BLACK).lerp(y.unwrap_or(Rgb::BLACK), w)),
             };
+            // A frame is discrete, and goes with its attachment.
             slot.attachment = b.attachment;
+            slot.sequence_index = b.sequence_index;
             // A deform only means something on its own attachment, so when the
             // two sides show different ones the outgoing deform counts as zeros.
             let same = a.attachment == b.attachment;

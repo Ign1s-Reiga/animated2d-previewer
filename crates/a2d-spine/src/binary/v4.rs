@@ -56,8 +56,8 @@ use a2d_core::ir::spine::{
     Animation, Attachment, AttachmentKey, AttachmentKind, Axes, Bone, BoneLocal, BoundingBoxAttachment,
     ClippingAttachment, ColorChannels, DeformKey, DrawOrderKey, EventData, EventKey, IkConstraint, LinkedMesh,
     MeshAttachment, PathAttachment, PathConstraint, PathPositionMode, PathRotateMode, PathSpacingMode, PointAttachment,
-    RegionAttachment, ScalarKey, Sequence, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, Timeline,
-    TransformConstraint, TransformInherit, Vec2Key, VertexData,
+    RegionAttachment, ScalarKey, Sequence, SequenceKey, SequenceMode, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr,
+    Timeline, TransformConstraint, TransformInherit, Vec2Key, VertexData,
 };
 use a2d_core::{BlendMode, DecodeError, Degradation, Interpolation, LoadReport, ModelKind, Rgb, Rgba, Vec2};
 
@@ -65,7 +65,7 @@ use super::{v42, StringTable};
 use crate::detect::SpineDetection;
 use crate::json::animation::{
     count_draw_order_key, draw_order_from_offsets, resolve_color, resolve_ik, resolve_path_mix, resolve_scalar,
-    resolve_transform, resolve_two_color, resolve_vec2, RawIk, RawKey,
+    resolve_transform, resolve_two_color, resolve_vec2, sequence_index, RawIk, RawKey,
 };
 use crate::json::attachment::parse_vertices;
 use crate::json::curve::{resolve, RawCurve};
@@ -587,7 +587,8 @@ fn read_sequence(r: &mut BinaryReader<'_>, ctx: &Ctx) -> Result<Option<Sequence>
 }
 
 pub(super) fn read_sequence_fields(r: &mut BinaryReader<'_>) -> Result<Sequence, DecodeError> {
-    Ok(Sequence { count: r.varint()?, start: r.varint()?, digits: r.varint()?, setup_index: r.varint()? })
+    let (count, start, digits, setup_index) = (r.varint()?, r.varint()?, r.varint()?, r.varint()?);
+    Ok(Sequence { count, start, digits, setup_index, frames: Vec::new() })
 }
 
 fn read_attachment(
@@ -1138,18 +1139,15 @@ fn read_deform_timelines(
                 let att_name = ctx.string_ref(r)?.unwrap_or_default();
                 let timeline_type = if ctx.minor >= 1 { r.u8()? } else { ATTACHMENT_DEFORM };
                 if timeline_type == ATTACHMENT_SEQUENCE {
-                    // Sequence playback is not modelled by the IR. The frames are
-                    // a fixed shape, so they can be skipped without losing sync.
-                    let frames = r.count("sequence keyframe")?;
-                    for _ in 0..frames {
-                        r.f32()?; // time
-                        r.i32()?; // mode and index, packed
-                        r.f32()?; // delay
+                    let keys = read_sequence_keys(r, &att_name, report)?;
+                    match ir.resolve_attachment(skin, slot, &att_name) {
+                        _ if keys.is_empty() => {}
+                        Some(attachment) => anim.timelines.push(Timeline::Sequence { slot, skin, attachment, keys }),
+                        None => report.warn(Degradation::MissingReference {
+                            kind: "sequence target attachment".into(),
+                            name: att_name,
+                        }),
                     }
-                    report.warn(Degradation::UnsupportedTimeline {
-                        animation: anim.name.clone(),
-                        kind: "attachment sequence".into(),
-                    });
                     continue;
                 }
                 if timeline_type != ATTACHMENT_DEFORM {
@@ -1200,6 +1198,35 @@ fn read_deform_timelines(
         }
     }
     Ok(())
+}
+
+fn read_sequence_keys(
+    r: &mut BinaryReader<'_>,
+    context: &str,
+    report: &mut LoadReport,
+) -> Result<Vec<SequenceKey>, DecodeError> {
+    let frames = r.count("sequence keyframe")?;
+    let mut keys = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let time = r.f32()?;
+        // The mode in the low four bits, the frame above them.
+        let packed = r.i32()?;
+        let mode = match packed & 0xf {
+            0 => SequenceMode::Hold,
+            1 => SequenceMode::Once,
+            2 => SequenceMode::Loop,
+            3 => SequenceMode::PingPong,
+            4 => SequenceMode::OnceReverse,
+            5 => SequenceMode::LoopReverse,
+            6 => SequenceMode::PingPongReverse,
+            other => {
+                return Err(DecodeError::corrupt_at(format!("unknown sequence mode {other}"), r.position() as u64))
+            }
+        };
+        let index = sequence_index(packed >> 4, context, report);
+        keys.push(SequenceKey { time, mode, index, delay: r.f32()? });
+    }
+    Ok(keys)
 }
 
 fn read_deform_values(r: &mut BinaryReader<'_>) -> Result<(u32, Vec<f32>), DecodeError> {
@@ -2242,7 +2269,8 @@ mod tests {
                 assert_eq!(sequence(&region.sequence), Some((5, 0, 3, 1)));
             }
 
-            let [Timeline::Deform { keys, .. }] = ir.animations[0].timelines.as_slice() else {
+            // The sequence timeline comes first in the file.
+            let [.., Timeline::Deform { keys, .. }] = ir.animations[0].timelines.as_slice() else {
                 panic!("expected one deform timeline, got {:?}", ir.animations[0].timelines);
             };
             assert_eq!(keys.iter().map(|k| k.time).collect::<Vec<_>>(), [0.0, 1.0]);
@@ -2252,7 +2280,17 @@ mod tests {
                 Interpolation::Bezier(c) => assert_eq!((c.cx1, c.cy1, c.cx2, c.cy2), (0.25, 0.5, 0.75, 1.0)),
                 other => panic!("expected a Bezier, got {other:?}"),
             }
-            assert_eq!(report.to_string().contains("attachment sequence"), v41, "{report}");
+            let sequences: Vec<_> = ir.animations[0]
+                .timelines
+                .iter()
+                .filter_map(|t| match t {
+                    Timeline::Sequence { keys, .. } => Some(keys.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            let key = SequenceKey { time: 0.0, mode: SequenceMode::Once, index: 1, delay: 0.1 };
+            let want = [key];
+            assert_eq!(sequences, if v41 { vec![&want[..]] } else { vec![] }, "{report}");
         }
     }
 

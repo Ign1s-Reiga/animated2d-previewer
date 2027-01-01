@@ -53,6 +53,9 @@ by hand-computed tests and by checks against three real models (`docs/cubism-moc
 records what established each claim and what is still unverified); there is no comparison
 against the official runtime yet (§11 cross-impl).
 
+Spine image sequences (4.1 and later) play from package format 23 (import again to get them). The rules
+are those read in the reference runtimes (`crates/a2d-spine/docs/versions.md`), not compared with them.
+
 Cubism hit areas are recovered from `CubismHitDrawable` / `CubismRaycastable` components (or, with
 none in the bundle, from a drawable whose ID is exactly `HitArea`, reported as inferred), stored in the
 package from format 11, and answered by the model's `hit_test` against the posed mesh; not checked
@@ -61,8 +64,7 @@ the areas its `model3.json` lists, or, when it lists none, infers them from draw
 (`TouchHead`, `touch_head`); import the model again to get them.
 
 Known gaps, all reported rather than silently ignored: the Spine 2.x binary layout, Spine 4.3
-and later, sequences (their images are not drawn where the atlas holds only numbered frames) and
-skin-scoped constraints in Spine;
+and later and skin-scoped constraints in Spine;
 for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
 Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
@@ -348,7 +350,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 22,
+  "formatVersion": 23,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

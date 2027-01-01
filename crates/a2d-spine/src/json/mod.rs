@@ -1626,18 +1626,51 @@ mod tests {
         assert!(report.is_empty(), "{report}");
     }
 
+    fn sequence_keys(ir: &SpineIr) -> Vec<(f32, a2d_core::ir::spine::SequenceMode, u32, f32)> {
+        let keys = ir.animations[0].timelines.iter().find_map(|t| match t {
+            a2d_core::ir::spine::Timeline::Sequence { keys, .. } => Some(keys),
+            _ => None,
+        });
+        keys.expect("a sequence timeline").iter().map(|k| (k.time, k.mode, k.index, k.delay)).collect()
+    }
+
     #[test]
-    fn a_sequence_timeline_is_reported_and_the_deform_beside_it_still_decodes() {
+    fn sequence_keys_take_their_defaults_and_the_delay_before_them() {
+        use a2d_core::ir::spine::SequenceMode::*;
         let (ir, report) = decode_str(&deform_doc(
-            r#"{"attachments":{"default":{"s":{"m":{"sequence":[{"time":0}],"deform":[{"time":0,"vertices":[1,2]}]}}}}}"#,
+            r#"{"attachments":{"default":{"s":{"m":{"sequence":[
+                {},{"time":1,"mode":"once","index":1,"delay":0.5},{"time":2,"mode":"loop"},
+                {"time":3,"mode":"pingpong","delay":0.25},{"time":4,"mode":"onceReverse"},
+                {"time":5,"mode":"loopReverse"},{"time":6,"mode":"pingpongReverse","index":7}],
+                "deform":[{"time":0,"vertices":[1,2]}]}}}}}"#,
         ));
-        assert_eq!(deform_count(&ir), 1);
-        assert!(
-            report.warnings().iter().any(|w| matches!(w,
-                a2d_core::Degradation::UnsupportedTimeline { animation, kind }
-                    if animation == "idle" && kind == "attachment sequence")),
-            "{report}"
-        );
+        assert!(report.is_empty(), "{report}");
+        only_deform(&ir);
+        assert_eq!(ir.animations[0].duration, 6.0);
+        let want = [
+            (0.0, Hold, 0, 0.0),
+            (1.0, Once, 1, 0.5),
+            (2.0, Loop, 0, 0.5),
+            (3.0, PingPong, 0, 0.25),
+            (4.0, OnceReverse, 0, 0.25),
+            (5.0, LoopReverse, 0, 0.25),
+            (6.0, PingPongReverse, 7, 0.25),
+        ];
+        assert_eq!(sequence_keys(&ir), want);
+    }
+
+    #[test]
+    fn an_unusable_sequence_key_is_reported() {
+        let (ir, report) = decode_str(&deform_doc(
+            r#"{"attachments":{"default":{"s":{"m":{"sequence":[{"mode":"sideways","index":-3}]},
+                "gone":{"sequence":[{}]}}}}}"#,
+        ));
+        assert_eq!(sequence_keys(&ir), [(0.0, a2d_core::ir::spine::SequenceMode::Hold, 0, 0.0)]);
+        let text = report.to_string();
+        assert!(text.contains("unknown sequence mode \"sideways\""), "{text}");
+        assert!(text.contains("-3 is before the first frame"), "{text}");
+        assert!(text.contains("sequence target attachment"), "{text}");
+        assert_eq!(ir.animations[0].timelines.len(), 1);
     }
 
     #[test]
