@@ -1880,12 +1880,14 @@ mod tests {
     }
 
     /// A model with a page of each width, one pixel high, and one without an image.
+    /// They have no smaller copies, so that one can be too large.
     fn paged(widths: &[u32]) -> LoadedModel {
+        let sampler = SamplerConfig { min_filter: a2d_core::ir::atlas::TextureFilter::Nearest, ..Default::default() };
         let pages = widths
             .iter()
             .map(|w| Some(Rgba8Image::solid(*w, 1, [255; 4])))
             .chain([None])
-            .map(|image| ("page".to_string(), image, false, SamplerConfig::default()));
+            .map(|image| ("page".to_string(), image, false, sampler));
         LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages.collect(), &mut LoadReport::new())
     }
 

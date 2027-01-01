@@ -312,10 +312,17 @@ impl PreparedPage {
         self.levels = Vec::new();
     }
 
+    /// The page and its smaller copies as `gpu` gets them: without those that are
+    /// too large for it, unless there is no smaller one.
+    fn levels(&self, gpu: &GpuContext) -> &[Rgba8Image] {
+        let fits = |level: &Rgba8Image| level.width.max(level.height) <= gpu.largest_page;
+        &self.levels[self.levels.iter().position(fits).unwrap_or(0)..]
+    }
+
     /// Whether `gpu` takes the page. The device would panic instead of refusing.
     fn check(&self, gpu: &GpuContext) -> Result<(), RenderError> {
         let max_side = gpu.device.limits().max_texture_dimension_2d;
-        let message = match self.levels.first() {
+        let message = match self.levels(gpu).first() {
             None => "its pixels were released".to_string(),
             Some(page) if page.width.max(page.height) > max_side => {
                 format!("{}x{} is larger than this GPU's {max_side} pixels a side", page.width, page.height)
@@ -472,13 +479,14 @@ impl TextureCache {
     /// ones make it the next texture, and `begun` is then ready for another page.
     /// Returns whether they were the last.
     fn upload_part(&mut self, gpu: &GpuContext, page: &PreparedPage, begun: &mut PageUpload, bytes: usize) -> bool {
-        let Some(image) = page.levels.first() else { return true };
+        let levels = page.levels(gpu);
+        let Some(image) = levels.first() else { return true };
         let size = |width, height| wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let texture = begun.texture.get_or_insert_with(|| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&page.label),
                 size: size(image.width, image.height),
-                mip_level_count: page.levels.len() as u32,
+                mip_level_count: levels.len() as u32,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 // Not Srgb: the shader must see the stored values. See shader.wgsl.
@@ -494,7 +502,7 @@ impl TextureCache {
         });
 
         let mut left = bytes;
-        while let Some(level) = page.levels.get(begun.level) {
+        while let Some(level) = levels.get(begun.level) {
             if left == 0 {
                 return false;
             }

@@ -71,6 +71,13 @@ impl Switch {
         self.incoming.is_some()
     }
 
+    /// Begins again with the character being uploaded, if there is one.
+    pub fn start_over(&mut self) {
+        if let Some(incoming) = self.incoming.take() {
+            keep(&mut self.kept, incoming.model);
+        }
+    }
+
     /// Gives up the character being uploaded, if there is one, and returns its
     /// index if it is still wanted. The next is tried, if there is one.
     pub fn give_up_upload(&mut self) -> Option<usize> {
@@ -458,6 +465,16 @@ mod tests {
             bench.switch.want([index]);
             assert_eq!(bench.result(), Step::Shown);
             assert_eq!((bench.state.active_index(), bench.switch.kept.len()), (index, held));
+        }
+        // Begun again it is shown all the same, whether it is read again or held.
+        for (index, held) in [(1, 0), (2, 1)] {
+            bench.switch.want([index]);
+            bench.upload();
+            bench.switch.start_over();
+            let state = (bench.switch.is_uploading(), bench.switch.wanted(), bench.switch.kept.len());
+            assert_eq!(state, (false, Some(index), held));
+            assert_eq!(bench.result(), Step::Shown);
+            assert_eq!(bench.state.active_index(), index);
         }
     }
 }

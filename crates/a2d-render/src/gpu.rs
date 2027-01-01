@@ -59,6 +59,9 @@ pub struct GpuContext {
     pub adapter_name: String,
     /// Backend the adapter runs on, e.g. `Vulkan` or `Dx12`.
     pub backend: String,
+    /// The longest side a page may have: what the device takes, or less to save
+    /// memory. A larger one is drawn from a smaller copy, if its filter has any.
+    pub largest_page: u32,
 }
 
 impl GpuContext {
@@ -118,7 +121,8 @@ impl GpuContext {
     ) -> GpuContext {
         let info = adapter.get_info();
         let backend = format!("{:?}", info.backend);
-        GpuContext { instance, adapter, device, queue, adapter_name: info.name, backend }
+        let largest_page = device.limits().max_texture_dimension_2d;
+        GpuContext { instance, adapter, device, queue, adapter_name: info.name, backend, largest_page }
     }
 
     fn request(
@@ -134,7 +138,6 @@ impl GpuContext {
         }))
         .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
 
-        let info = adapter.get_info();
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("a2d-render device"),
@@ -151,14 +154,7 @@ impl GpuContext {
         }))
         .map_err(|e| RenderError::DeviceRequest(e.to_string()))?;
 
-        Ok(GpuContext {
-            instance,
-            adapter: Arc::new(adapter),
-            device: Arc::new(device),
-            queue: Arc::new(queue),
-            adapter_name: info.name,
-            backend: format!("{:?}", info.backend),
-        })
+        Ok(GpuContext::from_parts(instance, Arc::new(adapter), Arc::new(device), Arc::new(queue)))
     }
 }
 

@@ -76,19 +76,64 @@ fn render(gpu: &GpuContext, renderer: &mut Renderer, target: &OffscreenTarget, l
 }
 
 #[test]
-fn a_page_larger_than_the_device_takes_is_an_error_not_a_panic() {
+fn a_page_larger_than_the_device_takes_gives_a_smaller_copy_or_an_error_and_no_panic() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, _) = setup(&gpu);
     let most = gpu.device.limits().max_texture_dimension_2d;
-    let mut upload = |w, h| {
+    let mut upload = |w, h, min_filter| {
         let page = Rgba8Image::solid(w, h, [255; 4]);
-        renderer.textures_mut().upload(&gpu, "page", &page, false, SamplerConfig::default())
+        let sampler = SamplerConfig { min_filter, ..Default::default() };
+        let id = renderer.textures_mut().upload(&gpu, "page", &page, false, sampler)?;
+        let page = renderer.textures().get(id).expect("it was uploaded");
+        Ok::<_, a2d_render::RenderError>((id.0, page.width, page.height))
     };
     for (w, h) in [(most + 1, 1), (1, most + 1)] {
-        let e = upload(w, h).unwrap_err().to_string();
+        let e = upload(w, h, TextureFilter::Nearest).unwrap_err().to_string();
         assert!(e.contains("larger than this GPU"), "{e}");
     }
-    assert_eq!(upload(most, 1).expect("the largest side still fits"), TextureId(1), "a refused page takes no slot");
+    let fits = upload(most, 1, TextureFilter::Nearest).expect("the largest side still fits");
+    assert_eq!(fits, (1, most, 1), "a refused page takes no slot");
+    assert_eq!(upload(most + 1, 1, TextureFilter::Linear).expect("has copies"), (2, most / 2, 1));
+}
+
+/// Full graphics memory leaves only the smaller copies of the pages.
+#[test]
+fn smaller_pages_draw_the_same_picture_until_it_is_large() {
+    let Some(mut gpu) = gpu() else { return };
+    let target = OffscreenTarget::new(&gpu, SIZE, SIZE).expect("target should be creatable");
+    let side = 128;
+    let blotches =
+        |x: u32, y: u32| [(x * 2) as u8, (y * 2) as u8, if (x / 32 + y / 32) % 2 == 0 { 255 } else { 0 }, 255];
+    let pixels = (0..side * side).flat_map(|i| blotches(i % side, i / side)).collect();
+    let image = Rgba8Image { width: side, height: side, pixels };
+    let pages = [TextureFilter::Linear, TextureFilter::Nearest].map(|min_filter| {
+        let sampler = SamplerConfig { min_filter, ..Default::default() };
+        PreparedPage::new("page", &image, false, sampler).expect("the page is sound")
+    });
+    // An eighth of its size.
+    let mut list = RenderList::new();
+    list.push_mesh(quad(Vec2::new(-8.0, -8.0), Vec2::new(8.0, 8.0), Rgba::WHITE, BlendMode::Normal));
+
+    let mut draw = |largest_page| {
+        gpu.largest_page = largest_page;
+        let mut renderer = Renderer::new(gpu.clone());
+        let mut upload = renderer.textures().begin_upload(&gpu, &pages).expect("the upload begins");
+        while !upload.go_on(&gpu, &pages, 5000) {}
+        renderer.textures_mut().finish_upload(&gpu, upload).expect("uploads");
+        let sides = [0, 1].map(|id| renderer.textures().get(TextureId(id)).map(|page| (page.width, page.height)));
+        (sides, render(&gpu, &mut renderer, &target, &list))
+    };
+    let whole = Some((side, side));
+    let (sides, full) = draw(side);
+    assert_eq!(sides, [whole; 2]);
+    for largest_page in [64, 32] {
+        let (sides, small) = draw(largest_page);
+        assert_eq!(sides, [Some((largest_page, largest_page)), whole], "only the first has copies");
+        let diff = full.diff(&small).expect("same size");
+        assert!(diff.within(1), "{largest_page}: {diff}");
+    }
+    let (_, blurred) = draw(4);
+    assert!(!full.diff(&blurred).expect("same size").within(40), "the page is not what is drawn");
 }
 
 #[test]
@@ -349,9 +394,8 @@ fn replacing_the_pages_keeps_the_old_ones_when_one_will_not_upload() {
     let Some(gpu) = gpu() else { return };
     let (mut renderer, _) = setup(&gpu);
     let too_wide = gpu.device.limits().max_texture_dimension_2d + 1;
-    let page = |width| {
-        PreparedPage::new("page", &Rgba8Image::solid(width, 1, [255; 4]), false, SamplerConfig::default()).unwrap()
-    };
+    let no_copies = SamplerConfig { min_filter: TextureFilter::Nearest, ..Default::default() };
+    let page = |width| PreparedPage::new("page", &Rgba8Image::solid(width, 1, [255; 4]), false, no_copies).unwrap();
     let pages = [2, 4, too_wide].map(page);
     let textures = renderer.textures_mut();
 

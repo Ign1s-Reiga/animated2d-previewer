@@ -188,6 +188,28 @@ fn next_try(last: Option<Try>, now: Instant) -> Try {
     }
 }
 
+/// The longest side a page may have on the next device, where the last one took
+/// `largest` and was lost for the reason `why`.
+///
+/// Windows allots each program a share of the graphics memory. Once that falls
+/// below what the program holds, the driver can no longer draw, and neither can a
+/// new device with the same pages. A page of 4096 pixels takes 85 MB and its half
+/// 21 MB, which looks the same unless the character is shown large. Below 1024
+/// there is little left to save.
+/// shortcut: they stay small until the viewer is started again, and a character
+/// without larger pages than 2048 gains nothing from the first step. Let them grow
+/// back, or begin with what is held, if that is ever missed.
+fn page_limit(why: &str, largest: u32) -> u32 {
+    // wgpu tells of it in words only.
+    if !why.to_ascii_lowercase().contains("out of memory") {
+        largest
+    } else if largest > 2048 {
+        2048
+    } else {
+        1024
+    }
+}
+
 /// What a key does. Letters come as capitals while Caps Lock or Shift is on. With
 /// any other of the `held` keys it means something else: Ctrl+C is not C, and
 /// Ctrl+Shift+Esc opens the Task Manager.
@@ -568,6 +590,8 @@ struct Lost {
     software: bool,
     /// The character on show, if it still has its pixels.
     model: Option<LoadedModel>,
+    /// The longest side its pages may have on the next device.
+    largest_page: u32,
 }
 
 /// Why a graphics device cannot be used any more, once that is so.
@@ -1110,8 +1134,12 @@ impl App {
             self.report.note(format!("the graphics device was lost ({why}); a new one is asked for"));
             let next = next_try(self.next_try, now);
             self.next_try = Some(next);
-            // It may be what took the last of the memory.
-            if let Some(index) = self.switch.give_up_upload() {
+            let largest_page = page_limit(&why, active.viewer.gpu().largest_page);
+            if largest_page < active.viewer.gpu().largest_page {
+                self.report.note(format!("texture pages have at most {largest_page} pixels a side from now on"));
+                self.switch.start_over(); // it may fit now
+            } else if let Some(index) = self.switch.give_up_upload() {
+                // It may be what took the last of the memory.
                 self.mark_failed(index, true);
                 self.report.note("the character that was being opened then is given up");
             }
@@ -1124,7 +1152,7 @@ impl App {
             let Active { surface, composition, window, viewer, .. } = active;
             drop((surface, composition));
             let model = Some(viewer.into_model()).filter(|model| !model.reopenable);
-            self.lost = Some(Lost { window, composited, software, model });
+            self.lost = Some(Lost { window, composited, software, model, largest_page });
             // Every device was lost soon after it was opened.
             if now.saturating_duration_since(next.since) >= PATIENCE {
                 return Err(unsupported(format!("every new one was soon lost as well ({why})")));
@@ -1154,8 +1182,10 @@ impl App {
     /// Tries once to go on with what is left, from the start of the picked animation.
     fn open_again(&mut self, lost: &mut Lost, waited: Duration) -> Result<Active, ViewerError> {
         let window = lost.window.clone();
-        let opened =
+        let mut opened =
             if lost.composited { self.open_composited(window).map_err(unsupported)? } else { self.open_plain(window)? };
+        let gpu = &mut opened.target.gpu;
+        gpu.largest_page = gpu.largest_page.min(lost.largest_page);
         let software = is_software(&opened.target.gpu);
         if !good_enough(software, lost.software, waited) {
             return Err(unsupported("only software drawing is on offer".into()));
@@ -2156,6 +2186,23 @@ mod tests {
         assert_eq!(next_try(last, at + LONGEST_WAIT / 2), goes_on);
         let later = at + LONGEST_WAIT;
         assert_eq!(next_try(last, later), Try { since: later, at: later, wait: Duration::from_secs(1) });
+    }
+
+    #[test]
+    fn only_full_memory_makes_the_pages_smaller() {
+        // What a lost device says, and what an error says that nobody asked about.
+        let lost = wgpu::hal::DeviceError::OutOfMemory.to_string();
+        let source = Box::new(wgpu::hal::DeviceError::OutOfMemory);
+        let error = wgpu::Error::OutOfMemory { source }.to_string();
+        for (why, largest, next) in [
+            (lost.as_str(), 16384, 2048),
+            (&error, 2048, 1024),
+            (&lost, 1024, 1024),
+            ("Parent device is lost", 16384, 16384),
+            ("Device destroyed", 2048, 2048),
+        ] {
+            assert_eq!(page_limit(why, largest), next, "{why} with {largest}");
+        }
     }
 
     /// A device of the test's own to lose. Drawing in software where possible, so
