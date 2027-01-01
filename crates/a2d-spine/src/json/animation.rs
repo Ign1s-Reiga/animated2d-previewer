@@ -220,7 +220,7 @@ fn read_slot_timelines(
         }
 
         if let Some(keys) = f.get("alpha") {
-            let raw = read_scalar_keys(keys, &context, family, 1, &["value", "color"], 1.0, report)?;
+            let raw = read_scalar_keys(keys, &context, family, 1, &["value", "color"], 0.0, report)?;
             anim.timelines.push(Timeline::SlotAlpha { slot, keys: resolve_scalar(&raw) });
         }
 
@@ -327,12 +327,15 @@ fn read_transform_timelines(
             let legacy_scale = f.opt_f32("scaleMix");
             let legacy_rotate = f.opt_f32("rotateMix");
             let legacy_shear = f.opt_f32("shearMix");
+            // 4.x leaves out a y mix that is the same as the x mix.
+            let mix_x = f.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0);
+            let mix_scale_x = f.opt_f32("mixScaleX").or(legacy_scale).unwrap_or(1.0);
             let mix = [
                 f.opt_f32("mixRotate").or(legacy_rotate).unwrap_or(1.0),
-                f.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0),
-                f.opt_f32("mixY").or(legacy_translate).unwrap_or(1.0),
-                f.opt_f32("mixScaleX").or(legacy_scale).unwrap_or(1.0),
-                f.opt_f32("mixScaleY").or(legacy_scale).unwrap_or(1.0),
+                mix_x,
+                f.f32("mixY", mix_x),
+                mix_scale_x,
+                f.f32("mixScaleY", mix_scale_x),
                 f.opt_f32("mixShearY").or(legacy_shear).unwrap_or(1.0),
             ];
             let curve = read_raw_curve(&mut f, family, 6, report);
@@ -404,11 +407,8 @@ fn read_path_timelines(
                 let time = kf.f32("time", 0.0);
                 let legacy_translate = kf.opt_f32("translateMix");
                 let legacy_rotate = kf.opt_f32("rotateMix");
-                let mix = [
-                    kf.opt_f32("mixRotate").or(legacy_rotate).unwrap_or(1.0),
-                    kf.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0),
-                    kf.opt_f32("mixY").or(legacy_translate).unwrap_or(1.0),
-                ];
+                let mix_x = kf.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0);
+                let mix = [kf.opt_f32("mixRotate").or(legacy_rotate).unwrap_or(1.0), mix_x, kf.f32("mixY", mix_x)];
                 let curve = read_raw_curve(&mut kf, family, 3, report);
                 kf.finish(report);
                 raw.push(RawKey { time, value: mix, curve });

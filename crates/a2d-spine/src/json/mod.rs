@@ -259,7 +259,7 @@ fn read_ik(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> Res
             });
         }
         let constraint = IkConstraint {
-            order: c.u32("order", i as u32),
+            order: c.u32("order", 0),
             skin_required: c.bool("skin", false),
             mix: c.f32("mix", 1.0),
             softness: c.f32("softness", 0.0),
@@ -304,8 +304,11 @@ fn read_transform(
         let legacy_rotate = c.opt_f32("rotateMix");
         let legacy_shear = c.opt_f32("shearMix");
 
+        // 4.x leaves out a y mix that is the same as the x mix.
+        let mix_x = c.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0);
+        let mix_scale_x = c.opt_f32("mixScaleX").or(legacy_scale).unwrap_or(1.0);
         let constraint = TransformConstraint {
-            order: c.u32("order", i as u32),
+            order: c.u32("order", 0),
             skin_required: c.bool("skin", false),
             offset_rotation: c.f32("rotation", 0.0),
             offset_x: c.f32("x", 0.0),
@@ -314,10 +317,10 @@ fn read_transform(
             offset_scale_y: c.f32("scaleY", 0.0),
             offset_shear_y: c.f32("shearY", 0.0),
             mix_rotate: c.opt_f32("mixRotate").or(legacy_rotate).unwrap_or(1.0),
-            mix_x: c.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0),
-            mix_y: c.opt_f32("mixY").or(legacy_translate).unwrap_or(1.0),
-            mix_scale_x: c.opt_f32("mixScaleX").or(legacy_scale).unwrap_or(1.0),
-            mix_scale_y: c.opt_f32("mixScaleY").or(legacy_scale).unwrap_or(1.0),
+            mix_x,
+            mix_y: c.f32("mixY", mix_x),
+            mix_scale_x,
+            mix_scale_y: c.f32("mixScaleY", mix_scale_x),
             mix_shear_y: c.opt_f32("mixShearY").or(legacy_shear).unwrap_or(1.0),
             relative: c.bool("relative", false),
             local: c.bool("local", false),
@@ -381,15 +384,17 @@ fn read_path(
 
         let legacy_translate = c.opt_f32("translateMix");
         let legacy_rotate = c.opt_f32("rotateMix");
+        let mix_x = c.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0);
         let constraint = PathConstraint {
-            order: c.u32("order", i as u32),
+            order: c.u32("order", 0),
             skin_required: c.bool("skin", false),
             offset_rotation: c.f32("rotation", 0.0),
             position: c.f32("position", 0.0),
             spacing: c.f32("spacing", 0.0),
             mix_rotate: c.opt_f32("mixRotate").or(legacy_rotate).unwrap_or(1.0),
-            mix_x: c.opt_f32("mixX").or(legacy_translate).unwrap_or(1.0),
-            mix_y: c.opt_f32("mixY").or(legacy_translate).unwrap_or(1.0),
+            mix_x,
+            // The official C#, TypeScript and C++ readers do this, the Java one takes 1.
+            mix_y: c.f32("mixY", mix_x),
             name,
             bones,
             target_slot,
@@ -814,6 +819,80 @@ mod tests {
         let c = &ir.transform_constraints[0];
         assert_eq!((c.mix_rotate, c.mix_x, c.mix_y), (0.1, 0.2, 0.3));
         assert_eq!((c.mix_scale_x, c.mix_scale_y, c.mix_shear_y), (0.4, 0.5, 0.6));
+    }
+
+    #[test]
+    fn values_that_4_x_leaves_out_follow_the_x_mix_or_are_zero() {
+        use a2d_core::ir::spine::Timeline;
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
+               "slots":[{"name":"s","bone":"root"}],
+               "transform":[{"name":"tc","bones":["a"],"target":"root","mixX":0.2,"mixScaleX":0.4}],
+               "path":[{"name":"pc","bones":["a"],"target":"s","mixX":0.3},
+                       {"name":"own","bones":["a"],"target":"s","mixX":0.3,"mixY":0.1}],
+               "animations":{"idle":{
+                 "slots":{"s":{"alpha":[{"value":1},{"time":1}]}},
+                 "transform":{"tc":[{"mixX":0.5,"mixScaleX":0.6},
+                                    {"time":1,"mixX":0.5,"mixY":0.1,"mixScaleX":0.6,"mixScaleY":0.2}]},
+                 "path":{"pc":{"mix":[{"mixX":0.7},{"time":1,"mixX":0.7,"mixY":0.1}]}}}}"#,
+        );
+        let (ir, report) = decode_str(&String::from_utf8(bytes).unwrap().replace("3.8.99", "4.1.23").into_bytes());
+        assert_eq!(ir.metadata.source_version, "4.1.23");
+        let c = &ir.transform_constraints[0];
+        assert_eq!((c.mix_x, c.mix_y, c.mix_scale_x, c.mix_scale_y), (0.2, 0.2, 0.4, 0.4));
+        assert_eq!((c.mix_rotate, c.mix_shear_y), (1.0, 1.0));
+        let [c, own] = ir.path_constraints.as_slice() else { panic!("two path constraints") };
+        assert_eq!((c.mix_x, c.mix_y, own.mix_x, own.mix_y), (0.3, 0.3, 0.3, 0.1));
+        for timeline in &ir.animations[0].timelines {
+            match timeline {
+                Timeline::SlotAlpha { keys, .. } => assert_eq!((keys[0].value, keys[1].value), (1.0, 0.0)),
+                Timeline::TransformConstraint { keys, .. } => {
+                    let mixes = |i: usize| [keys[i].mix_x, keys[i].mix_y, keys[i].mix_scale_x, keys[i].mix_scale_y];
+                    assert_eq!((mixes(0), mixes(1)), ([0.5, 0.5, 0.6, 0.6], [0.5, 0.1, 0.6, 0.2]));
+                }
+                Timeline::PathMix { keys, .. } => {
+                    assert_eq!((keys[0].mix_y, keys[1].mix_y), (0.7, 0.1));
+                }
+                other => panic!("unexpected timeline {other:?}"),
+            }
+        }
+        assert_eq!(ir.animations[0].timelines.len(), 3);
+        assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn a_3_x_path_mix_covers_both_axes() {
+        use a2d_core::ir::spine::Timeline;
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],
+               "slots":[{"name":"s","bone":"root"}],
+               "path":[{"name":"pc","bones":["a"],"target":"s","translateMix":0.3}],
+               "animations":{"idle":{"path":{"pc":{"mix":[{"translateMix":0.7}]}}}}"#,
+        );
+        let (ir, _) = decode_str(&bytes);
+        assert_eq!((ir.path_constraints[0].mix_x, ir.path_constraints[0].mix_y), (0.3, 0.3));
+        let [Timeline::PathMix { keys, .. }] = ir.animations[0].timelines.as_slice() else {
+            panic!("one path timeline, got {:?}", ir.animations[0].timelines);
+        };
+        assert_eq!((keys[0].mix_x, keys[0].mix_y), (0.7, 0.7));
+    }
+
+    #[test]
+    fn a_constraint_without_an_order_comes_first() {
+        let bytes = skeleton(
+            r#""bones":[{"name":"root"},{"name":"a","parent":"root"},{"name":"b","parent":"root"}],
+               "slots":[{"name":"s","bone":"root"}],
+               "ik":[{"name":"i3","order":3,"bones":["a"],"target":"b"},{"name":"i0","bones":["a"],"target":"b"}],
+               "transform":[{"name":"t4","order":4,"bones":["a"],"target":"b"},{"name":"t0","bones":["a"],"target":"b"}],
+               "path":[{"name":"p5","order":5,"bones":["a"],"target":"s"},{"name":"p0","bones":["a"],"target":"s"}]"#,
+        );
+        let (ir, _) = decode_str(&bytes);
+        let orders = [
+            ir.ik_constraints.iter().map(|c| c.order).collect::<Vec<_>>(),
+            ir.transform_constraints.iter().map(|c| c.order).collect(),
+            ir.path_constraints.iter().map(|c| c.order).collect(),
+        ];
+        assert_eq!(orders, [[3, 0], [4, 0], [5, 0]]);
     }
 
     #[test]
