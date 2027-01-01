@@ -44,8 +44,8 @@ impl Compression {
             1 => Compression::Lzma,
             2 | 3 => Compression::Lz4,
             other => {
-                return Err(DecodeError::corrupt(format!(
-                    "unsupported bundle compression method {other}; only stored and LZ4 are handled"
+                return Err(DecodeError::UnsupportedFormat(format!(
+                    "bundle compression method {other}; only stored and LZ4 are handled"
                 )))
             }
         })
@@ -129,7 +129,7 @@ impl Bundle {
         let mut r = Reader::new(bytes, Endian::Big);
         let signature = r.cstring()?;
         if signature != "UnityFS" {
-            return Err(DecodeError::corrupt(format!(
+            return Err(DecodeError::UnsupportedFormat(format!(
                 "not a UnityFS bundle: signature is {signature:?}. Archives written as UnityWeb or \
                  UnityRaw are older formats and are not read here"
             )));
@@ -274,7 +274,7 @@ fn decompress(input: &[u8], expected: usize, method: Compression, what: &str) ->
             }
             Ok(out)
         }
-        Compression::Lzma => Err(DecodeError::corrupt(format!(
+        Compression::Lzma => Err(DecodeError::UnsupportedFormat(format!(
             "{what} is LZMA-compressed, which is not handled; re-pack the bundle with LZ4 or store it uncompressed"
         ))),
     }
@@ -352,14 +352,14 @@ mod tests {
         let mut bytes = fixture(b"x", "CAB-x", 0);
         bytes[..8].copy_from_slice(b"UnityWeb");
         let err = Bundle::parse(&bytes).unwrap_err();
-        assert!(err.to_string().contains("UnityWeb"), "{err}");
+        assert!(matches!(err, DecodeError::UnsupportedFormat(_)) && err.to_string().contains("UnityWeb"), "{err}");
     }
 
     #[test]
     fn lzma_is_refused_with_a_way_forward() {
         let bytes = fixture(b"x", "CAB-x", 1);
         let err = Bundle::parse(&bytes).unwrap_err();
-        assert!(err.to_string().contains("LZMA"), "{err}");
+        assert!(matches!(err, DecodeError::UnsupportedFormat(_)) && err.to_string().contains("LZMA"), "{err}");
     }
 
     #[test]
