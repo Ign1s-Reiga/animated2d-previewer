@@ -1,6 +1,6 @@
 //! Windows-only FFI for the crate: a DirectComposition visual for the swapchain
 //! to present into, the global cursor query, the room beside the taskbar, where the
-//! other viewers are, and letting go of the console.
+//! other viewers are, how much graphics memory is ours, and letting go of the console.
 //!
 //! # Why this exists
 //!
@@ -25,8 +25,9 @@
 //! unsafe here is a COM call, the hand-off of a raw visual pointer to wgpu, the
 //! one `GetCursorPos` call in [`cursor_position`] (winit has no global pointer
 //! query), the one `GetMonitorInfoW` call in [`work_area`] (winit knows only the
-//! whole screen), a call in [`other_viewers`] (winit knows only its own windows), or
-//! a console call (the standard library has none). No Win32
+//! whole screen), a call in [`other_viewers`] (winit knows only its own windows), the
+//! way to wgpu's own adapter in [`graphics_memory`] (wgpu does not pass the share on),
+//! or a console call (the standard library has none). No Win32
 //! type escapes: callers see [`Composition`] as an opaque guard and the rest as
 //! plain numbers.
 
@@ -38,6 +39,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::System::Console::{
     FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, SetStdHandle, CONSOLE_MODE,
@@ -92,6 +94,16 @@ pub fn work_area(screen: &winit::monitor::MonitorHandle) -> Option<((i32, i32), 
     unsafe { GetMonitorInfoW(HMONITOR(screen.hmonitor() as *mut _), &mut info) }.ok().ok()?;
     let area = info.rcWork;
     Some(((area.left, area.top), (area.right.abs_diff(area.left), area.bottom.abs_diff(area.top))))
+}
+
+/// How many bytes of graphics memory Windows allots this program at the moment, and
+/// how many it holds. `None` for an adapter that is not used through Direct3D 12.
+pub fn graphics_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
+    // SAFETY: `adapter` keeps wgpu's own alive, which is only asked something here.
+    // Nothing is changed or destroyed.
+    let adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    let memory = adapter.raw_adapter().query_video_memory_info(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).ok()?;
+    Some((memory.Budget, memory.CurrentUsage))
 }
 
 /// The class of a visible viewer's window, by which others know it.
@@ -192,5 +204,17 @@ fn hwnd_of(window: &Window) -> Result<HWND, String> {
     match handle.as_raw() {
         RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut _)),
         other => Err(format!("expected a Win32 window handle, got {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_tells_the_share_of_the_graphics_memory() {
+        let Ok(gpu) = a2d_render::GpuContext::headless() else { return };
+        let (share, _) = graphics_memory(&gpu.adapter).expect("drawing goes through Direct3D 12");
+        assert!(share > 0);
     }
 }

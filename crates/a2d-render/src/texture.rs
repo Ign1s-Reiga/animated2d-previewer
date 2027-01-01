@@ -341,11 +341,37 @@ fn address_mode(wrap: TextureWrap) -> wgpu::AddressMode {
     }
 }
 
+fn size(width: u32, height: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d { width, height, depth_or_array_layers: 1 }
+}
+
+fn new_texture(gpu: &GpuContext, label: &str, size: wgpu::Extent3d, levels: u32) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // Not Srgb: the shader must see the stored values. See shader.wgsl.
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        // Nothing is ever drawn into a page. But wgpu clears one that is sent
+        // in parts, and only on a render target does it do so without
+        // copying zeros all over it, which held up a frame for 0.3 s.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
 /// One uploaded page.
 #[derive(Debug)]
 pub struct GpuTexture {
     pub width: u32,
     pub height: u32,
+    texture: wgpu::Texture,
+    sampler: SamplerConfig,
     bind_group: wgpu::BindGroup,
 }
 
@@ -481,25 +507,9 @@ impl TextureCache {
     fn upload_part(&mut self, gpu: &GpuContext, page: &PreparedPage, begun: &mut PageUpload, bytes: usize) -> bool {
         let levels = page.levels(gpu);
         let Some(image) = levels.first() else { return true };
-        let size = |width, height| wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let texture = begun.texture.get_or_insert_with(|| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(&page.label),
-                size: size(image.width, image.height),
-                mip_level_count: levels.len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                // Not Srgb: the shader must see the stored values. See shader.wgsl.
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                // Nothing is ever drawn into a page. But wgpu clears one that is sent
-                // in parts, and only on a render target does it do so without
-                // copying zeros all over it, which held up a frame for 0.3 s.
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-        });
+        let texture = begun
+            .texture
+            .get_or_insert_with(|| new_texture(gpu, &page.label, size(image.width, image.height), levels.len() as u32));
 
         let mut left = bytes;
         while let Some(level) = levels.get(begun.level) {
@@ -530,19 +540,50 @@ impl TextureCache {
             }
         }
 
+        let texture = texture.clone();
+        let page = self.bind(gpu, texture, page.sampler);
+        self.textures.push(page);
+        *begun = PageUpload::default();
+        true
+    }
+
+    /// Makes `texture` ready to be drawn from.
+    fn bind(&mut self, gpu: &GpuContext, texture: wgpu::Texture, config: SamplerConfig) -> GpuTexture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.sampler(gpu, page.sampler);
+        let sampler = self.sampler(gpu, config);
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&page.label),
+            label: Some("a2d texture page"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        self.textures.push(GpuTexture { width: image.width, height: image.height, bind_group });
-        *begun = PageUpload::default();
-        true
+        GpuTexture { width: texture.width(), height: texture.height(), texture, sampler: config, bind_group }
+    }
+
+    /// Puts a smaller copy in place of each page that is larger than
+    /// `gpu.largest_page`, if it has any. The GPU holds them already, so the page
+    /// need not be read again. The result is the same as uploading it with that limit.
+    pub fn shrink(&mut self, gpu: &GpuContext) {
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for at in 0..self.textures.len() {
+            let (from, sampler) = (self.textures[at].texture.clone(), self.textures[at].sampler);
+            let levels = from.mip_level_count();
+            let level_size = |level| from.size().mip_level_size(level, wgpu::TextureDimension::D2);
+            let fits = |level: &u32| level_size(*level).width.max(level_size(*level).height) <= gpu.largest_page;
+            let Some(first) = (0..levels).find(fits).filter(|first| *first > 0) else { continue };
+            let to = new_texture(gpu, "a2d texture page", level_size(first), levels - first);
+            for level in first..levels {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { mip_level: level, ..from.as_image_copy() },
+                    wgpu::TexelCopyTextureInfo { mip_level: level - first, ..to.as_image_copy() },
+                    level_size(level),
+                );
+            }
+            self.textures[at] = self.bind(gpu, to, sampler);
+        }
+        gpu.queue.submit([encoder.finish()]);
     }
 
     /// Uploads a page from encoded PNG bytes.

@@ -530,6 +530,13 @@ impl Viewer {
         Ok(Viewer { gpu, renderer, model, list: RenderList::new() })
     }
 
+    /// Makes do with pages of at most `largest` pixels a side from now on. An upload
+    /// under way has to begin again.
+    pub(crate) fn limit_pages(&mut self, largest: u32) {
+        self.gpu.largest_page = largest;
+        self.renderer.textures_mut().shrink(&self.gpu);
+    }
+
     /// Begins to upload the pages of `model`, to show it next. The one on show
     /// can be drawn meanwhile.
     pub fn begin_upload(&self, model: &LoadedModel) -> Result<TextureUpload, ViewerError> {
@@ -1897,6 +1904,22 @@ mod tests {
             Err(e) if std::env::var("A2D_REQUIRE_GPU").is_ok() => panic!("no GPU adapter: {e}"),
             Err(_) => None,
         }
+    }
+
+    #[test]
+    fn smaller_pages_hold_for_the_character_on_show_and_for_later_ones() {
+        let Some(gpu) = headless() else { return };
+        let model = || {
+            let pages = vec![("page".to_string(), Some(Rgba8Image::solid(17, 9, [255; 4])), false, Default::default())];
+            LoadedModel::from_parts(Path::new("m"), Box::new(recorder()), pages, &mut LoadReport::new())
+        };
+        let width = |viewer: &Viewer| viewer.renderer.textures().get(a2d_core::TextureId(0)).map(|page| page.width);
+        let mut viewer = Viewer::new(gpu, model()).unwrap();
+        assert_eq!(width(&viewer), Some(17));
+        viewer.limit_pages(4);
+        assert_eq!(width(&viewer), Some(4));
+        show(&mut viewer, &mut model()).unwrap();
+        assert_eq!(width(&viewer), Some(4));
     }
 
     fn show(viewer: &mut Viewer, model: &mut LoadedModel) -> Result<(), ViewerError> {
