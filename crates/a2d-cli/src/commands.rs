@@ -398,7 +398,13 @@ pub fn validate(out: &mut dyn std::io::Write, package_dir: &Path) -> Result<bool
     // The checks' findings decide pass or fail. They include every entry the
     // importer recorded except information, as `recorded at import:` lines, so a
     // dropped or approximated piece of data fails here whatever its kind.
-    let report = package.validate();
+    let mut report = package.validate();
+    if predates_spine_4_rules(&package) {
+        report.note(
+            "this package predates the curve and constraint rules of Spine 4.x (package format 22): some parts may \
+             move differently from the source; re-import the source",
+        );
+    }
     if report.is_empty() {
         writeln!(out, "\nNo problems found.")?;
     } else {
@@ -408,6 +414,13 @@ pub fn validate(out: &mut dyn std::io::Write, package_dir: &Path) -> Result<bool
         }
     }
     Ok(report.is_empty())
+}
+
+/// Here and not in [`Package::validate`], because a2d-pack may not branch on the
+/// version of a source.
+fn predates_spine_4_rules(package: &Package) -> bool {
+    let version = package.model.as_spine().and_then(|ir| a2d_spine::SpineVersion::parse(&ir.metadata.source_version));
+    package.manifest.format_version < 22 && version.is_some_and(|v| v.major == 4)
 }
 
 /// Timestamps rendered when exporting frames, and by the visual regression
@@ -1416,6 +1429,20 @@ fn classify_path(path: &Path) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use a2d_core::Degradation;
+
+    #[test]
+    fn an_older_package_of_a_spine_4_source_is_told_to_reimport() {
+        let noted = |version: &str, format: u32| {
+            let mut ir = a2d_core::ir::spine::SpineIr::default();
+            ir.metadata.source_version = version.into();
+            let mut package = Package::from_spine(ir, "rig");
+            package.manifest.format_version = format;
+            predates_spine_4_rules(&package)
+        };
+        assert!(noted("4.0.64", 21));
+        assert!(!noted("4.0.64", 22), "a current package follows the source");
+        assert!(!noted("3.8.99", 21), "the older rules are right for 3.8");
+    }
 
     #[test]
     fn a_second_viewer_is_started_with_arguments_the_parser_takes() {

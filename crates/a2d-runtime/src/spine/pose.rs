@@ -106,8 +106,9 @@ pub struct SkeletonPose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UpdateStep {
     bone: u32,
-    /// Put the bone's local transform back to its animated value first. False
-    /// for the constrained bones themselves.
+    /// Put the bone's local transform back to its animated value first, unless
+    /// the rig keeps what constraints gave it. False for the constrained bones
+    /// themselves.
     reset: bool,
 }
 
@@ -425,7 +426,8 @@ impl SkeletonPose {
     /// Recomputes every bone's world transform, then applies constraints.
     pub fn update_world_transforms(&mut self) {
         // What the timelines left, before any constraint touches a local
-        // transform; descendants are put back to it when they are re-updated.
+        // transform; without `keeps_constrained` descendants are put back to it
+        // when they are re-updated.
         self.animated.clear();
         self.animated.extend(self.bones.iter().map(|b| b.local));
         for i in 0..self.bones.len() {
@@ -632,10 +634,20 @@ impl SkeletonPose {
         }
     }
 
-    /// Derives the locals of bones a world-mode constraint moved. Done after the
-    /// constraint's whole bone list, once every world is final: a list holding
-    /// both a bone and its parent would otherwise derive the child against a
-    /// parent that has not moved yet.
+    /// Notes that a world-mode constraint placed `bone`, whose local transform has
+    /// to follow. With [`SpineIr::keeps_constrained`] it does at once, so a child
+    /// listed before its parent is held against where the parent was.
+    fn placed(&mut self, bone: usize, changed: &mut Vec<usize>) {
+        if self.ir.keeps_constrained {
+            self.local_from_world(bone);
+        } else {
+            changed.push(bone);
+        }
+    }
+
+    /// Derives the locals of the bones that [`Self::placed`] left for the end of
+    /// the constraint's list, once every world is final: a list holding both a
+    /// bone and its parent derives the child against the moved parent.
     fn derive_locals(&mut self, bones: &[usize]) {
         for &i in bones {
             self.local_from_world(i);
@@ -654,28 +666,38 @@ impl SkeletonPose {
     ///
     /// Known differences from the reference runtime, none of which a rig in
     /// the target set is known to hit:
-    /// - A bone X whose locals an earlier constraint changed (IK, local mode,
-    ///   or a world-mode transform or path constraint, whose placement is kept
-    ///   as derived locals), when a later constraint moves an ancestor of X and a still later one
-    ///   is a local-mode transform on X or a 2-bone IK with X as its child:
-    ///   the reference keeps the first result on X (its cache only unmarks X
-    ///   and the last constraint does not re-sort it); here X is reset to its
-    ///   animated local when the ancestor's constraint re-updates it. (For a
-    ///   world-mode or path first constraint the reference likewise keeps its
-    ///   placement of X; here X goes back to its animated pose.)
-    /// - A 2-bone IK at mix 0: the reference's `child.updateWorldTransform()`
-    ///   drops an earlier local-mode result on the child; the early return
-    ///   here keeps it.
+    /// - Without [`SpineIr::keeps_constrained`]: a bone X whose locals an earlier
+    ///   constraint changed (IK, local mode, or a world-mode transform or path
+    ///   constraint, whose placement is kept as derived locals), when a later
+    ///   constraint moves an ancestor of X and a still later one is a local-mode
+    ///   transform on X or a 2-bone IK with X as its child: the reference keeps
+    ///   the first result on X (its cache only unmarks X and the last constraint
+    ///   does not re-sort it); here X is reset to its animated local when the
+    ///   ancestor's constraint re-updates it. (For a world-mode or path first
+    ///   constraint the reference likewise keeps its placement of X; here X goes
+    ///   back to its animated pose.)
+    /// - Without the flag, a 2-bone IK at mix 0: the reference's
+    ///   `child.updateWorldTransform()` drops an earlier local-mode result on the
+    ///   child; the early return here keeps it. With the flag both return early.
+    /// - A constraint that lists a bone and its grandchild but not the bone
+    ///   between, when a later constraint moves the first or one above it: the
+    ///   reference leaves the grandchild where it was, unless something used the
+    ///   bone between first; here it is updated again. The same goes for a
+    ///   local-mode list with such a gap, or with a child before its parent.
+    /// - The locals that the reference derives from a world placement are not
+    ///   exact where there is shear or uneven scale, or where the bone does not
+    ///   inherit normally, and with the flag later updates start from them. Ours
+    ///   are exact.
     /// - `skin_required` constraints are always applied (pre-existing).
     ///
     /// Two details carry over from the reference on purpose:
     /// - the descendant update runs whether or not the constraint did anything
     ///   (mix 0, no path attached), because the reference's cache is static;
-    /// - a descendant is recomputed from its *animated* local transform, so a
-    ///   result an earlier IK or local-mode constraint left on it is lost, as
-    ///   it is in the reference when a later constraint moves one of its
-    ///   ancestors. Constrained bones themselves are never reset by their own
-    ///   constraint.
+    /// - what an earlier constraint left on a descendant moves along with the
+    ///   ancestor with [`SpineIr::keeps_constrained`]. Without it that is lost,
+    ///   because the reference then recomputes the descendant from its *animated*
+    ///   local transform. Constrained bones themselves are never reset by their
+    ///   own constraint.
     fn apply_constraints(&mut self) {
         let ir = Arc::clone(&self.ir);
         let plans = Arc::clone(&self.plans);
@@ -707,7 +729,7 @@ impl SkeletonPose {
     fn update_steps(&mut self, steps: &[UpdateStep]) {
         for step in steps {
             let i = step.bone as usize;
-            if step.reset {
+            if step.reset && !self.ir.keeps_constrained {
                 if let Some(animated) = self.animated.get(i) {
                     self.bones[i].local = *animated;
                 }
@@ -1062,7 +1084,7 @@ impl SkeletonPose {
 
             if modified {
                 pose.world = w;
-                changed.push(i);
+                self.placed(i, &mut changed);
             }
         }
         self.derive_locals(&changed);
@@ -1127,7 +1149,7 @@ impl SkeletonPose {
 
             if modified {
                 pose.world = w;
-                changed.push(i);
+                self.placed(i, &mut changed);
             }
         }
         self.derive_locals(&changed);
@@ -1328,7 +1350,7 @@ impl SkeletonPose {
             }
 
             bone.world = w;
-            changed.push(bone_index);
+            self.placed(bone_index, &mut changed);
             here = next;
         }
         self.derive_locals(&changed);
@@ -2809,6 +2831,32 @@ mod tests {
     }
 
     #[test]
+    fn a_child_listed_before_its_parent_keeps_its_offset_from_where_that_was() {
+        // Bone 3 is a child of bone 2 and comes first in each list, and a later
+        // IK recomposes it from its own local transform.
+        let listed = |mut ir: SpineIr, keeps_constrained| {
+            ir.bones[3].parent = Some(BoneId(2));
+            ir.ik_constraints.push(ik_for(1, 3, 0));
+            world_at(&built(SpineIr { keeps_constrained, ..ir }), 3)
+        };
+        // The path puts bone 3 at x = 0 and then bone 2, from (0, 30), at x = 10.
+        let mut on_path = Pc::new(3).ir();
+        on_path.bones[2].setup = at(0.0, 30.0);
+        on_path.path_constraints[0].bones = vec![BoneId(3), BoneId(2)];
+        assert!((listed(on_path.clone(), true) - Vec2::new(10.0, -30.0)).length() < 1e-3);
+        assert!(listed(on_path.clone(), false).length() < 1e-3);
+        // A relative constraint moves each of them by 100.
+        let mut moved = on_path;
+        moved.path_constraints.clear();
+        moved.bones[2].setup = BoneLocal::default();
+        moved.bones[3].setup = at(10.0, 0.0);
+        let tc = TransformConstraint { relative: true, offset_x: 100.0, ..world_tc(0, &[3, 2], 0, false) };
+        moved.transform_constraints.push(tc);
+        assert!((listed(moved.clone(), true) - Vec2::new(210.0, 0.0)).length() < 1e-3);
+        assert!((listed(moved, false) - Vec2::new(110.0, 0.0)).length() < 1e-3);
+    }
+
+    #[test]
     fn the_plan_covers_every_descendant_of_a_later_constraints_bone() {
         // Guards the plan's coverage (this also held before the fix; it is not
         // the regression test for it).
@@ -2818,7 +2866,8 @@ mod tests {
         // The second constraint moves bone 3, so everything below it is
         // recomposed from its own pose: bone 5 follows, and bone 4 loses the
         // placement the first constraint gave it, as in the reference runtime
-        // whose update cache re-updates descendants from the animated pose.
+        // up to 3.8, whose update cache re-updates descendants from the
+        // animated pose. From 4.0 it keeps (50, 20) from its parent.
         let mut ir = SpineIr {
             bones: vec![
                 bone("root", None, BoneLocal::default(), 0.0),
@@ -2832,6 +2881,9 @@ mod tests {
         };
         ir.transform_constraints.push(world_tc(0, &[4], 1, false));
         ir.transform_constraints.push(world_tc(1, &[3], 2, false));
+        let kept = built(SpineIr { keeps_constrained: true, ..ir.clone() });
+        assert!((world_at(&kept, 4) - Vec2::new(50.0, 120.0)).length() < 1e-3, "mid keeps its placement");
+        assert!((world_at(&kept, 5) - Vec2::new(60.0, 120.0)).length() < 1e-3, "and the leaf follows it");
         let pose = built(ir);
         assert_close(world_at(&pose, 3).y, 100.0, "ancestor");
         assert_close(world_at(&pose, 4).x, 0.0, "mid is below the ancestor again");
@@ -3227,8 +3279,8 @@ mod tests {
     fn a_constraint_listing_a_bone_and_its_parent_derives_after_both_moved() {
         // T (100,0); P at the origin; X child of P at (10,0). The constraint
         // lists [X, P]: X goes to (100,0), then P goes to (100,0) and carries X
-        // with it unless X's local was derived afterwards. Derived against the
-        // unmoved P (per bone) X would end at (200,0) aiming ~153 degrees.
+        // with it unless X's local was derived afterwards. From 4.0 it is derived
+        // per bone, against the unmoved P: X ends at (200,0), aiming at (100,50).
         let pose = world_tc_then_ik(
             vec![
                 bone("root", None, BoneLocal::default(), 0.0),
@@ -3248,6 +3300,10 @@ mod tests {
         assert_close(w.tx, 100.0, "x");
         assert_close(w.ty, 0.0, "y");
         assert_close(w.rotation_x_rad().to_degrees(), 90.0, "rotation");
+
+        let w = built(SpineIr { keeps_constrained: true, ..SpineIr::clone(pose.ir()) }).bones[4].world;
+        assert!((w.translation() - Vec2::new(200.0, 0.0)).length() < 1e-3, "{w:?}");
+        assert!((w.rotation_x_rad().to_degrees() - 153.43495).abs() < 1e-3, "{w:?}");
     }
 
     #[test]

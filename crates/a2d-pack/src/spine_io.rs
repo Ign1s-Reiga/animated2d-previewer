@@ -24,6 +24,9 @@ use crate::bin_io::{Reader, Writer};
 /// value.
 const PHYSICS_FORMAT: u32 = 21;
 
+/// First format that says whether bones keep what constraints gave them.
+const KEEPS_CONSTRAINED_FORMAT: u32 = 22;
+
 /// Writes a whole skeleton.
 pub fn write(w: &mut Writer, ir: &SpineIr) {
     write_metadata(w, &ir.metadata);
@@ -39,6 +42,7 @@ pub fn write(w: &mut Writer, ir: &SpineIr) {
     w.seq(&ir.events, write_event_data);
     w.seq(&ir.animations, write_animation);
     write_atlas(w, &ir.atlas);
+    w.bool(ir.keeps_constrained);
 }
 
 /// Reads a whole skeleton written as format `version` and restores its derived
@@ -59,6 +63,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<SpineIr, DecodeError> {
         events: r.seq("event", 16, read_event_data)?,
         animations: r.seq("animation", 8, |r| read_animation(r, version))?,
         atlas: read_atlas(r)?,
+        keeps_constrained: version >= KEEPS_CONSTRAINED_FORMAT && r.bool()?,
         constraint_order: Vec::new(),
     };
     ir.check_handles()?;

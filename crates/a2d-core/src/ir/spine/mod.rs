@@ -64,6 +64,12 @@ pub struct SpineIr {
     /// multiplied by it, whatever the bone's length; for rotation the bone's
     /// length is divided by it. Scale does not use it.
     pub reference_scale: f32,
+    /// What happens to a bone that one constraint has placed when a later one
+    /// moves a bone above it. Set: it keeps its placement
+    /// relative to its parent. Clear: it goes back to its animated pose there.
+    /// It also decides which parent counts for a child that a constraint lists
+    /// before its parent: where that was (set), or where it is moved to (clear).
+    pub keeps_constrained: bool,
     /// Sorted by name, so lookup is a binary search.
     pub animations: Vec<Animation>,
     pub events: Vec<EventData>,
@@ -88,6 +94,7 @@ impl Default for SpineIr {
             path_constraints: Vec::new(),
             physics_constraints: Vec::new(),
             reference_scale: DEFAULT_REFERENCE_SCALE,
+            keeps_constrained: false,
             animations: Vec::new(),
             events: Vec::new(),
             constraint_order: Vec::new(),

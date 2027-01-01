@@ -119,7 +119,7 @@ pub fn decode(
     );
 
     let mut r = BinaryReader::new(bytes);
-    let mut ir = SpineIr { atlas, ..Default::default() };
+    let mut ir = SpineIr { atlas, keeps_constrained: true, ..Default::default() };
     let nonessential = read_header(&mut r, detection, &mut ir)?;
     let strings = StringTable::read(&mut r)?;
     let mut ctx = Ctx { strings, nonessential, sequences: detection.version.minor >= 1, has_default_skin: true };
@@ -1395,6 +1395,7 @@ mod tests {
             let (ir, _) = decode_minor(&bytes, minor).expect("should decode");
             let c = &ir.ik_constraints[0];
             assert_eq!((c.bones.len(), c.uniform, c.stretch_zeroes_child_y), (2, true, true), "4.{minor}");
+            assert!(ir.keeps_constrained, "4.{minor}");
         }
     }
 

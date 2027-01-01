@@ -596,6 +596,7 @@ pub(crate) mod tests {
             let ir = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).expect("decodable");
             let c = &ir.ik_constraints[0];
             assert_eq!((c.bones.len(), c.uniform, c.stretch_zeroes_child_y), (bones, bones == 1, false));
+            assert!(!ir.keeps_constrained);
         }
     }
 
