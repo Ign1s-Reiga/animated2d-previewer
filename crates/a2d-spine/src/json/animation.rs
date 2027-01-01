@@ -295,7 +295,10 @@ fn read_ik_timelines(
                     bend_positive: k.value.bend_positive,
                     compress: k.value.compress,
                     stretch: k.value.stretch,
-                    interp: [resolve_one(&k.curve, 0, k.time, k.value.mix, next.map(|n| (n.time, n.value.mix))); 2],
+                    interp: [
+                        resolve_one(&k.curve, 0, k.time, k.value.mix, next.map(|n| (n.time, n.value.mix))),
+                        resolve_one(&k.curve, 1, k.time, k.value.softness, next.map(|n| (n.time, n.value.softness))),
+                    ],
                 }
             })
             .collect();
@@ -357,7 +360,7 @@ fn read_transform_timelines(
                     mix_scale_x: k.value[3],
                     mix_scale_y: k.value[4],
                     mix_shear_y: k.value[5],
-                    interp: [resolve_one(&k.curve, 0, k.time, k.value[0], next.map(|n| (n.time, n.value[0]))); 6],
+                    interp: resolve_each(k, next),
                 }
             })
             .collect();
@@ -425,7 +428,7 @@ fn read_path_timelines(
                         mix_rotate: k.value[0],
                         mix_x: k.value[1],
                         mix_y: k.value[2],
-                        interp: [resolve_one(&k.curve, 0, k.time, k.value[0], next.map(|n| (n.time, n.value[0]))); 3],
+                        interp: resolve_each(k, next),
                     }
                 })
                 .collect();
@@ -877,6 +880,11 @@ fn resolve_two_color(raw: &[RawKey<(Rgba, Rgb)>], channels: ColorChannels) -> Ve
             TwoColorKey { time: k.time, light: k.value.0, dark: k.value.1, interp_light, interp_dark }
         })
         .collect()
+}
+
+/// One curve for each value of a key.
+fn resolve_each<const N: usize>(k: &RawKey<[f32; N]>, next: Option<&RawKey<[f32; N]>>) -> [Interpolation; N] {
+    std::array::from_fn(|c| resolve_one(&k.curve, c, k.time, k.value[c], next.map(|n| (n.time, n.value[c]))))
 }
 
 /// Resolves one component's curve, defaulting to linear for the final keyframe.

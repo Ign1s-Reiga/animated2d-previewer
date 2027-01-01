@@ -896,6 +896,43 @@ mod tests {
     }
 
     #[test]
+    fn constraint_keys_of_4_x_keep_one_curve_per_value() {
+        // Value `c` goes from 0 to 1 along a curve with its first control point at `c / 8`.
+        let curve = |values: usize| {
+            let quads: Vec<_> = (0..values).map(|c| format!("0.25,{},0.75,1", c as f32 / 8.0)).collect();
+            format!("[{}]", quads.join(","))
+        };
+        let body = r#""bones":[{"name":"root"},{"name":"a","parent":"root"},{"name":"b","parent":"root"}],
+               "slots":[{"name":"s","bone":"root"}],
+               "ik":[{"name":"i","bones":["a"],"target":"b"}],
+               "transform":[{"name":"t","bones":["a"],"target":"b"}],
+               "path":[{"name":"p","bones":["a"],"target":"s"}],
+               "animations":{"idle":{
+                 "ik":{"i":[{"mix":0,"softness":0,"curve":C2},{"time":1,"mix":1,"softness":1}]},
+                 "transform":{"t":[{"mixRotate":0,"mixX":0,"mixScaleX":0,"mixShearY":0,"curve":C6},{"time":1}]},
+                 "path":{"p":{"mix":[{"mixRotate":0,"mixX":0,"curve":C3},{"time":1}]}}}}"#;
+        let body = body.replace("C2", &curve(2)).replace("C6", &curve(6)).replace("C3", &curve(3));
+        let bytes = String::from_utf8(skeleton(&body)).unwrap().replace("3.8.99", "4.1.23").into_bytes();
+        let (ir, report) = decode_str(&bytes);
+        assert!(report.is_empty(), "{report}");
+        let starts = |interp: &[a2d_core::Interpolation]| -> Vec<f32> {
+            let start = |i: &a2d_core::Interpolation| match i {
+                a2d_core::Interpolation::Bezier(b) => b.cy1 * 8.0,
+                _ => -1.0,
+            };
+            interp.iter().map(start).collect()
+        };
+        let [Timeline::IkConstraint { keys: ik, .. }, Timeline::TransformConstraint { keys: transform, .. }, Timeline::PathMix { keys: path, .. }] =
+            ir.animations[0].timelines.as_slice()
+        else {
+            panic!("{:?}", ir.animations[0].timelines);
+        };
+        assert_eq!(starts(&ik[0].interp), [0.0, 1.0]);
+        assert_eq!(starts(&transform[0].interp), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(starts(&path[0].interp), [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
     fn a_3_x_path_mix_covers_both_axes() {
         let bytes = skeleton(
             r#""bones":[{"name":"root"},{"name":"a","parent":"root"}],

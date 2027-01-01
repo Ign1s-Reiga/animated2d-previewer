@@ -1102,7 +1102,10 @@ fn read_ik_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animatio
                     bend_positive,
                     compress,
                     stretch,
-                    interp: [resolve(&raw, 0, time, mix, time2, mix2); 2],
+                    interp: [
+                        resolve(&raw, 0, time, mix, time2, mix2),
+                        resolve(&raw, 1, time, softness, time2, softness2),
+                    ],
                 });
                 time = time2;
                 mix = mix2;
@@ -1124,15 +1127,13 @@ fn read_transform_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut A
             let mut mixes = read_six(r)?;
             for frame in 0..frames {
                 if frame + 1 == frames {
-                    keys.push(transform_key(time, mixes, Interpolation::Linear));
+                    keys.push(transform_key(time, mixes, [Interpolation::Linear; 6]));
                     break;
                 }
                 let time2 = r.f32()?;
                 let mixes2 = read_six(r)?;
                 let raw = read_curve(r, 6)?;
-                // Only rotate's curve is kept so far and copied to all six; it is
-                // the channel an author is most likely to have eased deliberately.
-                let interp = resolve(&raw, 0, time, mixes[0], time2, mixes2[0]);
+                let interp = std::array::from_fn(|c| resolve(&raw, c, time, mixes[c], time2, mixes2[c]));
                 keys.push(transform_key(time, mixes, interp));
                 time = time2;
                 mixes = mixes2;
@@ -1147,7 +1148,7 @@ fn read_six(r: &mut BinaryReader<'_>) -> Result<[f32; 6], DecodeError> {
     Ok([r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?])
 }
 
-fn transform_key(time: f32, m: [f32; 6], interp: Interpolation) -> TransformKey {
+fn transform_key(time: f32, m: [f32; 6], interp: [Interpolation; 6]) -> TransformKey {
     TransformKey {
         time,
         mix_rotate: m[0],
@@ -1156,7 +1157,7 @@ fn transform_key(time: f32, m: [f32; 6], interp: Interpolation) -> TransformKey 
         mix_scale_x: m[3],
         mix_scale_y: m[4],
         mix_shear_y: m[5],
-        interp: [interp; 6],
+        interp,
     }
 }
 
@@ -1199,7 +1200,7 @@ fn read_path_timelines(r: &mut BinaryReader<'_>, ir: &SpineIr, anim: &mut Animat
                                 mix_rotate: m[0],
                                 mix_x: m[1],
                                 mix_y: m[2],
-                                interp: [resolve(&raw, 0, time, m[0], time2, m2[0]); 3],
+                                interp: std::array::from_fn(|c| resolve(&raw, c, time, m[c], time2, m2[c])),
                             });
                             time = time2;
                             m = m2;
@@ -1591,6 +1592,57 @@ mod tests {
             let c = &ir.ik_constraints[0];
             assert_eq!((c.bones.len(), c.uniform, c.stretch_zeroes_child_y), (2, true, true), "4.{minor}");
         }
+    }
+
+    #[test]
+    fn constraint_keys_keep_one_curve_per_value() {
+        let json = br#"{"skeleton":{"spine":"4.1.23"},"bones":[{"name":"root"},{"name":"a","parent":"root"}],
+            "slots":[{"name":"s","bone":"root"}],"ik":[{"name":"i","bones":["a"],"target":"root"}],
+            "transform":[{"name":"t","bones":["a"],"target":"root"}],"path":[{"name":"p","bones":["a"],"target":"s"}]}"#;
+        let (ir, _) = crate::decode_skeleton(json, Atlas::default(), &mut LoadReport::new()).expect("should decode");
+        // One timeline of constraint 0 whose values go from 0 to 1 in a second,
+        // value `c` along a curve with its first control point at `c / 8`.
+        let body = |values: u32, channel: Option<u8>, flags: &[u8]| {
+            let mut w = SkelWriter::new();
+            w.varint(1).varint(0);
+            if let Some(kind) = channel {
+                w.varint(1).u8(kind);
+            }
+            w.varint(2).varint(values);
+            for _ in 0..=values {
+                w.f32(0.0);
+            }
+            for &flag in flags {
+                w.u8(flag);
+            }
+            for _ in 0..=values {
+                w.f32(1.0);
+            }
+            w.u8(CURVE_BEZIER);
+            for c in 0..values {
+                w.f32(0.25).f32(c as f32 / 8.0).f32(0.75).f32(1.0);
+            }
+            for &flag in flags {
+                w.u8(flag);
+            }
+            w.finish()
+        };
+        let starts = |interp: &[Interpolation]| -> Vec<f32> {
+            let start = |i: &Interpolation| if let Interpolation::Bezier(b) = i { b.cy1 * 8.0 } else { -1.0 };
+            interp.iter().map(start).collect()
+        };
+        let mut anim = Animation::new("idle");
+        read_ik_timelines(&mut BinaryReader::new(&body(2, None, &[1, 0, 0])), &ir, &mut anim).unwrap();
+        read_transform_timelines(&mut BinaryReader::new(&body(6, None, &[])), &ir, &mut anim).unwrap();
+        read_path_timelines(&mut BinaryReader::new(&body(3, Some(PATH_MIX), &[])), &ir, &mut anim).unwrap();
+        let [Timeline::IkConstraint { keys: ik, .. }, Timeline::TransformConstraint { keys: transform, .. }, Timeline::PathMix { keys: path, .. }] =
+            anim.timelines.as_slice()
+        else {
+            panic!("{:?}", anim.timelines);
+        };
+        assert_eq!(starts(&ik[0].interp), [0.0, 1.0]);
+        assert_eq!(starts(&transform[0].interp), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(starts(&path[0].interp), [0.0, 1.0, 2.0]);
     }
 
     #[test]
