@@ -17,9 +17,9 @@ on:
     tags: ["v*"]
 
 # Only one nightly at a time; a scheduled run and a manual one would otherwise
-# race to replace the same release.
+# race to replace the same release. A version tag has a release of its own.
 concurrency:
-  group: nightly
+  group: ${{ github.ref_type == 'tag' && github.ref || 'nightly' }}
   cancel-in-progress: false
 
 env:
@@ -186,6 +186,7 @@ jobs:
         working-directory: dist
         run: sha256sum * > SHA256SUMS
 
+      # A failed upload leaves the draft behind: delete it before running this again.
       - name: Draft the release
         if: github.ref_type == 'tag'
         env:
