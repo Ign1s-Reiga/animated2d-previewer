@@ -20,7 +20,7 @@ use a2d_core::ir::spine::{EventData, DEFAULT_SKIN};
 use a2d_core::{BlendMode, DecodeError, Degradation, LoadReport, Rgb, Rgba, Vec2};
 use serde_json::Value;
 
-use crate::detect::{SpineDetection, SpineFamily};
+use crate::detect::{SpineDetection, SpineFamily, SpineVersion};
 use crate::json::attachment::{clipping_end_name, read_attachment, read_color};
 use crate::json::fields::Fields;
 
@@ -59,8 +59,8 @@ pub fn decode(
     ir.metadata = read_metadata(&mut f, detection, report);
     read_bones(&mut f, &mut ir, report)?;
     read_slots(&mut f, &mut ir, report)?;
-    read_ik(&mut f, &mut ir, report)?;
-    read_transform(&mut f, &mut ir, family, report)?;
+    read_ik(&mut f, &mut ir, family, report)?;
+    read_transform(&mut f, &mut ir, detection.version, report)?;
     read_path(&mut f, &mut ir, family, report)?;
     read_skins(&mut f, &mut ir, report)?;
     read_events(&mut f, &mut ir, report);
@@ -238,7 +238,12 @@ fn read_bone_list(
     Ok(out)
 }
 
-fn read_ik(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> Result<(), DecodeError> {
+fn read_ik(
+    f: &mut Fields<'_>,
+    ir: &mut SpineIr,
+    family: SpineFamily,
+    report: &mut LoadReport,
+) -> Result<(), DecodeError> {
     let Some(list) = f.array("ik") else { return Ok(()) };
     let list = list.clone();
     for (i, value) in list.iter().enumerate() {
@@ -266,7 +271,9 @@ fn read_ik(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> Res
             bend_positive: c.bool("bendPositive", true),
             compress: c.bool("compress", false),
             stretch: c.bool("stretch", false),
-            uniform: c.bool("uniform", false),
+            // Before 4.x the two-bone solver does not know `uniform`.
+            uniform: c.bool("uniform", false) && (family == SpineFamily::V4 || bones.len() < 2),
+            stretch_zeroes_child_y: family == SpineFamily::V4,
             name,
             bones,
             target,
@@ -280,7 +287,7 @@ fn read_ik(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> Res
 fn read_transform(
     f: &mut Fields<'_>,
     ir: &mut SpineIr,
-    _family: SpineFamily,
+    version: SpineVersion,
     report: &mut LoadReport,
 ) -> Result<(), DecodeError> {
     let Some(list) = f.array("transform") else { return Ok(()) };
@@ -324,6 +331,7 @@ fn read_transform(
             mix_shear_y: c.opt_f32("mixShearY").or(legacy_shear).unwrap_or(1.0),
             relative: c.bool("relative", false),
             local: c.bool("local", false),
+            shortest_turn: version < SpineVersion::new(4, 2, 0),
             name,
             bones,
             target,
@@ -583,6 +591,33 @@ mod tests {
         let mut report = LoadReport::new();
         let ir = decode(bytes, &d, Atlas::default(), &mut report).expect("decodable");
         (ir, report)
+    }
+
+    #[test]
+    fn constraint_behaviour_follows_the_source_version() {
+        // (version, 4.x stretch and uniform, shortest turn)
+        let cases = [
+            ("2.1.27", false, true),
+            ("3.8.99", false, true),
+            ("4.0.64", true, true),
+            ("4.1.23", true, true),
+            ("4.2.00-beta", true, false),
+            ("4.2.40", true, false),
+        ];
+        for (version, four, shortest) in cases {
+            let bytes = format!(
+                r#"{{"skeleton":{{"spine":"{version}"}},
+                    "bones":[{{"name":"root"}},{{"name":"a","parent":"root"}},{{"name":"b","parent":"a"}}],
+                    "ik":[{{"name":"one","bones":["a"],"target":"root","stretch":true,"uniform":true}},
+                          {{"name":"two","bones":["a","b"],"target":"root","stretch":true,"uniform":true}}],
+                    "transform":[{{"name":"t","bones":["a"],"target":"root","local":true}}]}}"#
+            );
+            let (ir, _) = decode_str(bytes.as_bytes());
+            let [one, two] = ir.ik_constraints.as_slice() else { panic!("two ik constraints") };
+            assert_eq!((one.stretch_zeroes_child_y, two.stretch_zeroes_child_y), (four, four), "{version}");
+            assert_eq!((one.uniform, two.uniform), (true, four), "{version}");
+            assert_eq!(ir.transform_constraints[0].shortest_turn, shortest, "{version}");
+        }
     }
 
     #[test]

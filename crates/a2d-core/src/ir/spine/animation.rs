@@ -6,8 +6,10 @@
 //! and keeps the runtime version-blind (spec §7).
 
 use crate::ir::ids::{
-    AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, SkinId, SlotId, TransformConstraintId,
+    AttachmentId, BoneId, EventId, IkConstraintId, PathConstraintId, PhysicsConstraintId, SkinId, SlotId,
+    TransformConstraintId,
 };
+use crate::ir::spine::TransformInherit;
 use crate::math::{Interpolation, Rgb, Rgba, Vec2};
 
 /// Which components of a two-component timeline are actually animated.
@@ -192,7 +194,8 @@ pub struct IkKey {
     pub bend_positive: bool,
     pub compress: bool,
     pub stretch: bool,
-    pub interp: Interpolation,
+    /// Curves for mix and softness.
+    pub interp: [Interpolation; 2],
 }
 
 /// A transform constraint mix keyframe.
@@ -205,7 +208,8 @@ pub struct TransformKey {
     pub mix_scale_x: f32,
     pub mix_scale_y: f32,
     pub mix_shear_y: f32,
-    pub interp: Interpolation,
+    /// Curves for the six mixes, in the order of the fields.
+    pub interp: [Interpolation; 6],
 }
 
 /// A path constraint mix keyframe.
@@ -215,7 +219,28 @@ pub struct PathMixKey {
     pub mix_rotate: f32,
     pub mix_x: f32,
     pub mix_y: f32,
-    pub interp: Interpolation,
+    /// Curves for rotate, x and y.
+    pub interp: [Interpolation; 3],
+}
+
+/// Changes how a bone inherits from its parent. Always stepped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InheritKey {
+    pub time: f32,
+    pub inherit: TransformInherit,
+}
+
+/// Which value of a physics constraint a timeline animates. The key values are
+/// absolute, and a mass key holds the mass, not its inverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicsProperty {
+    Inertia,
+    Strength,
+    Damping,
+    Mass,
+    Wind,
+    Gravity,
+    Mix,
 }
 
 /// Declares an event's default payload.
@@ -308,6 +333,22 @@ pub enum Timeline {
         constraint: PathConstraintId,
         keys: Vec<PathMixKey>,
     },
+    BoneInherit {
+        bone: BoneId,
+        keys: Vec<InheritKey>,
+    },
+    Physics {
+        /// `None` is every constraint whose global flag for `property` is set.
+        constraint: Option<PhysicsConstraintId>,
+        property: PhysicsProperty,
+        keys: Vec<ScalarKey>,
+    },
+    /// Starts the simulation again at each of these times.
+    PhysicsReset {
+        /// `None` is every physics constraint.
+        constraint: Option<PhysicsConstraintId>,
+        times: Vec<f32>,
+    },
 }
 
 impl Timeline {
@@ -330,6 +371,9 @@ impl Timeline {
             Timeline::PathPosition { .. } => "path position",
             Timeline::PathSpacing { .. } => "path spacing",
             Timeline::PathMix { .. } => "path mix",
+            Timeline::BoneInherit { .. } => "bone inherit",
+            Timeline::Physics { .. } => "physics",
+            Timeline::PhysicsReset { .. } => "physics reset",
         }
     }
 
@@ -359,6 +403,9 @@ impl Timeline {
             Timeline::TransformConstraint { keys, .. } => all(keys, |k| k.time),
             Timeline::PathPosition { keys, .. } | Timeline::PathSpacing { keys, .. } => all(keys, |k| k.time),
             Timeline::PathMix { keys, .. } => all(keys, |k| k.time),
+            Timeline::BoneInherit { keys, .. } => all(keys, |k| k.time),
+            Timeline::Physics { keys, .. } => all(keys, |k| k.time),
+            Timeline::PhysicsReset { times, .. } => times.clone(),
         }
     }
 
@@ -379,6 +426,9 @@ impl Timeline {
             Timeline::TransformConstraint { keys, .. } => keys.is_empty(),
             Timeline::PathPosition { keys, .. } | Timeline::PathSpacing { keys, .. } => keys.is_empty(),
             Timeline::PathMix { keys, .. } => keys.is_empty(),
+            Timeline::BoneInherit { keys, .. } => keys.is_empty(),
+            Timeline::Physics { keys, .. } => keys.is_empty(),
+            Timeline::PhysicsReset { times, .. } => times.is_empty(),
         }
     }
 }
@@ -530,6 +580,22 @@ mod tests {
         a.timelines.push(Timeline::BoneRotate { bone: BoneId(0), keys: scalar_keys(&[0.0, 1.5]) });
         a.timelines.push(Timeline::DrawOrder { keys: vec![DrawOrderKey { time: 2.25, order: None }] });
         assert_eq!(a.max_key_time(), 2.25);
+    }
+
+    #[test]
+    fn the_physics_and_inherit_timelines_report_their_times() {
+        let inherit = InheritKey { time: 1.0, inherit: TransformInherit::NoScale };
+        let value = ScalarKey { time: 2.0, value: 0.0, interp: Interpolation::Linear };
+        let timelines = [
+            (Timeline::BoneInherit { bone: BoneId(0), keys: vec![inherit] }, 1.0),
+            (Timeline::Physics { constraint: None, property: PhysicsProperty::Wind, keys: vec![value] }, 2.0),
+            (Timeline::PhysicsReset { constraint: None, times: vec![0.5, 3.0] }, 3.0),
+        ];
+        for (timeline, last) in timelines {
+            assert!(!timeline.is_empty());
+            assert_eq!(timeline.last_time(), last, "{}", timeline.type_name());
+        }
+        assert!(Timeline::PhysicsReset { constraint: None, times: vec![] }.is_empty());
     }
 
     #[test]

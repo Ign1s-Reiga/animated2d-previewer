@@ -100,3 +100,31 @@ Known limits, none of them checked against the official runtime:
 - **IR:** no difference. 4.1 fills an attachment's `sequence`; sequence playback is not modelled, so
   a sequence timeline is reported and skipped.
 - **Basis:** reading the 4.0 and 4.1 runtimes' readers. Not checked against a real export.
+
+## What 4.2 added, as the IR holds it
+
+From reading the reference runtimes, not compared with a real 4.2 file. The 4.2 binary layout
+is refused; the JSON decoder reads 4.2 files and reports the new keys as unknown. The flags and
+curves below are stored and not yet played.
+
+- **Absolute local transform constraints:** up to 4.1 rotation and shear turn the short way
+  round to the target, 4.2 does not. `TransformConstraint::shortest_turn` says which; it
+  defaults to set.
+- **Constraint key curves:** 4.x has a curve per value (IK 2, transform 6, path mix 3), 3.x one.
+  The IR holds one per value. The decoders still copy one into all of them, which loses the
+  others of a 4.x file, and playback uses the first.
+- **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
+  skeleton's reference scale (100 where none is stated).
+
+## Two-bone IK: stretch and uniform
+
+From reading the reference runtimes, not compared with a real file.
+
+- **Child y:** 4.0, 4.1 and 4.2 put the child at local y 0 whenever `stretch` is on; 3.8 only
+  when the parent's x and y scale differ. `IkConstraint::stretch_zeroes_child_y` is set by the
+  4.x decoders and clear for 3.x, 2.x and packages below format 21. The runtime does not act on
+  it yet.
+- **`uniform`:** in 4.x it also scales the parent's y; the 3.8 two-bone solver does not know it.
+  The decoders before 4.x, and the package reader below format 21, clear it on two-bone
+  constraints, so the IR's `uniform` means one thing. An older package of a 4.x source loses it
+  too until imported again. The runtime ignores it for two bones.

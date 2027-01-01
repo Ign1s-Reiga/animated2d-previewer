@@ -690,6 +690,8 @@ impl SkeletonPose {
                     self.apply_path_constraint(i);
                     plans.path.get(i)
                 }
+                // Stored, not simulated yet.
+                ConstraintKind::Physics => None,
             };
             if let Some(steps) = steps {
                 self.update_steps(steps);
@@ -1746,6 +1748,7 @@ mod tests {
                 mix_shear_y: self.mix_shear_y,
                 relative: self.relative,
                 local: self.local,
+                shortest_turn: true,
             });
             ir.rebuild_derived();
             SkeletonPose::new(Arc::new(ir))
@@ -2028,6 +2031,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         });
         ir.rebuild_derived();
         SkeletonPose::new(Arc::new(ir))
@@ -2082,6 +2086,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         });
         ir.rebuild_derived();
         SkeletonPose::new(Arc::new(ir))
@@ -2194,6 +2199,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         });
         ir.rebuild_derived();
         let pose = SkeletonPose::new(Arc::new(ir));
@@ -2583,6 +2589,7 @@ mod tests {
             mix_shear_y: 0.0,
             relative: false,
             local,
+            shortest_turn: true,
         }
     }
 
@@ -2599,6 +2606,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         }
     }
 
@@ -2937,6 +2945,7 @@ mod tests {
             mix_shear_y: 0.0,
             relative: false,
             local: false,
+            shortest_turn: true,
         });
         ir.ik_constraints.push(IkConstraint {
             name: "ik".into(),
@@ -2950,6 +2959,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         });
         ir.rebuild_derived();
         SkeletonPose::new(Arc::new(ir))
@@ -3046,6 +3056,7 @@ mod tests {
             mix_shear_y: 0.0,
             relative,
             local: false,
+            shortest_turn: true,
         });
         ir.ik_constraints.push(IkConstraint {
             name: "ik".into(),
@@ -3059,6 +3070,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         });
         ir.rebuild_derived();
         SkeletonPose::new(Arc::new(ir))
@@ -3137,6 +3149,7 @@ mod tests {
             compress: false,
             stretch: false,
             uniform: false,
+            stretch_zeroes_child_y: false,
         });
         ir.rebuild_derived();
         let pose = SkeletonPose::new(Arc::new(ir));
@@ -3183,6 +3196,7 @@ mod tests {
             mix_shear_y: if local { 1.0 } else { 0.0 },
             relative: false,
             local,
+            shortest_turn: true,
         };
         ir.transform_constraints.push(tc(0, false));
         ir.transform_constraints.push(tc(1, true));

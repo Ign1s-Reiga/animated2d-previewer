@@ -295,7 +295,7 @@ fn read_ik_timelines(
                     bend_positive: k.value.bend_positive,
                     compress: k.value.compress,
                     stretch: k.value.stretch,
-                    interp: resolve_one(&k.curve, 0, k.time, k.value.mix, next.map(|n| (n.time, n.value.mix))),
+                    interp: [resolve_one(&k.curve, 0, k.time, k.value.mix, next.map(|n| (n.time, n.value.mix))); 2],
                 }
             })
             .collect();
@@ -357,7 +357,7 @@ fn read_transform_timelines(
                     mix_scale_x: k.value[3],
                     mix_scale_y: k.value[4],
                     mix_shear_y: k.value[5],
-                    interp: resolve_one(&k.curve, 0, k.time, k.value[0], next.map(|n| (n.time, n.value[0]))),
+                    interp: [resolve_one(&k.curve, 0, k.time, k.value[0], next.map(|n| (n.time, n.value[0]))); 6],
                 }
             })
             .collect();
@@ -425,7 +425,7 @@ fn read_path_timelines(
                         mix_rotate: k.value[0],
                         mix_x: k.value[1],
                         mix_y: k.value[2],
-                        interp: resolve_one(&k.curve, 0, k.time, k.value[0], next.map(|n| (n.time, n.value[0]))),
+                        interp: [resolve_one(&k.curve, 0, k.time, k.value[0], next.map(|n| (n.time, n.value[0]))); 3],
                     }
                 })
                 .collect();
@@ -1215,6 +1215,7 @@ mod tests {
             mix_shear_y: 1.0,
             relative: false,
             local: false,
+            shortest_turn: true,
         });
         ir.rebuild_derived();
         let mut report = LoadReport::new();

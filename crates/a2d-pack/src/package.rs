@@ -156,7 +156,7 @@ impl Package {
             )));
         }
         let model = match r.u8()? {
-            0 => PackageModel::Spine(spine_io::read(&mut r)?),
+            0 => PackageModel::Spine(spine_io::read(&mut r, version)?),
             1 => PackageModel::Cubism(cubism_io::read(&mut r, version)?),
             other => {
                 return Err(DecodeError::UnsupportedFormat(format!("unknown model kind tag {other} in model.bin")))
@@ -428,7 +428,7 @@ fn default_animation_of(ir: &SpineIr) -> Option<String> {
 mod tests {
     use super::*;
     use a2d_core::ir::atlas::{Atlas, AtlasPage, AtlasRegion};
-    use a2d_core::ir::ids::{AtlasPageId, AttachmentId, BoneId, SlotId};
+    use a2d_core::ir::ids::{AtlasPageId, AttachmentId, BoneId, PhysicsConstraintId, SlotId};
     use a2d_core::ir::spine::*;
     use a2d_core::{BlendMode, Interpolation, Rgb, Rgba, Vec2};
 
@@ -592,6 +592,7 @@ mod tests {
                 compress: true,
                 stretch: true,
                 uniform: true,
+                stretch_zeroes_child_y: false,
             }],
             transform_constraints: vec![TransformConstraint {
                 name: "tc".into(),
@@ -613,6 +614,7 @@ mod tests {
                 mix_shear_y: 0.4,
                 relative: true,
                 local: true,
+                shortest_turn: true,
             }],
             path_constraints: vec![PathConstraint {
                 name: "pc".into(),
@@ -630,6 +632,8 @@ mod tests {
                 mix_x: 0.2,
                 mix_y: 0.3,
             }],
+            physics_constraints: Vec::new(),
+            reference_scale: DEFAULT_REFERENCE_SCALE,
             events: vec![EventData {
                 name: "step".into(),
                 int_value: 7,
@@ -744,7 +748,7 @@ mod tests {
                             bend_positive: true,
                             compress: false,
                             stretch: true,
-                            interp: Interpolation::Linear,
+                            interp: [Interpolation::Linear; 2],
                         }],
                     },
                     Timeline::TransformConstraint {
@@ -757,7 +761,7 @@ mod tests {
                             mix_scale_x: 0.4,
                             mix_scale_y: 0.5,
                             mix_shear_y: 0.6,
-                            interp: Interpolation::Linear,
+                            interp: [Interpolation::Linear; 6],
                         }],
                     },
                     Timeline::PathPosition {
@@ -775,7 +779,7 @@ mod tests {
                             mix_rotate: 0.1,
                             mix_x: 0.2,
                             mix_y: 0.3,
-                            interp: Interpolation::Linear,
+                            interp: [Interpolation::Linear; 3],
                         }],
                     },
                 ],
@@ -789,9 +793,170 @@ mod tests {
         ir
     }
 
+    /// A curve told apart from every other by `x`.
+    fn bezier(x: f32) -> Interpolation {
+        Interpolation::Bezier(a2d_core::math::Bezier::new(x, 0.25, 0.5, 0.75))
+    }
+
+    /// `rich_ir` with everything that format 21 added, none of it at its
+    /// default.
+    fn rich_ir_21() -> SpineIr {
+        let mut ir = rich_ir();
+        ir.reference_scale = 50.0;
+        ir.transform_constraints[0].shortest_turn = false;
+        // Two bones, so that this format is seen to keep `uniform` on them. The
+        // second constraint has the two flags the other way round.
+        ir.ik_constraints[0].bones.push(BoneId(0));
+        let (uniform, stretch_zeroes_child_y) = (false, true);
+        ir.ik_constraints.push(IkConstraint { uniform, stretch_zeroes_child_y, ..ir.ik_constraints[0].clone() });
+        let base = PhysicsConstraint {
+            name: "hair".into(),
+            order: 3,
+            skin_required: true,
+            bone: BoneId(1),
+            x: 0.1,
+            y: 0.2,
+            rotate: 0.3,
+            scale_x: 0.4,
+            shear_x: 0.5,
+            limit: 600.0,
+            fps: 30,
+            inertia: 0.6,
+            strength: 70.0,
+            damping: 0.8,
+            mass_inverse: 0.9,
+            wind: 11.0,
+            gravity: 12.0,
+            mix: 0.15,
+            inertia_global: false,
+            strength_global: false,
+            damping_global: false,
+            mass_global: false,
+            wind_global: false,
+            gravity_global: false,
+            mix_global: false,
+        };
+        // Over the three constraints, flag n of the seven holds the bits of n,
+        // so that no two flags read alike.
+        let constraint = |bit: u32, name: &str| {
+            let flag = |n: u32| n >> bit & 1 == 1;
+            PhysicsConstraint {
+                name: name.into(),
+                inertia_global: flag(1),
+                strength_global: flag(2),
+                damping_global: flag(3),
+                mass_global: flag(4),
+                wind_global: flag(5),
+                gravity_global: flag(6),
+                mix_global: flag(7),
+                ..base.clone()
+            }
+        };
+        ir.physics_constraints = vec![constraint(0, "hair"), constraint(1, "tail"), constraint(2, "ear")];
+        let timelines = &mut ir.animations[0].timelines;
+        for t in timelines.iter_mut() {
+            match t {
+                Timeline::IkConstraint { keys, .. } => keys[0].interp = [bezier(0.01), bezier(0.02)],
+                Timeline::TransformConstraint { keys, .. } => {
+                    keys[0].interp = [0.11, 0.12, 0.13, 0.14, 0.15, 0.16].map(bezier)
+                }
+                Timeline::PathMix { keys, .. } => keys[0].interp = [0.21, 0.22, 0.23].map(bezier),
+                _ => {}
+            }
+        }
+        timelines.push(Timeline::BoneInherit {
+            bone: BoneId(1),
+            keys: vec![
+                InheritKey { time: 0.25, inherit: TransformInherit::NoScale },
+                InheritKey { time: 0.5, inherit: TransformInherit::OnlyTranslation },
+            ],
+        });
+        let properties = [
+            PhysicsProperty::Inertia,
+            PhysicsProperty::Strength,
+            PhysicsProperty::Damping,
+            PhysicsProperty::Mass,
+            PhysicsProperty::Wind,
+            PhysicsProperty::Gravity,
+            PhysicsProperty::Mix,
+        ];
+        for (i, property) in properties.into_iter().enumerate() {
+            timelines.push(Timeline::Physics {
+                constraint: (i > 0).then_some(PhysicsConstraintId(1)),
+                property,
+                keys: vec![ScalarKey { time: 0.5, value: i as f32, interp: bezier(0.3) }],
+            });
+        }
+        timelines.push(Timeline::PhysicsReset { constraint: None, times: vec![0.0, 0.75] });
+        timelines.push(Timeline::PhysicsReset { constraint: Some(PhysicsConstraintId(1)), times: vec![1.25] });
+        ir.rebuild_derived();
+        ir
+    }
+
+    #[test]
+    fn a_version_20_spine_model_copies_its_one_curve_into_every_value() {
+        // Generated by the version 20 writer from `rich_ir()` with these three
+        // curves on its constraint keys.
+        let bytes = include_bytes!("../tests/fixtures/spine_v20.model.bin");
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 20);
+        let mut expected = rich_ir();
+        for t in &mut expected.animations[0].timelines {
+            match t {
+                Timeline::IkConstraint { keys, .. } => keys[0].interp = [Interpolation::Stepped; 2],
+                Timeline::TransformConstraint { keys, .. } => keys[0].interp = [bezier(0.1); 6],
+                Timeline::PathMix { keys, .. } => keys[0].interp = [bezier(0.2); 3],
+                _ => {}
+            }
+        }
+        let decoded = Package::decode_model(bytes).unwrap();
+        assert_eq!(decoded.as_spine().unwrap(), &expected);
+    }
+
+    #[test]
+    fn an_older_package_clears_uniform_on_two_ik_bones() {
+        // The version 20 fixture, with a second bone put into its one-bone
+        // constraint, which has `uniform` set.
+        let mut bytes = include_bytes!("../tests/fixtures/spine_v20.model.bin").to_vec();
+        let name = b"\x03\0\0\0aim";
+        let at = bytes.windows(name.len()).position(|w| w == name).expect("the ik constraint");
+        // Past the name: order (4 bytes), skin (1), then the bone count.
+        let count = at + name.len() + 5;
+        assert_eq!(bytes[count], 1);
+        bytes[count] = 2;
+        bytes.splice(count + 4..count + 4, 0u16.to_le_bytes());
+        let decoded = Package::decode_model(&bytes).unwrap();
+        let c = &decoded.as_spine().unwrap().ik_constraints[0];
+        assert_eq!(c.bones, [BoneId(0), BoneId(1)]);
+        assert!(!c.uniform && !c.stretch_zeroes_child_y);
+    }
+
+    #[test]
+    fn a_physics_timeline_naming_a_missing_constraint_is_rejected_on_load() {
+        let far = Some(PhysicsConstraintId(3));
+        for timeline in [
+            Timeline::Physics { constraint: far, property: PhysicsProperty::Mix, keys: vec![] },
+            Timeline::PhysicsReset { constraint: far, times: vec![] },
+        ] {
+            let mut ir = rich_ir_21();
+            ir.animations[0].timelines.push(timeline);
+            let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
+            let err = Package::decode_model(&bytes).unwrap_err();
+            assert!(err.to_string().contains("physics constraint 3 which does not exist"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_physics_constraint_without_steps_is_rejected_on_load() {
+        let mut ir = rich_ir_21();
+        ir.physics_constraints[0].fps = 0;
+        let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
+        let err = Package::decode_model(&bytes).unwrap_err();
+        assert!(err.to_string().contains("0 steps a second"), "{err}");
+    }
+
     #[test]
     fn a_rich_skeleton_round_trips_through_model_bin() {
-        let ir = rich_ir();
+        let ir = rich_ir_21();
         let package = Package::from_spine(ir.clone(), "Hero");
         let bytes = package.encode_model().unwrap();
         let decoded = Package::decode_model(&bytes).unwrap();
@@ -808,7 +973,7 @@ mod tests {
     #[test]
     fn re_encoding_a_decoded_model_reproduces_the_same_bytes() {
         // This is the property golden tests rely on.
-        let first = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
+        let first = Package::from_spine(rich_ir_21(), "Hero").encode_model().unwrap();
         let decoded = Package::decode_model(&first).unwrap();
         let PackageModel::Spine(ir) = decoded else { panic!("a Spine package must decode as one") };
         let second = Package::from_spine(ir, "Hero").encode_model().unwrap();
@@ -835,8 +1000,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 20);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 20);
+        assert_eq!(FORMAT_VERSION, 21);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 21);
     }
 
     #[test]
@@ -860,7 +1025,7 @@ mod tests {
 
     #[test]
     fn truncating_model_bin_anywhere_is_an_error_and_never_a_panic() {
-        let full = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
+        let full = Package::from_spine(rich_ir_21(), "Hero").encode_model().unwrap();
         for cut in (0..full.len()).step_by(17) {
             let _ = Package::decode_model(&full[..cut]);
         }
@@ -868,7 +1033,7 @@ mod tests {
 
     #[test]
     fn corrupting_single_bytes_never_panics() {
-        let full = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
+        let full = Package::from_spine(rich_ir_21(), "Hero").encode_model().unwrap();
         for at in (8..full.len()).step_by(29) {
             let mut bytes = full.clone();
             bytes[at] ^= 0xff;
@@ -908,16 +1073,17 @@ mod tests {
         // Each of these would index the bone or slot arena out of range at
         // playback, so the package is refused on read instead.
         type Corruption = (&'static str, fn(&mut SpineIr));
-        let corruptions: [Corruption; 6] = [
+        let corruptions: [Corruption; 7] = [
             ("ik bone", |ir| ir.ik_constraints[0].bones[0] = BoneId(99)),
             ("ik target", |ir| ir.ik_constraints[0].target = BoneId(99)),
             ("transform bone", |ir| ir.transform_constraints[0].bones[0] = BoneId(99)),
             ("transform target", |ir| ir.transform_constraints[0].target = BoneId(99)),
             ("path bone", |ir| ir.path_constraints[0].bones[0] = BoneId(99)),
             ("path target slot", |ir| ir.path_constraints[0].target_slot = SlotId(99)),
+            ("physics bone", |ir| ir.physics_constraints[0].bone = BoneId(99)),
         ];
         for (what, corrupt) in corruptions {
-            let mut ir = rich_ir();
+            let mut ir = rich_ir_21();
             corrupt(&mut ir);
             let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
             let err = Package::decode_model(&bytes).expect_err(what);
@@ -1113,7 +1279,7 @@ mod tests {
 
     #[test]
     fn corruption_sweep_spine_model_bin_and_manifest_never_panic() {
-        let package = Package::from_spine(rich_ir(), "Hero");
+        let package = Package::from_spine(rich_ir_21(), "Hero");
         let full = package.encode_model().unwrap();
         assert!(Package::decode_model(&full).is_ok(), "baseline must decode");
         a2d_core::sweep::sweep("a2dpack spine model.bin", &full, |b| {
