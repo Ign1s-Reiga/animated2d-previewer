@@ -19,6 +19,7 @@
 //! file", anything else indexes the externals table.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use a2d_core::DecodeError;
 
@@ -74,8 +75,8 @@ pub struct ObjectInfo {
     pub byte_size: u32,
     /// `m_Name`, where the class carries one.
     pub name: Option<String>,
-    /// For a `MonoBehaviour`, the C# type it instantiates.
-    pub script: Option<ScriptInfo>,
+    /// For a `MonoBehaviour`, the C# type it instantiates, shared by all of that type.
+    pub script: Option<Arc<ScriptInfo>>,
     /// The path this asset was authored under, from the bundle's own table.
     pub asset_path: Option<String>,
 }
@@ -94,20 +95,20 @@ impl ObjectInfo {
 /// Every object in a serialized file, identified as far as it can be.
 pub struct Inventory {
     pub objects: Vec<ObjectInfo>,
-    scripts: HashMap<i64, ScriptInfo>,
+    scripts: HashMap<i64, Arc<ScriptInfo>>,
 }
 
 impl Inventory {
     /// Identifies every object in `file`.
     pub fn build(file: &SerializedFile) -> Inventory {
         // Scripts first: a behaviour's identity is a reference into these.
-        let mut scripts: HashMap<i64, ScriptInfo> = HashMap::new();
+        let mut scripts: HashMap<i64, Arc<ScriptInfo>> = HashMap::new();
         for object in &file.objects {
             if object.class_id != ClassId::MONO_SCRIPT {
                 continue;
             }
             if let Ok(info) = read_mono_script(file, object) {
-                scripts.insert(object.path_id, info);
+                scripts.insert(object.path_id, Arc::new(info));
             }
         }
 
@@ -143,7 +144,7 @@ impl Inventory {
 
     /// The C# identity of the local `MonoScript` with this path id.
     pub fn script(&self, path_id: i64) -> Option<&ScriptInfo> {
-        self.scripts.get(&path_id)
+        self.scripts.get(&path_id).map(Arc::as_ref)
     }
 
     /// Objects whose `MonoBehaviour` script has the given class name.
@@ -261,6 +262,10 @@ const RECT_TRANSFORM: ClassId = ClassId(224);
 /// Most nodes a hierarchy walk visits before giving up as corrupt.
 const MAX_HIERARCHY_NODES: usize = 1_000_000;
 
+/// What the paths of one hierarchy may take together, in bytes. Each holds the
+/// names of all nodes above its own, so a long chain of them grows as a square.
+const MAX_PATH_BYTES: usize = 64 << 20;
+
 /// A `GameObject`'s `Transform`, as its path id; `None` when it has not
 /// exactly one.
 fn transform_of(file: &SerializedFile, game_object: &Object) -> Result<Option<i64>, DecodeError> {
@@ -367,12 +372,10 @@ pub fn animator_hierarchy_paths(file: &SerializedFile) -> Result<AnimatorHierarc
         .ok_or_else(|| DecodeError::corrupt("the Animator's GameObject has no single Transform".to_string()))?;
 
     let mut paths = HashSet::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::from([root]);
+    let mut path_bytes = 0;
     let mut stack = vec![(root, String::new(), true)];
     while let Some((id, path, is_root)) = stack.pop() {
-        if !seen.insert(id) || seen.len() > MAX_HIERARCHY_NODES {
-            return Err(DecodeError::corrupt("the Transform hierarchy has a cycle or is too large".to_string()));
-        }
         let object =
             file.find_object(id).ok_or_else(|| DecodeError::corrupt(format!("Transform {id} is not in this file")))?;
         let (transform_owner, children, father) = read_transform(file, object)?;
@@ -383,6 +386,9 @@ pub fn animator_hierarchy_paths(file: &SerializedFile) -> Result<AnimatorHierarc
         }
         paths.insert(path.clone());
         for child in children {
+            if !seen.insert(child.path_id) || seen.len() > MAX_HIERARCHY_NODES || path_bytes > MAX_PATH_BYTES {
+                return Err(DecodeError::corrupt("the Transform hierarchy has a cycle or is too large".to_string()));
+            }
             let child_object = child
                 .is_local()
                 .then(|| file.find_object(child.path_id))
@@ -405,6 +411,7 @@ pub fn animator_hierarchy_paths(file: &SerializedFile) -> Result<AnimatorHierarc
                 .and_then(|o| read_name(file, o))?
                 .ok_or_else(|| DecodeError::corrupt("a GameObject has no name".to_string()))?;
             let child_path = if path.is_empty() { name } else { format!("{path}/{name}") };
+            path_bytes += child_path.len();
             stack.push((child.path_id, child_path, false));
         }
     }
@@ -449,8 +456,8 @@ fn read_asset_bundle_container(file: &SerializedFile, object: &Object) -> Result
     }
     let mut out = HashMap::with_capacity(count.min(4096) as usize);
     for _ in 0..count {
-        let path = r.string()?;
-        // AssetInfo: i32 preloadIndex, i32 preloadSize, PPtr asset.
+        let path = r.text()?; // one too long would lose the whole table
+                              // AssetInfo: i32 preloadIndex, i32 preloadSize, PPtr asset.
         let _preload_index = r.i32()?;
         let _preload_size = r.i32()?;
         let asset = PPtr::read(&mut r)?;
@@ -497,11 +504,11 @@ mod tests {
         };
         // Without a script all that can be said is the Unity class.
         assert_eq!(info.type_label(), "MonoBehaviour");
-        info.script = Some(ScriptInfo {
+        info.script = Some(Arc::new(ScriptInfo {
             class_name: "CubismMoc".into(),
             namespace: "Live2D.Cubism.Core".into(),
             assembly: "Live2D".into(),
-        });
+        }));
         assert_eq!(info.type_label(), "CubismMoc");
     }
 
@@ -637,6 +644,8 @@ mod tests {
         let script = inventory.script(20).expect("the script is known");
         assert_eq!(script.full_name(), "Some.Namespace.Thing");
         assert!(inventory.script(30).is_none(), "a behaviour is not a script");
+        let of: Vec<_> = inventory.objects.iter().filter_map(|o| o.script.as_ref()).collect();
+        assert!(of.len() == 4 && of.iter().all(|s| Arc::ptr_eq(s, of[0])), "not copied for each behaviour");
         assert!(inventory.script(999).is_none());
         assert_eq!(inventory.by_script("Thing").count(), 4);
         let names: Vec<_> = inventory.by_script("Thing").filter_map(|o| o.name.clone()).collect();
@@ -737,7 +746,7 @@ mod tests {
         assert!(animator_hierarchy_paths(&one(&[21], 0, 1, kid)).is_err());
         // The Animator is not on a root.
         assert!(animator_hierarchy_paths(&one(&[], 5, 1, vec![])).is_err());
-        // A child listed twice: the second visit hits the seen-set guard (its
+        // A child listed twice: the second listing hits the seen-set guard (its
         // parent pointer is right, so nothing else would catch it).
         let kid = vec![(20, 0, go(&[21], "Kid")), (21, 3, transform(20, &[], 11))];
         let err = animator_hierarchy_paths(&one(&[21, 21], 0, 1, kid)).unwrap_err().to_string();
@@ -755,6 +764,23 @@ mod tests {
         let bad = build(&[(10, 0, go(&[11], "Root")), (11, 3, long), (99, 4, animator(10, 1))]);
         assert!(animator_hierarchy_paths(&bad).is_err());
         assert!(animator_hierarchy_paths(&one(&[], 0, 2, vec![])).is_err());
+    }
+
+    #[test]
+    fn a_long_chain_of_long_names_is_refused() {
+        // Every node is the only child of the one before.
+        let chain = |nodes: i64| {
+            let mut objects = vec![(1, 4, animator(1000, 1))];
+            for n in 0..nodes {
+                let (child, father) = (2001 + n, if n == 0 { 0 } else { 1999 + n });
+                let children: &[i64] = if n + 1 < nodes { &[child] } else { &[] };
+                objects.push((1000 + n, 0, go(&[2000 + n], &"n".repeat(4000))));
+                objects.push((2000 + n, 3, transform(1000 + n, children, father)));
+            }
+            animator_hierarchy_paths(&build(&objects)).map(|found| found.paths.len())
+        };
+        assert_eq!(chain(100).unwrap(), 100);
+        assert!(chain(200).unwrap_err().to_string().contains("too large"));
     }
 
     #[test]

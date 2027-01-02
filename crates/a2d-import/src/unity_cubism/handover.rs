@@ -14,8 +14,8 @@ use a2d_unity::animator_controller::{AnimatorController, State, SELECTOR_DESTINA
 
 /// The motion a controller clip became, resolved by the caller.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ClipMotion {
-    pub name: String,
+pub(super) struct ClipMotion<'a> {
+    pub name: &'a str,
     /// Seconds in one pass of the recovered motion.
     pub duration: f32,
 }
@@ -77,7 +77,7 @@ struct Outcome {
 /// why that clip has none.
 pub(super) fn recover(
     controller: &AnimatorController,
-    clips: &[Result<ClipMotion, ClipGap>],
+    clips: &[Result<ClipMotion<'_>, ClipGap>],
     report: &mut LoadReport,
 ) -> Recovered {
     let label = controller.name.as_str();
@@ -108,7 +108,7 @@ pub(super) fn recover(
         None => format!("state#{i}"),
     };
 
-    let motion_of = |i: usize| -> Result<&ClipMotion, NoMotion> {
+    let motion_of = |i: usize| -> Result<&ClipMotion<'_>, NoMotion> {
         let leaves: Vec<u32> = states[i].leaf_clip_indices().collect();
         match leaves.as_slice() {
             [] => Err(NoMotion::NoClip),
@@ -126,7 +126,7 @@ pub(super) fn recover(
     if default_state < states.len() {
         match motion_of(default_state) {
             Ok(m) => {
-                out.default_motion = Some(m.name.clone());
+                out.default_motion = Some(m.name.to_string());
                 // The name stands, but a state that plays its clip faster, slower
                 // or from an offset is not the clip as recovered.
                 let problems = timing_problems(&states[default_state]);
@@ -171,7 +171,7 @@ pub(super) fn recover(
             }
         };
         outcomes.push(Outcome {
-            motion: source.name.clone(),
+            motion: source.name.to_string(),
             is_default: i == default_state,
             result: handover_of(state, source, states, &motion_of, &state_label),
             state: name,
@@ -297,9 +297,9 @@ fn unreachable_in_controller(
 /// transition, or why its transition cannot be read.
 fn handover_of<'a>(
     state: &State,
-    source: &ClipMotion,
+    source: &ClipMotion<'_>,
     states: &[State],
-    motion_of: &dyn Fn(usize) -> Result<&'a ClipMotion, NoMotion>,
+    motion_of: &dyn Fn(usize) -> Result<&'a ClipMotion<'a>, NoMotion>,
     state_label: &dyn Fn(usize) -> String,
 ) -> Result<Option<Handover>, String> {
     let t = match state.transitions.as_slice() {
@@ -361,7 +361,7 @@ fn handover_of<'a>(
     if !(mix.is_finite() && mix >= 0.0) {
         return Err(format!("has a mix of {mix}s"));
     }
-    Ok(Some(Handover { animation: target.name.clone(), at, mix, starts_in: None }))
+    Ok(Some(Handover { animation: target.name.to_string(), at, mix, starts_in: None }))
 }
 
 /// Anything on a state that changes how fast or from where its clip plays. The
@@ -506,8 +506,8 @@ mod tests {
         }
     }
 
-    fn motions(spec: &[(&str, f32)]) -> Vec<Result<ClipMotion, ClipGap>> {
-        spec.iter().map(|(n, d)| Ok(ClipMotion { name: (*n).into(), duration: *d })).collect()
+    fn motions<'a>(spec: &[(&'a str, f32)]) -> Vec<Result<ClipMotion<'a>, ClipGap>> {
+        spec.iter().map(|(n, d)| Ok(ClipMotion { name: n, duration: *d })).collect()
     }
 
     /// Default plays clip 0; state 1 plays clip 1 and returns.
@@ -515,7 +515,7 @@ mod tests {
         controller(vec![state(100, &[0], vec![]), state(101, &[1], vec![t])], 2)
     }
 
-    fn run(c: &AnimatorController, clips: &[Result<ClipMotion, ClipGap>]) -> (Recovered, String) {
+    fn run(c: &AnimatorController, clips: &[Result<ClipMotion<'_>, ClipGap>]) -> (Recovered, String) {
         let mut report = LoadReport::new();
         let r = recover(c, clips, &mut report);
         (r, report.to_string())
@@ -758,7 +758,7 @@ mod tests {
     }
 
     /// The entries a recovery reports, with whether each is information.
-    fn entries(c: &AnimatorController, clips: &[Result<ClipMotion, ClipGap>]) -> Vec<(bool, String)> {
+    fn entries(c: &AnimatorController, clips: &[Result<ClipMotion<'_>, ClipGap>]) -> Vec<(bool, String)> {
         let mut report = LoadReport::new();
         recover(c, clips, &mut report);
         report.warnings().iter().map(|d| (matches!(d, Degradation::Info(_)), d.to_string())).collect()

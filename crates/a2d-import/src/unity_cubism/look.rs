@@ -111,6 +111,8 @@
 //! generation dependence in [`Recovery::caveats`], which keeps the import line a
 //! failing note.
 
+use std::collections::BTreeSet;
+
 use a2d_core::ir::cubism::{LookAxis, LookBlend, LookParameter, LookRig};
 use a2d_unity::serialized::Object;
 use a2d_unity::{behaviour_body, behaviour_owner_name, ClassId, Endian, Inventory, PPtr, Reader, SerializedFile};
@@ -268,22 +270,22 @@ fn build(
         // unresolved script included, may be the center.
         let (components, _) =
             game_object_state(file, controller_go).map_err(|e| format!("the controller's components: {e}"))?;
-        let mut maybe_center = Vec::new();
+        let mut maybe_center = BTreeSet::new();
         for &id in &components {
             if !file.find_object(id).is_some_and(|o| o.class_id == ClassId::MONO_BEHAVIOUR) {
                 continue;
             }
             match inventory.objects.iter().find(|i| i.path_id == id).and_then(|i| i.script.as_ref()) {
                 // The standard look target implements only the target interface.
-                Some(s) if is_non_target_sdk(s) || s.full_name() == LOOK_TARGET => {}
-                Some(s) => maybe_center.push(s.full_name()),
-                None => maybe_center.push("a script that did not resolve".to_string()),
-            }
+                Some(s) if is_non_target_sdk(s) || s.full_name() == LOOK_TARGET => continue,
+                Some(s) => maybe_center.insert(s.full_name()),
+                None => maybe_center.insert("a script that did not resolve".to_string()),
+            };
         }
         if !maybe_center.is_empty() {
             caveats.push(format!(
                 "{generations}; the controller's GameObject also carries {}, which may implement ICubismLookCenter and supply the center when Center is null",
-                maybe_center.join(", ")
+                Vec::from_iter(maybe_center).join(", ")
             ));
         }
         (0.0, 0.0, 0.0)
@@ -410,7 +412,7 @@ fn check_target(file: &SerializedFile, inventory: &Inventory, target: PPtr) -> R
     } else if object.class_id == ClassId::GAME_OBJECT {
         let (components, _) = game_object_state(file, object.path_id).map_err(|e| format!("target: {e}"))?;
         let mut standard = Vec::new();
-        let mut other = Vec::new();
+        let mut other = BTreeSet::new();
         for &id in &components {
             if !file.find_object(id).is_some_and(|o| o.class_id == ClassId::MONO_BEHAVIOUR) {
                 continue;
@@ -419,12 +421,12 @@ fn check_target(file: &SerializedFile, inventory: &Inventory, target: PPtr) -> R
                 Some(s) if s.full_name() == LOOK_TARGET => standard.push(id),
                 Some(s) if is_non_target_sdk(s) => {}
                 // Anything else may implement the interface and be answered first.
-                Some(s) => other.push(s.full_name()),
-                None => other.push(unresolved()),
+                Some(s) => _ = other.insert(s.full_name()),
+                None => _ = other.insert(unresolved()),
             }
         }
         if !other.is_empty() {
-            return Err(non_standard(&other));
+            return Err(non_standard(&Vec::from_iter(other)));
         }
         match standard.as_slice() {
             [one] => (object.path_id, *one),
