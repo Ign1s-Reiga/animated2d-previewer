@@ -268,8 +268,8 @@ use a2d_core::Rgb;
 
 use crate::emit::hidden;
 use crate::moc3::{
-    BlendShape, BlendTarget, CubismIr, Deformer, DeformerKind, DrawOrderObject, KeyformBinding, KeyformColor,
-    RotationKeyform, WarpDeformer,
+    BlendShape, BlendTarget, CubismIr, DeformerKind, DrawOrderObject, KeyformBinding, KeyformColor, RotationKeyform,
+    WarpDeformer,
 };
 
 /// A posed model: where every drawable's vertices ended up.
@@ -467,9 +467,6 @@ pub trait CubismEval {
     /// clamped into its parameter's range before use. Part opacities may
     /// follow the parameters, in part order; an absent one is 1.
     fn pose(&self, values: &[f32]) -> Pose;
-
-    /// The deformer chain above an element, root last.
-    fn deformer_chain(&self, from: u32) -> Vec<&Deformer>;
 }
 
 /// The parts of posing that are not API.
@@ -578,21 +575,6 @@ impl CubismEval for CubismIr {
     fn pose(&self, values: &[f32]) -> Pose {
         self.pose_some(values, true)
     }
-
-    /// The deformer chain above an element, root last.
-    fn deformer_chain(&self, from: u32) -> Vec<&Deformer> {
-        let mut out = Vec::new();
-        let mut at = Some(from);
-        while let Some(index) = at {
-            let Some(deformer) = self.deformers.get(index as usize) else { break };
-            out.push(deformer);
-            at = deformer.parent;
-            if out.len() > self.deformers.len() {
-                break;
-            }
-        }
-        out
-    }
 }
 
 /// The pose playback needs: what is drawn or hit-tested is as [`CubismEval::pose`]
@@ -677,17 +659,21 @@ impl EvalInternals for CubismIr {
                 }
             }
         }
-        // Only a blend shape can carry a value out of its range, so only the
-        // deformers that have one are held to it.
-        for d in &self.deformers {
+        let order = self.parents_first();
+        // Whether a rotation lies at or above each deformer.
+        let mut turned = vec![false; self.deformers.len()];
+        for &i in &order {
+            let d = &self.deformers[i];
+            let nested = d.parent.is_some_and(|p| turned.get(p as usize) == Some(&true));
+            turned[i] = nested || matches!(d.kind, DeformerKind::Rotation(_));
             let DeformerKind::Rotation(r) = d.kind else { continue };
             let r = r as usize;
+            // Only a blend shape can carry a value out of its range, so only the
+            // deformers that have one are held to it.
             let Some(out) = rotations.get_mut(r).filter(|_| blended[r]) else { continue };
             // A rotation with no other above it, whatever warps are, stores its
             // scale in canvas units per pixel.
             let ppu = self.canvas.pixels_per_unit;
-            let turned = |d: &&Deformer| matches!(d.kind, DeformerKind::Rotation(_));
-            let nested = d.parent.is_some_and(|p| self.deformer_chain(p).iter().any(turned));
             let unit = if !nested && ppu > 0.0 { ppu } else { 1.0 };
             out.scale = out.scale.clamp(0.0001 / unit, 100.0 / unit);
             out.angle = out.angle.clamp(-3600.0, 3600.0);
@@ -704,7 +690,6 @@ impl EvalInternals for CubismIr {
 
         let rotation_shades: Vec<Shade> =
             rotations.iter().zip(rotation_colors).map(|(r, color)| Shade { opacity: r.opacity, color }).collect();
-        let order = self.parents_first();
         let shades = self.shades(&order, &warp_shades, &rotation_shades);
         let part_opacities = self.part_opacities(values);
 
@@ -1550,6 +1535,7 @@ fn rotate_point(origin: (f32, f32), (sin, cos): (f32, f32), scale: f32, point: (
 mod tests {
     use super::*;
     use crate::moc3::testing::{Builder, Delta, Shape};
+    use crate::moc3::Deformer;
     use crate::{CubismEmit, Moc3};
 
     fn warp_point(grid: &[(f32, f32)], columns: usize, rows: usize, split: bool, point: (f32, f32)) -> (f32, f32) {
@@ -2764,12 +2750,21 @@ mod tests {
 
     /// A rotation under a warp and one nested in it, on a canvas of 100 pixels
     /// per unit, both at the scale a real file gives them, with `delta` blended
-    /// onto rotation `target`.
-    fn scaled(target: u32, delta: f32) -> Pose {
+    /// onto rotation `target`. With another warp `between` them, the nested one
+    /// is listed first, before what is above it.
+    fn scaled(between: bool, target: u32, delta: f32) -> Pose {
         let rotation = |parent, scale| Node::Rotation { parent: Some(parent), origin: (0.0, 0.0), angle: 0.0, scale };
-        let warp =
-            Node::Warp { parent: None, divisions: (1, 1), grid: vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] };
-        let mut moc = hand_model(&[warp, rotation(0, 0.01), rotation(1, 1.0)], Some(2), &[(10.0, 0.0)]);
+        let warp = |parent| Node::Warp {
+            parent,
+            divisions: (1, 1),
+            grid: vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+        };
+        let (nodes, parent) = if between {
+            (vec![warp(None), rotation(3, 1.0), rotation(0, 0.01), warp(Some(2))], 1)
+        } else {
+            (vec![warp(None), rotation(0, 0.01), rotation(1, 1.0)], 2)
+        };
+        let mut moc = hand_model(&nodes, Some(parent), &[(10.0, 0.0)]);
         moc.canvas.pixels_per_unit = 100.0;
         moc.parameters.push(a2d_core::ir::cubism::Parameter {
             id: "ParamBlend".into(),
@@ -2792,7 +2787,7 @@ mod tests {
 
     #[test]
     fn a_blended_scale_is_held_to_its_range_in_the_units_it_is_stored_in() {
-        let x = |target, delta| scaled(target, delta).drawables[0][0].0;
+        let x = |target, delta| scaled(false, target, delta).drawables[0][0].0;
         let near = |a: f32, b: f32| assert!((a - b).abs() <= b * 1e-4, "{a} != {b}");
         // The outer one's range is 0.000001 to 1: twice its size is within it, and
         // the chain's product times the point of 10 is what shows.
@@ -2803,6 +2798,9 @@ mod tests {
         near(x(1, 1.0), 0.2);
         near(x(1, 500.0), 10.0);
         near(x(1, -5.0), 0.000_01);
+        // So is that of one with a warp in between: 2 would be out of the other range.
+        let below_a_warp = |delta| scaled(true, 0, delta).drawables[0][0].0;
+        near(below_a_warp(1.0), 2.0 * below_a_warp(0.0));
     }
 
     /// Picks the keyform binding of one element.
