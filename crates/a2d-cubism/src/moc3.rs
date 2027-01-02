@@ -482,9 +482,10 @@ impl Moc3 {
         let minimums = read_floats(bytes, &sections, section::PARAMETER_MINIMUMS, counts.parameters, "minimum")?;
         let defaults = read_floats(bytes, &sections, section::PARAMETER_DEFAULTS, counts.parameters, "default")?;
 
+        let mut notes = Vec::new();
         let mut parameters = Vec::with_capacity(parameter_ids.len());
         for (i, id) in parameter_ids.into_iter().enumerate() {
-            let (minimum, maximum, default) = (minimums[i], maximums[i], defaults[i]);
+            let (minimum, maximum, mut default) = (minimums[i], maximums[i], defaults[i]);
             if !(minimum.is_finite() && maximum.is_finite() && default.is_finite()) {
                 return Err(DecodeError::corrupt(format!(
                     "parameter {id:?} has a non-finite range ({minimum}..{maximum}, default {default})"
@@ -498,10 +499,18 @@ impl Moc3 {
                      the parameter arrays are not where this version puts them"
                 )));
             }
+            // A package with a default outside the range is refused, and playback
+            // would hold or wrap the value into it anyway.
+            let held = default.clamp(minimum, maximum);
+            if held != default {
+                notes.push(format!(
+                    "parameter {id:?} defaults to {default} outside {minimum}..{maximum}; {held} is used"
+                ));
+                default = held;
+            }
             parameters.push(Parameter { id, minimum, maximum, default });
         }
 
-        let mut notes = Vec::new();
         let part_parents = read_part_parents(bytes, &sections, part_ids.len(), &mut notes);
         let parameter_repeats = read_parameter_repeats(bytes, &sections, counts.parameters, &mut notes)?;
 
@@ -4279,6 +4288,16 @@ pub(crate) mod tests {
         bytes[at..at + 4].copy_from_slice(&canvas);
         let err = Moc3::parse(&bytes).unwrap_err();
         assert!(err.to_string().contains("part"), "{err}");
+    }
+
+    #[test]
+    fn a_default_outside_its_range_is_moved_to_the_nearest_end_and_noted() {
+        for (default, held) in [(-3.0, -1.0), (0.5, 0.5), (7.0, 2.0)] {
+            let moc = Moc3::parse(&Builder::new().parameter("ParamFar", -1.0, 2.0, default).build()).expect("fixture");
+            assert_eq!(moc.parameter("ParamFar").map(|p| p.default), Some(held));
+            let noted = moc.notes.iter().any(|n| n.contains("ParamFar") && n.contains(&format!("{held} is used")));
+            assert_eq!(noted, held != default, "{:?}", moc.notes);
+        }
     }
 
     #[test]
