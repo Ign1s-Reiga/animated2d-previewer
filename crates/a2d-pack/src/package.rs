@@ -254,8 +254,14 @@ impl Package {
         }
 
         let mut textures = Vec::with_capacity(manifest.textures.len());
+        let mut read = std::collections::HashSet::new();
         for entry in &manifest.textures {
             let name = safe_file_name(&entry.file)?;
+            // One copy of a file is enough, however often it is listed: a page is
+            // looked up by its name.
+            if !read.insert(name.to_lowercase()) {
+                continue;
+            }
             let path = dir.join("textures").join(&name);
             match fs::read(&path) {
                 Ok(bytes) => textures.push(TextureFile { file: entry.file.clone(), bytes }),
@@ -1227,6 +1233,25 @@ mod tests {
         assert!(err.to_string().contains("apart from case"), "{err}");
         assert!(!dir.exists());
     }
+
+    #[test]
+    fn a_page_listed_more_than_once_is_read_once() {
+        let dir = std::env::temp_dir().join(format!("a2d-pack-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut package = Package::from_spine(rich_ir(), "X");
+        for file in ["hero.png", "hero.png", " Hero.png", "other.png"] {
+            package.manifest.textures.push(TextureEntry { file: file.into(), size: None, premultiplied_alpha: false });
+        }
+        for file in ["hero.png", "other.png"] {
+            package.textures.push(TextureFile { file: file.into(), bytes: vec![1, 2, 3] });
+        }
+        package.write_to(&dir).unwrap();
+        let back = Package::read_from(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(back.manifest.textures.len(), package.manifest.textures.len());
+        assert_eq!(back.textures, package.textures);
+    }
+
     #[test]
     fn a_texture_name_that_escapes_the_directory_leaves_nothing_on_disk() {
         let dir = std::env::temp_dir().join(format!("a2d-pack-unsafe-{}", std::process::id()));
