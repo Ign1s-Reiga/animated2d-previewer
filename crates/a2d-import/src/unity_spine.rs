@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::spine::SpineIr;
-use a2d_core::{DecodeError, Degradation, LoadReport};
+use a2d_core::{DecodeError, Degradation, LoadReport, MAX_PAGE_PIXELS};
 use a2d_pack::{Package, TextureFile};
 use a2d_unity::{Bundle, ClassId, Endian, Inventory, ObjectInfo, Reader, SerializedFile};
 
@@ -273,7 +273,8 @@ fn find_texture<'a>(
 }
 
 /// Finds every rig in a scanned bundle and what each one is paired with.
-fn build_inventory(scan: Scan, report: &mut LoadReport) -> Result<SpineInventory, DecodeError> {
+/// `pixels_left` is what all pages of the bundle may have together.
+fn build_inventory(scan: Scan, mut pixels_left: u64, report: &mut LoadReport) -> Result<SpineInventory, DecodeError> {
     if scan.skeletons.is_empty() {
         return Err(DecodeError::MissingSkeleton(format!(
             "expected a Spine skeleton among the TextAssets of this bundle, found none \
@@ -317,16 +318,18 @@ fn build_inventory(scan: Scan, report: &mut LoadReport) -> Result<SpineInventory
                 // one in a format not read here cannot fail the import.
                 let image = match find_texture(&scan.texture_objects, &page.name)? {
                     None => None,
-                    Some((path_id, entry)) => match a2d_unity::read_texture_object(&scan.file, *path_id) {
-                        Ok(t) => Some(PageImage { width: t.width, height: t.height, rgba: t.rgba }),
-                        Err(e) => {
-                            report.warn(Degradation::Note(format!(
+                    Some((path_id, entry)) => {
+                        match a2d_unity::read_texture_object(&scan.file, *path_id, &mut pixels_left) {
+                            Ok(t) => Some(PageImage { width: t.width, height: t.height, rgba: t.rgba }),
+                            Err(e) => {
+                                report.warn(Degradation::Note(format!(
                                 "texture page {:?} (Texture2D {:?}) could not be decoded and is treated as missing: {e}",
                                 page.name, entry.name
                             )));
-                            None
+                                None
+                            }
                         }
-                    },
+                    }
                 };
                 pages.push((page.name.clone(), image));
             }
@@ -363,7 +366,7 @@ fn build_inventory(scan: Scan, report: &mut LoadReport) -> Result<SpineInventory
 /// error, never a pick. A bundle with no skeleton is an error that says what
 /// was searched rather than an empty success.
 pub fn inspect_spine_bundle(bytes: &[u8], report: &mut LoadReport) -> Result<SpineInventory, DecodeError> {
-    build_inventory(scan_bundle(bytes, report)?, report)
+    build_inventory(scan_bundle(bytes, report)?, MAX_PAGE_PIXELS, report)
 }
 
 /// Finds every Spine rig in a bundle.
@@ -792,6 +795,21 @@ mod tests {
         assert_eq!(pages, ["Hero.png", "hero_2.png"]);
         assert_eq!(first_pixel("Hero.png"), [255, 0, 0, 255], "red stays red");
         assert_eq!(first_pixel("hero_2.png"), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_texture_an_atlas_lists_again_and_again_counts_each_time() {
+        let atlas = atlas_text("hero.png").repeat(3);
+        let builder = BundleBuilder::new()
+            .text_asset("hero.skel", SKELETON_JSON.as_bytes())
+            .text_asset("hero.atlas", atlas.as_bytes())
+            .texture("hero", 2, 2, &pixels());
+        let mut report = LoadReport::new();
+        let scan = scan_bundle(&builder.build(), &mut report).expect("scan");
+        let rigs = build_inventory(scan, 8, &mut report).expect("inventory").rigs;
+        let decoded: Vec<bool> = rigs[0].pages.iter().map(|(_, image)| image.is_some()).collect();
+        assert_eq!(decoded, [true, true, false]);
+        assert!(notes(&report).iter().any(|n| n.contains("more than is left")), "{:?}", notes(&report));
     }
 
     #[test]

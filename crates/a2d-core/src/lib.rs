@@ -24,5 +24,7 @@ pub use error::{DecodeError, ModelKind, RuntimeError};
 pub use math::{Aabb, Affine2, Bezier, Interpolation, Rgb, Rgba, Vec2};
 pub use model::{preferred_animation, AnimatedModel, AnimationInfo, ExpressionInfo, Handover, PlayOptions};
 pub use parallel::parallel_map;
-pub use render::{BlendMode, HitAreaId, MaskId, MaskLayer, RenderList, RenderMask, RenderMesh, TextureId};
+pub use render::{
+    BlendMode, HitAreaId, MaskId, MaskLayer, RenderList, RenderMask, RenderMesh, TextureId, MAX_PAGE_PIXELS,
+};
 pub use report::{Degradation, LoadReport};

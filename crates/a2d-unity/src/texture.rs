@@ -25,7 +25,7 @@
 //! `m_CompleteImageSize` and leaves only a trailer behind it — a search rather
 //! than an offset, so a version that adds a settings field does not break it.
 
-use a2d_core::DecodeError;
+use a2d_core::{DecodeError, MAX_PAGE_PIXELS};
 
 use crate::reader::{Endian, Reader};
 use crate::serialized::{ClassId, SerializedFile};
@@ -116,27 +116,36 @@ impl std::fmt::Debug for Texture {
 /// For callers that know which texture they need: an unrelated texture in a
 /// format not decoded here, or one streamed from a resource file, then costs
 /// nothing instead of failing the whole read.
-pub fn read_texture_object(file: &SerializedFile, path_id: i64) -> Result<Texture, DecodeError> {
+///
+/// The texture's pixels are taken from `pixels_left`, which starts at
+/// [`MAX_PAGE_PIXELS`] for one file; a texture with more than are left is
+/// refused before it is decoded.
+pub fn read_texture_object(file: &SerializedFile, path_id: i64, pixels_left: &mut u64) -> Result<Texture, DecodeError> {
     let object = file
         .find_object(path_id)
         .filter(|o| o.class_id == ClassId::TEXTURE_2D)
         .ok_or_else(|| DecodeError::corrupt(format!("no Texture2D with path id {path_id}")))?;
-    read_texture(file.object_data(object)?)
+    read_texture(file.object_data(object)?, pixels_left)
 }
 
-/// Reads and decodes every `Texture2D` in a serialized file.
+/// Reads and decodes every `Texture2D` in a serialized file, which may have
+/// [`MAX_PAGE_PIXELS`] pixels together.
 pub fn read_textures(file: &SerializedFile) -> Result<Vec<Texture>, DecodeError> {
+    read_textures_within(MAX_PAGE_PIXELS, file)
+}
+
+fn read_textures_within(mut pixels_left: u64, file: &SerializedFile) -> Result<Vec<Texture>, DecodeError> {
     let mut out = Vec::new();
     for object in &file.objects {
         if object.class_id != ClassId::TEXTURE_2D {
             continue;
         }
-        out.push(read_texture(file.object_data(object)?)?);
+        out.push(read_texture(file.object_data(object)?, &mut pixels_left)?);
     }
     Ok(out)
 }
 
-fn read_texture(bytes: &[u8]) -> Result<Texture, DecodeError> {
+fn read_texture(bytes: &[u8], pixels_left: &mut u64) -> Result<Texture, DecodeError> {
     let mut r = Reader::new(bytes, Endian::Little);
     let name = r.string()?;
     let _forced_fallback = r.i32()?;
@@ -179,7 +188,11 @@ fn read_texture(bytes: &[u8]) -> Result<Texture, DecodeError> {
         )));
     }
 
+    let left = pixels_left.checked_sub(u64::from(w) * u64::from(h)).ok_or_else(|| {
+        DecodeError::corrupt(format!("texture {name:?} is {w}x{h}, more than is left for all textures of one file"))
+    })?;
     let data = locate_image(bytes, complete_size as usize, &name)?;
+    *pixels_left = left;
     let rgba = decode(format, w, h, &data[..base as usize], &name)?;
     Ok(Texture { name, width: width as u32, height: height as u32, format, rgba })
 }
@@ -449,7 +462,7 @@ mod tests {
     #[test]
     fn a_truncated_texture_object_is_an_error_and_never_a_panic() {
         for cut in 0..80 {
-            let _ = read_texture(&vec![0u8; cut]);
+            let _ = read_texture(&vec![0u8; cut], &mut MAX_PAGE_PIXELS.clone());
         }
     }
 }
@@ -460,12 +473,28 @@ mod mip_tests {
     use crate::testing::BundleBuilder;
     use crate::{Bundle, SerializedFile};
 
-    fn read(builder: &BundleBuilder) -> Result<Vec<Texture>, DecodeError> {
+    fn file(builder: &BundleBuilder) -> SerializedFile {
         let bytes = builder.build();
         let bundle = Bundle::parse(&bytes).expect("bundle");
         let node = bundle.nodes.iter().find(|n| n.is_serialized()).expect("node");
-        let file = SerializedFile::parse(bundle.node_data(node).expect("data")).expect("file");
-        read_textures(&file)
+        SerializedFile::parse(bundle.node_data(node).expect("data")).expect("file")
+    }
+
+    fn read(builder: &BundleBuilder) -> Result<Vec<Texture>, DecodeError> {
+        read_textures(&file(builder))
+    }
+
+    #[test]
+    fn all_textures_of_a_file_share_one_limit() {
+        let file = file(&BundleBuilder::new().texture("a", 4, 2, &[0; 32]).texture("b", 2, 2, &[0; 16]));
+        assert_eq!(read_textures_within(12, &file).expect("just fits").len(), 2);
+        let err = read_textures_within(11, &file).unwrap_err();
+        assert!(err.to_string().contains("\"b\" is 2x2"), "{err}");
+
+        // One texture asked for again is decoded, and counted, again.
+        let mut left = 20;
+        let mut read = |id| read_texture_object(&file, id, &mut left).is_ok();
+        assert_eq!([read(1), read(1), read(1), read(2), read(2)], [true, true, false, true, false]);
     }
 
     fn red_block() -> Vec<u8> {

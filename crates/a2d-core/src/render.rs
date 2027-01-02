@@ -15,6 +15,13 @@ use crate::math::{Aabb, Rgb, Rgba, Vec2};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TextureId(pub u32);
 
+/// The most pixels the texture pages of one character may have together: two
+/// pages of 16,384 a side, 2 GB decoded and before the copies made for drawing.
+///
+/// A small file can unpack to a thousand times its size, and can list the same
+/// page any number of times. The most among 1,569 real characters is a tenth.
+pub const MAX_PAGE_PIXELS: u64 = 2 * 16_384 * 16_384;
+
 /// Handle to a clipping mask registered in the current [`RenderList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MaskId(pub u32);

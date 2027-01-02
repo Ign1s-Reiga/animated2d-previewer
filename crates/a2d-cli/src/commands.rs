@@ -455,7 +455,7 @@ fn open_spine_bundle(
     flags: ViewerFlags,
 ) -> Result<(), CliError> {
     // The same discovery `import` uses, so what is previewed is what imports.
-    let rig = a2d_import::discover_single_rig(&bytes, &mut report)?;
+    let mut rig = a2d_import::discover_single_rig(&bytes, &mut report)?;
     drop(bytes);
     let ir = a2d_import::decode_rig(&rig, &mut report)?;
     writeln!(out, "Rig:       {} bones, {} slots, {}", ir.bones.len(), ir.slots.len(), rig.skeleton_version)?;
@@ -463,21 +463,16 @@ fn open_spine_bundle(
     // A page with no texture keeps its slot so texture ids stay aligned with
     // the atlas.
     let mut pages = Vec::with_capacity(ir.atlas.pages.len());
-    for page in &ir.atlas.pages {
+    for (page, (_, image)) in ir.atlas.pages.iter().zip(std::mem::take(&mut rig.pages)) {
         let sampler = a2d_render::SamplerConfig {
             min_filter: page.min_filter,
             mag_filter: page.mag_filter,
             u_wrap: page.u_wrap,
             v_wrap: page.v_wrap,
         };
-        let image = rig
-            .pages
-            .iter()
-            .find(|(name, _)| *name == page.name)
-            .and_then(|(_, t)| t.as_ref())
-            .map(|t| Rgba8Image { width: t.width, height: t.height, pixels: t.rgba.clone() });
+        let image = image.map(|t| Rgba8Image { width: t.width, height: t.height, pixels: t.rgba });
         if image.is_none() {
-            report.note(format!("texture page {:?} is not in this bundle", page.name));
+            report.note(format!("texture page {:?} is missing or could not be read", page.name));
         } else {
             writeln!(out, "Texture:   {}", page.name)?;
         }
@@ -1124,7 +1119,7 @@ Spine rig: {}",
         for (page, image) in &rig.pages {
             match image {
                 Some(i) => writeln!(out, "  page:        {page} ({}x{})", i.width, i.height)?,
-                None => writeln!(out, "  page:        {page} (not in this bundle)")?,
+                None => writeln!(out, "  page:        {page} (missing or not read)")?,
             }
         }
 
