@@ -1770,11 +1770,10 @@ impl App {
             return;
         }
         // Without a device, `show_in` puts it on once there is one.
-        let Some(active) = &mut self.active else { return };
-        if let Err(e) = active.viewer.start(&self.state) {
+        let (Some(active), Some(skin)) = (&mut self.active, self.state.skin_name()) else { return };
+        if let Err(e) = active.viewer.wear(skin) {
             self.report.note(format!("the picked skin could not be put on: {e}"));
         }
-        active.viewer.reset_idle();
     }
 
     /// Where the window stands now. `None` while it is minimized: it then
