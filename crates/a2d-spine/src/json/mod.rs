@@ -74,6 +74,24 @@ pub fn decode(
     read_path(&mut f, &mut ir, family, report)?;
     read_physics(&mut f, &mut ir, report)?;
     read_skins(&mut f, &mut ir, report)?;
+    if detection.version < SpineVersion::new(3, 7, 0) {
+        // Before 3.7 a fixed position did not stretch with its path. Without a
+        // length to compare it does not here either, and nothing else reads it.
+        for a in &mut ir.attachments {
+            if let AttachmentKind::Path(p) = &mut a.kind {
+                if p.constant_speed {
+                    p.lengths.clear();
+                }
+            }
+        }
+        let differs = |c: &&PathConstraint| {
+            let scaled = c.rotate_mode == PathRotateMode::ChainScale;
+            matches!((c.spacing_mode, scaled), (PathSpacingMode::Fixed, false) | (PathSpacingMode::Percent, true))
+        };
+        for c in ir.path_constraints.iter().filter(differs) {
+            report.note(format!("path constraint {:?} spaces its bones as Spine 3.7 does, not as before it", c.name));
+        }
+    }
     read_events(&mut f, &mut ir, report);
 
     // Timelines narrow constraint and event positions to their u16 handles.
@@ -734,6 +752,44 @@ mod tests {
                 (four, shortest),
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn a_path_from_before_3_7_has_no_length_to_stretch_a_position_by() {
+        for (version, constant_speed, lengths) in
+            [("3.6.53", true, &[][..]), ("3.6.53", false, &[9.0, 12.0]), ("3.7.94", true, &[9.0, 12.0])]
+        {
+            let bytes = format!(
+                r#"{{"skeleton":{{"spine":"{version}"}},"bones":[{{"name":"root"}}],"slots":[{{"name":"s","bone":"root"}}],
+                    "skins":{{"default":{{"s":{{"p":{{"type":"path","constantSpeed":{constant_speed},"lengths":[9,12],
+                    "vertexCount":6,"vertices":[0,0,0,0,3,0,6,0,9,0,9,0]}}}}}}}}}}"#
+            );
+            let (ir, _) = decode_str(bytes.as_bytes());
+            let AttachmentKind::Path(p) = &ir.attachments[0].kind else { panic!("a path") };
+            assert_eq!(p.lengths, lengths, "{version} {constant_speed}");
+        }
+    }
+
+    #[test]
+    fn spacing_that_followed_another_rule_before_3_7_is_noted() {
+        for (version, noted) in [("3.6.53", &["fixed chain", "percent chainScale"][..]), ("3.7.94", &[])] {
+            let all = ["length", "fixed", "percent"].map(|spacing| {
+                ["chain", "chainScale"].map(|rotate| {
+                    format!(
+                        r#"{{"name":"{spacing} {rotate}","bones":["root"],"target":"s","spacingMode":"{spacing}","rotateMode":"{rotate}"}}"#
+                    )
+                })
+            });
+            let bytes = format!(
+                r#"{{"skeleton":{{"spine":"{version}"}},"bones":[{{"name":"root"}}],"slots":[{{"name":"s","bone":"root"}}],
+                    "path":[{}]}}"#,
+                all.concat().join(",")
+            );
+            let (_, report) = decode_str(bytes.as_bytes());
+            let text = report.to_string();
+            assert_eq!(text.matches("not as before it").count(), noted.len(), "{text}");
+            assert!(noted.iter().all(|name| text.contains(&format!("{name:?} spaces"))), "{text}");
         }
     }
 

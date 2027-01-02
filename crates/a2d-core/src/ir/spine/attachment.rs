@@ -190,7 +190,8 @@ pub struct PointAttachment {
 pub struct PathAttachment {
     pub closed: bool,
     pub constant_speed: bool,
-    /// Cumulative length at the end of each curve segment.
+    /// Cumulative length at the end of each curve segment. May be empty on a path
+    /// of constant speed, which is measured.
     pub lengths: Vec<f32>,
     pub vertices: VertexData,
     pub color: Rgba,

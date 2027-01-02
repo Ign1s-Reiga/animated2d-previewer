@@ -168,6 +168,15 @@ compared with the official runtime.
   works out each local transform at once and 3.8 after the whole list, which shows where a child
   is listed before its parent. `SpineIr::keeps_constrained` says which, for both (package format
   22; an older package of a 4.x source does not keep it, import again to get it).
+- **Path constraints:** in 3.7 and 3.8 a fixed position on a path of constant speed grows with the
+  path (times its present length over its authored one), and a bone without length leaves no gap.
+  From 4.0 the position is used as it is and such a bone leaves the plain spacing. Percent spacing
+  leaves its share of the path in both, except in 3.7 and 3.8 at a bone without length where the
+  bones are scaled along the chain. The same flag says which. Before 3.7 the position did not grow
+  either: the JSON decoder leaves out the authored length there. Fixed spacing was then the plain
+  spacing for every bone, whatever its length or scale, unless the bones are scaled along the chain,
+  and percent spacing with such scaling was multiplied by each bone's scale. Neither is done here;
+  loading reports both.
 - **New in 4.2:** physics constraints, keys that change a bone's inherit mode, and the
   skeleton's reference scale (100 where none is stated).
 - **In JSON:** physics constraints are the root `physics` array, and `mass` is stored as its
