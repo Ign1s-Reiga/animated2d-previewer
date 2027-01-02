@@ -112,6 +112,10 @@
 //! * Version 20: appends `underlay: opt str`, so a version 19 body is a prefix of
 //!   a version 20 one. It must name a motion of the model. An older package
 //!   cannot say whether its source would have had one either.
+//! * Version 25: appends `part_pose: opt` (`fade: f32`, then `groups: seq` of
+//!   `seq` of `part: u32, links: u32 seq`), so a version 24 body is a prefix of
+//!   a version 25 one. Every index names a part and the fade is finite and not
+//!   negative.
 //!
 //! A motion is `name: str, duration: f32, fade_in: f32, fade_out: f32,
 //! curves: seq`. A curve is `target: str, fade_in: opt f32, fade_out: opt f32,
@@ -170,6 +174,7 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     validate_part_parents(ir)?;
     validate_drawable_parts(ir)?;
     validate_blend_shapes(ir)?;
+    validate_part_pose(ir)?;
     write_canvas(w, &ir.canvas);
     w.seq(&ir.parameters, write_parameter);
     write_ids(w, &ir.part_ids);
@@ -243,6 +248,8 @@ pub fn write(w: &mut Writer, ir: &CubismIr) -> Result<(), DecodeError> {
     }
     // Added in format version 20.
     w.opt_str(ir.underlay.as_deref());
+    // Added in format version 25.
+    w.opt(ir.part_pose.as_ref(), write_part_pose);
     Ok(())
 }
 
@@ -287,6 +294,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
         underlay: None,
         look: None,
         hit_areas: Vec::new(),
+        part_pose: None,
         blend_shapes: Vec::new(),
         blend_limits: Vec::new(),
         warp_keyform_colors: Vec::new(),
@@ -381,6 +389,16 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     if version >= 20 {
         ir.underlay = r.opt_str()?;
     }
+    if version >= 25 {
+        ir.part_pose = r.opt(|r| {
+            Ok(PartPose {
+                fade: r.f32()?,
+                groups: r.seq("pose group", 4, |r| {
+                    r.seq("pose part", 8, |r| Ok(PosePart { part: r.u32()?, links: r.u32_seq()? }))
+                })?,
+            })
+        })?;
+    }
     validate_references(&ir)?;
     validate_glues(&ir)?;
     validate_warp_opacities(&ir)?;
@@ -393,7 +411,32 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<CubismIr, DecodeError> {
     validate_draw_groups(&ir)?;
     validate_part_parents(&ir)?;
     validate_blend_shapes(&ir)?;
+    validate_part_pose(&ir)?;
     Ok(ir)
+}
+
+fn write_part_pose(w: &mut Writer, pose: &PartPose) {
+    w.f32(pose.fade);
+    w.seq(&pose.groups, |w, group| {
+        w.seq(group, |w, p| {
+            w.u32(p.part);
+            w.u32_seq(&p.links);
+        });
+    });
+}
+
+/// A pose's fade must be a time and every part it names one of the model's.
+fn validate_part_pose(ir: &CubismIr) -> Result<(), DecodeError> {
+    let Some(pose) = &ir.part_pose else { return Ok(()) };
+    if !(pose.fade.is_finite() && pose.fade >= 0.0) {
+        return Err(DecodeError::corrupt(format!("a pose fade is {}, not a number of seconds", pose.fade)));
+    }
+    let parts = ir.part_ids.len();
+    let mut named = pose.groups.iter().flatten().flat_map(|p| std::iter::once(&p.part).chain(&p.links));
+    match named.find(|part| **part as usize >= parts) {
+        Some(part) => Err(DecodeError::corrupt(format!("a pose names part {part}, but the model has {parts}"))),
+        None => Ok(()),
+    }
 }
 
 fn validate_blend_shapes(ir: &CubismIr) -> Result<(), DecodeError> {
@@ -2038,13 +2081,14 @@ mod tests {
     /// five empty sequences.
     const V16_TAIL: [u8; 20] = [0; 20];
 
-    /// What versions 16, 17, 19 and 20 add after a model with no blend shapes, no
-    /// colours, no split warps, no handover that says where it starts and no underlay.
+    /// What versions 16, 17, 19, 20 and 25 add after a model with no blend shapes, no
+    /// colours, no split warps, no handover that says where it starts, no underlay
+    /// and no pose.
     fn after_v15(ir: &CubismIr) -> Vec<u8> {
-        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len() + ir.handovers.len() + 1]].concat()
+        [&V16_TAIL[..], &vec![0; ir.warp_deformers.len() + ir.handovers.len() + 2]].concat()
     }
 
-    /// Removes the version 20, 19, 17 and 16 tails, then the version 15 tail of a model
+    /// Removes the version 25, 20, 19, 17 and 16 tails, then the version 15 tail of a model
     /// with no loop gaps.
     fn strip_v15(bytes: &mut Vec<u8>, ir: &CubismIr) {
         assert!(bytes.ends_with(&after_v15(ir)), "the later tails of a model with none");
@@ -3259,6 +3303,7 @@ mod tests {
             ("physics rate", with_rate(30.0)),
             ("loop gap", with_loop_gap(1.0 / 30.0)),
             ("blend shapes", with_blend_shapes()),
+            ("pose", posed()),
         ];
         for (name, ir) in models {
             let full = crate::Package::from_cubism(ir, "Model", "test").encode_model().unwrap();
@@ -3319,6 +3364,7 @@ mod tests {
                     w.opt_str(h.handover.starts_in.as_deref());
                 }
                 w.opt_str(ir.underlay.as_deref());
+                w.u8(0); // No pose.
                 w.into_bytes()
             };
             let mut bytes = encode(&good);
@@ -3362,9 +3408,9 @@ mod tests {
         assert_eq!(encode(&back), first);
 
         // A version 18 writer stopped before the marker of the one handover, and
-        // so before the underlay's.
+        // so before the underlay's and the pose's.
         let mut old = encode(&with_handovers());
-        assert_eq!([old.pop(), old.pop()], [Some(0); 2]);
+        assert_eq!([old.pop(), old.pop(), old.pop()], [Some(0); 3]);
         old[4..8].copy_from_slice(&18u32.to_le_bytes());
         let PackageModel::Cubism(back) = Package::decode_model(&old).expect("v18 must still load") else {
             panic!("a Cubism package must decode as one")
@@ -3381,8 +3427,8 @@ mod tests {
         let mut ir = with_handovers();
         ir.handovers[0].handover.starts_in = Some("Idle".into());
         let mut bytes = encode(&ir);
-        let at = bytes.len() - 5;
-        assert_eq!(&bytes[at..], b"Idle\0");
+        let at = bytes.len() - 6;
+        assert_eq!(&bytes[at..], b"Idle\0\0");
         bytes[at..at + 4].copy_from_slice(b"Runs");
         refused(Package::decode_model(&bytes).map(|_| ()));
         ir.handovers[0].handover.starts_in = Some("Runs".into());
@@ -3406,18 +3452,79 @@ mod tests {
             let err = result.expect_err("no motion of that name").to_string();
             assert!(err.contains("underlay \"Runs\" names no motion"), "{err}");
         };
-        let at = bytes.len() - 4;
-        assert_eq!(&bytes[at..], b"Walk");
-        bytes[at..].copy_from_slice(b"Runs");
+        let at = bytes.len() - 5;
+        assert_eq!(&bytes[at..], b"Walk\0");
+        bytes[at..at + 4].copy_from_slice(b"Runs");
         refused(Package::decode_model(&bytes).map(|_| ()));
         ir.underlay = Some("Runs".into());
         refused(Package::from_cubism(ir, "test", "x").encode_model().map(|_| ()));
 
         // A version 19 writer stopped before the marker.
         let mut old = encode(&with_motions());
-        assert_eq!(old.pop(), Some(0));
+        assert_eq!([old.pop(), old.pop()], [Some(0); 2]);
         old[4..8].copy_from_slice(&19u32.to_le_bytes());
         assert_eq!(decoded(&old), with_motions());
+    }
+
+    // ---- Version 25: the pose ----
+
+    /// `model()` with three parts and a pose in which every value differs.
+    fn posed() -> CubismIr {
+        let mut ir = model();
+        ir.part_ids.extend(["Part02".into(), "Part03".into()]);
+        let part = |part, links: &[u32]| PosePart { part, links: links.to_vec() };
+        ir.part_pose = Some(PartPose { fade: 0.25, groups: vec![vec![part(1, &[2]), part(0, &[])], Vec::new()] });
+        ir
+    }
+
+    #[test]
+    fn a_pose_round_trips_and_a_version_24_model_reads_without_one() {
+        let bytes = encode(&posed());
+        let decoded = |bytes: &[u8]| match Package::decode_model(bytes).expect("should decode") {
+            PackageModel::Cubism(back) => back,
+            _ => panic!("a Cubism package must decode as one"),
+        };
+        assert_eq!(decoded(&bytes), posed());
+        assert_eq!(encode(&decoded(&bytes)), bytes);
+
+        // A version 24 writer stopped before the marker.
+        let mut ir = posed();
+        ir.part_pose = None;
+        let mut old = encode(&ir);
+        assert_eq!(old.pop(), Some(0));
+        old[4..8].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(decoded(&old), ir);
+
+        for cut in 1..=bytes.len() - old.len() {
+            assert!(Package::decode_model(&bytes[..bytes.len() - cut]).is_err(), "{cut} bytes short");
+        }
+    }
+
+    #[test]
+    fn a_bad_pose_is_refused_by_the_writer_and_the_reader_alike() {
+        type Damage = fn(&mut PartPose);
+        let cases: [(&str, Damage); 4] = [
+            ("a pose names part 3, but the model has 3", |p| p.groups[0][1].part = 3),
+            ("a pose names part 9", |p| p.groups[0][0].links[0] = 9),
+            ("a pose fade is -1", |p| p.fade = -1.0),
+            ("a pose fade is NaN", |p| p.fade = f32::NAN),
+        ];
+        for (what, damage) in cases {
+            let mut ir = posed();
+            damage(ir.part_pose.as_mut().expect("a pose"));
+            let err = Package::from_cubism(ir.clone(), "test", "x").encode_model().expect_err("the writer must refuse");
+            assert!(err.to_string().contains(what), "{what}: {err}");
+            // The same damage, written without the writer's checks.
+            let pose = ir.part_pose.take().expect("a pose");
+            let mut bytes = encode(&ir);
+            assert_eq!(bytes.pop(), Some(0));
+            let mut w = Writer::new();
+            write_part_pose(&mut w, &pose);
+            bytes.push(1);
+            bytes.extend(w.into_bytes());
+            let err = Package::decode_model(&bytes).expect_err("the reader must refuse");
+            assert!(err.to_string().contains(what), "{what}: {err}");
+        }
     }
 
     // ---- Version 17: split warp cells ----
@@ -3431,8 +3538,9 @@ mod tests {
             panic!("a Cubism package must decode as one")
         };
         assert_eq!(ir, with_blend_shapes());
-        // The current writer adds only one flag per warp, one marker per handover and the underlay's.
-        let flags = vec![0; ir.warp_deformers.len() + ir.handovers.len() + 1];
+        // The current writer adds only one flag per warp, one marker per handover, the
+        // underlay's and the pose's.
+        let flags = vec![0; ir.warp_deformers.len() + ir.handovers.len() + 2];
         assert!(flags.len() > 1);
         assert_eq!(&encode(&ir)[8..], [&bytes[8..], &flags[..]].concat());
         let mut relabelled = bytes.to_vec();
@@ -3450,9 +3558,10 @@ mod tests {
         };
         assert_eq!(back, ir);
         assert_eq!(encode(&back), first);
-        // The model has one warp, so its flag is the last byte but the underlay's marker.
+        // The model has one warp, so its flag is the last byte but the underlay's and
+        // the pose's markers.
         let mut odd = first;
-        let at = odd.len() - 2;
+        let at = odd.len() - 3;
         odd[at] = 7;
         let err = Package::decode_model(&odd).expect_err("a flag of 7");
         assert!(err.to_string().contains("warp split flag is 7"), "{err}");

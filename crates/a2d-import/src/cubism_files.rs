@@ -1,7 +1,7 @@
 //! `cubism_files`: a loose Cubism folder, as the editor exports it.
 //!
-//! A `.model3.json` names the `.moc3`, the texture pages, the motions and the
-//! physics rig. Only what it names is read, and every path in it is untrusted:
+//! A `.model3.json` names the `.moc3`, the texture pages, the motions, the
+//! physics rig and the pose. Only what it names is read, and every path in it is untrusted:
 //! it must stay inside the folder of the `.model3.json`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use a2d_core::ir::cubism::{
     CubismIr, CurveKey, HitArea, HitPrecision, LookAxis, LookBlend, LookParameter, LookRig, Motion, MotionCurve,
-    MotionHandover, Parameter, Physics,
+    MotionHandover, Parameter, PartPose, Physics,
 };
 use a2d_core::{Aabb, AnimatedModel, DecodeError, Degradation, Handover, LoadReport, Vec2};
 use a2d_cubism::model3::{Model3, MotionRef};
-use a2d_cubism::{CubismEval, GenericCubismModel, Pose};
+use a2d_cubism::{start_values, CubismEval, GenericCubismModel, Pose};
 use a2d_pack::manifest::TextureEntry;
 use a2d_pack::package::TextureFile;
 use a2d_pack::Package;
@@ -284,6 +284,8 @@ pub fn import_cubism_files(path: &Path, report: &mut LoadReport) -> Result<Cubis
     let moc = inside(dir, &listed.moc).map_err(moc_refused)?;
     let bytes = std::fs::read(&moc).map_err(|e| DecodeError::io(moc.display().to_string(), e))?;
     let (mut model, source_format) = decode_moc(&bytes, report)?;
+    // Before anything poses the model, so that a pose's hidden parts do not count.
+    model.part_pose = listed.pose.as_deref().and_then(|file| part_pose(dir, file, &model.part_ids, report));
 
     model.hit_areas = hit_areas(&listed, &model.drawable_ids, report);
     let (eye_blink, missing): (Vec<String>, Vec<String>) =
@@ -440,7 +442,7 @@ fn standard_look(model: &CubismIr, report: &mut LoadReport) -> Option<LookRig> {
     if driven.is_empty() {
         return None;
     }
-    let rest: Vec<f32> = model.parameters.iter().map(|p| p.default).collect();
+    let rest = start_values(model);
     let pose = model.pose(&rest);
     let middle_of_moved = |index: usize| {
         let posed = |value: f32| {
@@ -932,6 +934,20 @@ fn physics(dir: &Path, file: &str, report: &mut LoadReport) -> Option<Physics> {
     })
 }
 
+fn part_pose(dir: &Path, file: &str, part_ids: &[String], report: &mut LoadReport) -> Option<PartPose> {
+    let text = match inside(dir, file).and_then(|path| read_text(&path)) {
+        Ok(text) => text,
+        Err(why) => {
+            not_read(report, "pose file", file, &why);
+            return None;
+        }
+    };
+    a2d_cubism::pose3::parse(&text, part_ids, report).unwrap_or_else(|e| {
+        report.note(format!("pose file {file:?} was not recovered: {e}"));
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,6 +1066,40 @@ mod tests {
         // The model3 itself means the same as its folder.
         let named = import_cubism_files(&folder.0.join("hero.model3.json"), &mut LoadReport::new()).expect("file");
         assert_eq!(named.package.manifest, package.manifest);
+    }
+
+    #[test]
+    fn the_pose_file_is_read_and_a_bad_missing_or_outside_one_is_reported() {
+        let folder = Folder::complete("pose");
+        // Both meshes in `Part01`.
+        folder.write("m.moc3", Builder::new().drawables(2).drawable_parts(&[0, 0]).build());
+        folder.write("hero.model3.json", MODEL3.replace("\"Physics\"", "\"Pose\":\"p.pose3.json\",\"Physics\""));
+        folder.write("p.pose3.json", r#"{"FadeInTime":0.25,"Groups":[[{"Id":"Part02"}]]}"#);
+        let (found, report) = folder.import();
+        let pose = found.package.model.as_cubism().expect("cubism").part_pose.clone().expect("a pose");
+        assert_eq!((pose.fade, pose.groups.len(), pose.groups[0][0].part), (0.25, 1, 1), "{report}");
+
+        // The pose is in place before the import looks at the model: with the meshes'
+        // part hidden, the look-at rig finds nothing that moves.
+        assert!(found.package.model.as_cubism().expect("cubism").look.is_some());
+        folder.write("p.pose3.json", r#"{"Groups":[[{"Id":"Part02"},{"Id":"Part01"}]]}"#);
+        let (found, report) = folder.import();
+        assert!(found.package.model.as_cubism().expect("cubism").look.is_none(), "{report}");
+
+        let without = |report: String, why: &str, found: CubismFiles| {
+            assert!(report.contains(why), "{why}: {report}");
+            assert!(found.package.model.as_cubism().expect("cubism").part_pose.is_none());
+            assert_eq!(found.package.textures.len(), 2, "the rest loads");
+        };
+        folder.write("p.pose3.json", "{");
+        let (found, report) = folder.import();
+        without(report, "pose file \"p.pose3.json\" was not recovered", found);
+        folder.remove("p.pose3.json");
+        let (found, report) = folder.import();
+        without(report, "missing pose file: p.pose3.json", found);
+        folder.write("hero.model3.json", MODEL3.replace("\"Physics\"", "\"Pose\":\"../p.pose3.json\",\"Physics\""));
+        let (found, report) = folder.import();
+        without(report, "refused: not a plain path", found);
     }
 
     #[test]
@@ -1292,6 +1342,14 @@ mod tests {
         // The default pose counts, also at an end of the range.
         ir.parameters[4].default = 1.0;
         assert_eq!(center(&ir), Some((43.0, -4.0, 0.0)));
+
+        // Eyes in a part that the pose starts without are passed over too.
+        let mut posed = ir.clone();
+        posed.part_ids = vec!["shown".into(), "hidden".into()];
+        posed.drawables[4].part = Some(1);
+        let entry = |part| a2d_core::ir::cubism::PosePart { part, links: Vec::new() };
+        posed.part_pose = Some(PartPose { fade: 0.5, groups: vec![vec![entry(0), entry(1)]] });
+        assert_eq!(center(&posed), Some((22.0, -4.0, 0.0)));
 
         // Eyes that are hidden, that move nothing or that cannot be posed are passed over.
         ir.drawable_keyform_opacities = (0..21).map(|k| if k / 3 == 4 { 0.0 } else { 1.0 }).collect();

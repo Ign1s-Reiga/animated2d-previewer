@@ -82,6 +82,31 @@ fn a_cubism_package_without_motions_keeps_one_rest_pose_frame() {
 }
 
 #[test]
+fn the_rest_pose_shows_one_part_of_a_pose_group() {
+    use a2d_core::ir::cubism::{PartPose, PosePart};
+    for (posed, meshes) in [(true, "Meshes:    1\n"), (false, "Meshes:    2\n")] {
+        let mut package = cubism_package(false);
+        let a2d_pack::PackageModel::Cubism(ir) = &mut package.model else { panic!("a Cubism package") };
+        // The same triangle twice, once in each part.
+        ir.part_ids = vec!["A".into(), "B".into()];
+        let mut second = ir.drawables[0].clone();
+        (second.id, second.part, second.keyform_begin) = ("ArtMesh2".into(), Some(1), 2);
+        ir.drawables[0].part = Some(0);
+        ir.drawables.push(second);
+        ir.drawable_ids.push("ArtMesh2".into());
+        ir.keyforms.positions.extend_from_within(..);
+        ir.keyforms.drawable_offsets.extend([12, 18]);
+        ir.drawable_keyform_opacities.extend([1.0; 2]);
+        ir.drawable_keyform_draw_orders.extend([500.0; 2]);
+        ir.draw_order.push(1);
+        let entry = |part| PosePart { part, links: Vec::new() };
+        ir.part_pose = posed.then(|| PartPose { fade: 0.5, groups: vec![vec![entry(0), entry(1)]] });
+        let Some((_dir, text)) = export_package(package, "pose") else { return };
+        assert!(text.contains(meshes), "posed: {posed}\n{text}");
+    }
+}
+
+#[test]
 fn a_loose_folder_renders_like_its_package_and_takes_the_importer_named() {
     if !has_gpu() {
         return;

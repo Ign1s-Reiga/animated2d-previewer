@@ -146,6 +146,14 @@ fn physics_summary(physics: Option<&a2d_core::ir::cubism::Physics>) -> String {
     }
 }
 
+/// One line on a model's pose, shared by `inspect` and `validate`.
+fn pose_summary(pose: Option<&a2d_core::ir::cubism::PartPose>) -> String {
+    match pose {
+        None => "none".to_string(),
+        Some(p) => format!("{} groups, {} s fade", p.groups.len(), p.fade),
+    }
+}
+
 /// `animated2d inspect <input>`
 pub fn inspect(out: &mut dyn std::io::Write, input: &Path, game: Option<&str>) -> Result<(), CliError> {
     writeln!(out, "Input:    {}", input.display())?;
@@ -294,6 +302,7 @@ fn inspect_cubism_files(out: &mut dyn std::io::Write, input: &Path) -> Result<()
     }
 
     writeln!(out, "\n  physics:     {}", physics_summary(ir.physics.as_ref()))?;
+    writeln!(out, "  pose:        {}", pose_summary(ir.part_pose.as_ref()))?;
     print_hit_areas(out, &ir.hit_areas, &ir.drawable_ids)?;
     print_report(out, &report)?;
     Ok(())
@@ -371,6 +380,7 @@ pub fn validate(out: &mut dyn std::io::Write, package_dir: &Path) -> Result<bool
     writeln!(out, "  textures:      {}/{}", package.textures.len(), package.manifest.textures.len())?;
     if let Some(ir) = package.model.as_cubism() {
         writeln!(out, "  physics:       {}", physics_summary(ir.physics.as_ref()))?;
+        writeln!(out, "  pose:          {}", pose_summary(ir.part_pose.as_ref()))?;
         print_handovers(out, ir)?;
         print_look(out, ir.look.as_ref())?;
         print_hit_areas(out, &ir.hit_areas, &ir.drawable_ids)?;
@@ -709,7 +719,7 @@ fn render_cubism_pose(
     frames_dir: &Path,
     report: &LoadReport,
 ) -> Result<(), CliError> {
-    let pose = model.pose(&[]);
+    let pose = model.pose(&a2d_cubism::start_values(model));
     writeln!(out, "Model:     {} drawables, {} parameters", model.drawables.len(), model.parameters.len())?;
     if !pose.is_stable() {
         writeln!(out, "  note: {} drawable(s) could not be posed", pose.unstable.len())?;
@@ -1526,6 +1536,14 @@ mod tests {
             "  hit areas:   drawable 1 (bounding box)
 "
         );
+    }
+
+    #[test]
+    fn the_pose_summary_counts_or_says_none() {
+        use a2d_core::ir::cubism::PartPose;
+        assert_eq!(pose_summary(None), "none");
+        let pose = PartPose { fade: 0.25, groups: vec![Vec::new(), Vec::new()] };
+        assert_eq!(pose_summary(Some(&pose)), "2 groups, 0.25 s fade");
     }
 
     #[test]

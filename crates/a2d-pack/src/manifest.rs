@@ -71,7 +71,10 @@ use serde::{Deserialize, Serialize};
 /// * 24 -- Spine `model.bin` holds the constraints each skin lists. An older
 ///   package reads with none and `skin_required` clear on every constraint, so
 ///   they act in every skin. Cubism is unchanged.
-pub const FORMAT_VERSION: u32 = 24;
+/// * 25 -- Cubism `model.bin` gains its pose; an older package shows what the
+///   part curves say, which `validate` notes where the import listed a pose
+///   file. Spine is unchanged.
+pub const FORMAT_VERSION: u32 = 25;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

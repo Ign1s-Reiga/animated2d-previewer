@@ -660,6 +660,7 @@ impl Moc3 {
                 underlay: None,
                 look: None,
                 hit_areas: Vec::new(),
+                part_pose: None,
             },
         };
         // Checked against the assembled model, so the package reader and this

@@ -792,7 +792,7 @@ reference, Editor manual); the Unity components bind a motion's curve directly
 to the part's opacity and fade it with the parameters' formula, matching fade
 data's ids against parameters and parts (SDK for Unity source). The Native SDK
 instead writes a parameter named after the part, which only a pose file turns
-into opacity; that route is not implemented.
+into opacity; that route is taken for the parts a pose names ("Poses" below).
 
 *Seen in a real file* (one model with 14 motions that carry part curves, loaded
 from `model3.json`): the curves hold only 0 and 1; several switched parts have
@@ -817,8 +817,42 @@ part curves.
 On the six bundled models examined, no clip binds a `CubismPart` property (zero
 part-opacity bindings in 30 clips), every `CubismPart` component in the prefabs
 stores opacity 1, and no pose part component exists. `real_part_opacity.rs` pins
-the first. **Pose** itself (fade timing, part groups, linked parts) is not
-read.
+the first.
+
+#### Poses
+
+A loose folder's `pose3.json` is read (package format 25); no pose is recovered
+from a Unity bundle. The rule, as implemented:
+
+1. each entry of `Groups` is a list of parts, each with optional `Link` parts;
+   `FadeInTime` missing or negative is 0.5 s, and 0 switches at once;
+2. each group shows its first part whose wanted value is above 0.001. A motion's
+   part curve on a part the pose names sets that value directly, without a
+   crossfade weight (scenery first, then the outgoing motion, then the current
+   one), and the value stays when no motion has such a curve;
+3. the shown part's opacity rises by `dt / fade` to `n`. Every other is capped
+   at `a = 1 - n`, or at `a = 1 - 0.15 / (1 - n)` where `(1 - a)(1 - n)` would
+   exceed 0.15, and never rises while hidden;
+4. linked parts then take their entry's opacity;
+5. to begin with the first part of each group is wanted and shown. A still pose
+   (`pose_at`) is chosen and settled without a fade;
+6. with nothing wanted in a group, the first group shows its first part at once
+   and every later group hides all of its parts (the framework falls back to the
+   first entry of the whole list).
+
+Parts no pose names keep the rule above. A part named twice is governed by its
+first group entry, else by its first link, and the rest is reported (our
+choice). An entry whose part the model lacks is left out and reported with its
+links, and the next one becomes the group's first. The native framework counts
+such a part as shown until a motion chooses another, so it shows none of that
+group at first. Hit areas ignore opacity here too.
+
+*Read in source* (native framework, understanding only, nothing copied; the
+Web and Java frameworks fall back the same way): 1 to 6, except that the scenery
+comes first (it is our own) and that a still pose is settled, which is our choice.
+The Unity components use a different algorithm. *Unverified*: any comparison with
+the official runtime, any real `pose3.json` in this player, and a linked part that
+is also a child of the shown one, whose opacity counts twice here.
 
 ### Section 87 is the group's object list, not a paint sequence
 

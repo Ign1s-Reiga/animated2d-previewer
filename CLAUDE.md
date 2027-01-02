@@ -42,7 +42,7 @@ has 189 bones, 86 slots and animations of sensible duration.
 The Cubism path is implemented end to end: `a2d-unity` (UnityFS container, serialized
 files, object inventory, MonoBehaviour bodies, `AnimationClip` decoding with CRC-32
 bindings), `a2d-import`'s `unity_cubism` (bundle → `.a2dpack`, motions recovered from
-`AnimationClip`s and fade motion data, and the physics rig recovered from the bundle) and `cubism_files` (a loose `.model3.json` folder → `.a2dpack`, with its `motion3.json` and `physics3.json` files), and `a2d-cubism` (MOC3 versions 1 to 5 decode, keyform binding
+`AnimationClip`s and fade motion data, and the physics rig recovered from the bundle) and `cubism_files` (a loose `.model3.json` folder → `.a2dpack`, with its `motion3.json`, `physics3.json` and `pose3.json` files), and `a2d-cubism` (MOC3 versions 1 to 5 decode, keyform binding
 and blending, warp and rotation deformers, glue, drawable, deformer and part opacity, draw-order
 groups, every texture page, motion
 playback, physics simulated during playback, and the look-at rig applied (at its rest target; it follows a pointer only when the host drives it) — checked
@@ -66,7 +66,7 @@ the areas its `model3.json` lists, or, when it lists none, infers them from draw
 Known gaps, all reported rather than silently ignored: Spine binaries from before 3.8, Spine JSON
 from before 3.5 in part (its weighted meshes and bounding boxes may be refused, its mesh deforms and flips
 ignored), Spine 4.3 and later;
-for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
+for Cubism, expressions (not applied; none of the target bundles carries any), pose files from Unity bundles (none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
 Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
 one layer (format 12); packages made before those formats must be imported again to get them. Both
@@ -140,6 +140,10 @@ that skin is on (package format 24; import again to get it). A model opens in it
 shows less than half as many parts as the fullest one; then in the fullest. This is our rule, stated by no file. In Spine 4.x a bone placed by one constraint keeps that place
 when a later constraint moves something above it (package format 22; import again to get it); 3.8 does not.
 Window dragging does not push physics.
+
+A loose folder's `pose3.json` is applied (package format 25; import again to get it): of each group one part shows,
+chosen by the motions' part curves and faded in over the file's own time, and linked parts follow it. The rule was read in
+the native framework's source and is not compared with the official runtime.
 
 The Cubism Core decision in §13.1 is settled (independent MOC3 parser), and §12's first task —
 the bundle inspector — is done (`animated2d inspect`).
@@ -322,8 +326,8 @@ Output = a generic source-format package, or a normalized `.a2dpack`.
   a `Live2D`-style resource path; extract MOC3 payload from `CubismMoc`/TextAsset-like data;
   extract `Texture2D`; find `AnimationClip`s originating from `*.motion3.json`; inspect fade
   motions; reconstruct model metadata.
-- **cubism_files** — a loose folder with a `.model3.json`, its `.moc3`, textures, `motion3.json` and
-  `physics3.json` files. Only the files the `.model3.json` names are read, and each must stay inside the folder.
+- **cubism_files** — a loose folder with a `.model3.json`, its `.moc3`, textures, `motion3.json`,
+  `physics3.json` and `pose3.json` files. Only the files the `.model3.json` names are read, and each must stay inside the folder.
 - **spine_bytes** — `*.skel.bytes`, `*.atlas.txt`, `*.png`. Pair skeleton/atlas/textures, normalize
   suffixes internally (`.skel.bytes` → `.skel`, `.atlas.txt` → `.atlas`), detect Spine version,
   hand off to the right decoder.
@@ -354,7 +358,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 24,
+  "formatVersion": 25,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",
