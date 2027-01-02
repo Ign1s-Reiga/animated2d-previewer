@@ -328,8 +328,11 @@ fn import_input(input: &Path, game: Option<&str>) -> Result<(Package, LoadReport
     let sets = games::discover(importer, input)?;
 
     if sets.len() > 1 {
-        // A package holds one character; ask for a narrower input instead.
-        return Err(DecodeError::Ambiguous { candidates: sets.iter().map(|s| s.name.clone()).collect() });
+        // A package holds one character; ask for a narrower input instead. File
+        // names, because a `.json` and a `.skel` of one character share a stem.
+        let file =
+            |s: &generic::SpineSourceSet| s.skeleton.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        return Err(DecodeError::Ambiguous { candidates: sets.iter().map(file).collect() });
     }
     games::import(importer, &sets[0])
 }

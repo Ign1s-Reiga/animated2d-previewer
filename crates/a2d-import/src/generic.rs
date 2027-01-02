@@ -60,13 +60,15 @@ pub struct SpineSourceSet {
 ///
 /// A named file means "this character, in this directory", and pairing then
 /// works from file names alone. Only the files sharing the named file's
-/// normalised stem are read (once each, and classified by content, so the named
-/// file must still be a skeleton, or have one of its stem beside it). Nothing
-/// else in the folder is opened, so there is no lone-atlas fallback: with no
-/// atlas of the skeleton's stem, the atlas is reported missing. Point at the
-/// directory for the fallback.
+/// normalised stem are read, and the atlases it is a variant of ([`is_variant`]);
+/// once each, and classified by content, so the named file must still be a
+/// skeleton, or have one of its stem beside it. A named skeleton is taken even
+/// where another of its stem sits beside it: the editor can export both a
+/// `.json` and a `.skel`. Nothing else in the folder is opened, so there is no
+/// lone-atlas fallback: with no atlas of a fitting name, the atlas is reported
+/// missing. Point at the directory for the fallback.
 pub fn discover(path: &Path) -> Result<Vec<SpineSourceSet>, DecodeError> {
-    let (dir, only_stem) = if path.is_dir() {
+    let (dir, named) = if path.is_dir() {
         (path.to_path_buf(), None)
     } else {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
@@ -74,16 +76,19 @@ pub fn discover(path: &Path) -> Result<Vec<SpineSourceSet>, DecodeError> {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| DecodeError::corrupt(format!("{} has no usable file name", path.display())))?;
-        (dir, Some(normalize_asset_stem(name)))
+        (dir, Some((name, normalize_asset_stem(name))))
     };
 
     let files = scan_dir(&dir)?;
-    // A named file pairs by stem alone, from file names: only the files whose
-    // normalised stem is the named file's are read, once each, so a lone image
-    // in a folder of tens of thousands of assets is answered at once and a
-    // neighbour of another name is never opened.
-    let candidates: Vec<&(PathBuf, String)> = match &only_stem {
-        Some(stem) => files.iter().filter(|(_, name)| normalize_asset_stem(name) == *stem).collect(),
+    // A named file pairs by stem alone, from file names, so a lone image in a
+    // folder of tens of thousands of assets is answered at once and a neighbour
+    // of an unrelated name is never opened.
+    let fits = |name: &str, stem: &str| {
+        let other = normalize_asset_stem(name);
+        other == stem || (is_variant(stem, &other) && name.to_ascii_lowercase().contains(".atlas"))
+    };
+    let candidates: Vec<&(PathBuf, String)> = match &named {
+        Some((_, stem)) => files.iter().filter(|(_, name)| fits(name, stem)).collect(),
         None => files.iter().collect(),
     };
 
@@ -103,8 +108,12 @@ pub fn discover(path: &Path) -> Result<Vec<SpineSourceSet>, DecodeError> {
         }
     }
 
-    if let Some(stem) = &only_stem {
+    if let Some((name, stem)) = &named {
         skeletons.retain(|(s, _, _)| s == stem);
+        let is_named = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name));
+        if skeletons.iter().any(|(_, p, _)| is_named(p)) {
+            skeletons.retain(|(_, p, _)| is_named(p));
+        }
         if skeletons.is_empty() {
             return Err(DecodeError::MissingSkeleton(format!(
                 "{} is not a Spine skeleton and no skeleton named {stem:?} sits beside it",
@@ -129,14 +138,22 @@ pub fn discover(path: &Path) -> Result<Vec<SpineSourceSet>, DecodeError> {
     Ok(out)
 }
 
+/// True when `stem` is `base` with a suffix after a hyphen, as in `hero-pro`.
+/// The editor's own examples export several skeletons so, over one `hero.atlas`.
+fn is_variant(stem: &str, base: &str) -> bool {
+    stem.strip_prefix(base).is_some_and(|rest| rest.starts_with('-'))
+}
+
 /// Chooses the atlas for a skeleton.
 ///
-/// An exact stem match wins. Failing that, a directory holding exactly one
-/// atlas is unambiguous enough to use. Two or more candidates is an error, not
-/// a coin flip (spec §15).
+/// An exact stem match wins, then the longest stem the skeleton's is a variant
+/// of ([`is_variant`]). Failing that, a directory holding exactly one atlas is
+/// unambiguous enough to use. Two or more candidates is an error, not a coin
+/// flip (spec §15).
 pub(crate) fn pair_atlas<T: Clone>(stem: &str, atlases: &BTreeMap<String, T>) -> Result<Option<T>, DecodeError> {
-    if let Some(exact) = atlases.get(stem) {
-        return Ok(Some(exact.clone()));
+    let base = || atlases.iter().filter(|(k, _)| is_variant(stem, k)).max_by_key(|(k, _)| k.len()).map(|(_, v)| v);
+    if let Some(found) = atlases.get(stem).or_else(base) {
+        return Ok(Some(found.clone()));
     }
     match atlases.len() {
         0 => Ok(None),
@@ -245,6 +262,10 @@ pub fn decode_ir(set: &SpineSourceSet, report: &mut LoadReport) -> Result<SpineI
             a2d_core::ir::atlas::Atlas::default()
         }
         Some(path) => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            if normalize_asset_stem(&file) != set.name {
+                report.info(format!("no atlas is named {:?}; using {file:?}", set.name));
+            }
             let text = std::fs::read_to_string(path).map_err(|e| DecodeError::io(path.display().to_string(), e))?;
             let (mut atlas, atlas_report) = a2d_spine::parse_atlas(&text)?;
             report.absorb(atlas_report);
@@ -391,6 +412,15 @@ mod tests {
     }
 
     #[test]
+    fn a_variant_takes_the_atlas_of_the_longest_stem_it_builds_on() {
+        let all = atlases(&["hero", "hero-run", "heron"]);
+        for (stem, atlas) in [("hero-pro", "hero"), ("hero-run-pro", "hero-run"), ("hero-run", "hero-run")] {
+            assert_eq!(pair_atlas(stem, &all).unwrap(), Some(PathBuf::from(format!("{atlas}.atlas"))), "{stem}");
+        }
+        assert!(pair_atlas("heroes", &all).is_err(), "a longer word is another name");
+    }
+
+    #[test]
     fn a_lone_atlas_is_used_even_without_a_stem_match() {
         let found = pair_atlas("skeleton", &atlases(&["hero"])).unwrap();
         assert_eq!(found, Some(PathBuf::from("hero.atlas")));
@@ -471,6 +501,35 @@ mod tests {
             assert_eq!(sets.len(), 1);
             assert_eq!(sets[0].name, "hero");
             assert!(sets[0].atlas.as_ref().is_some_and(|a| a.ends_with("hero.atlas")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The layout of the editor's own examples.
+        #[test]
+        fn a_named_skeleton_is_taken_from_an_export_of_several() {
+            let dir = dir("export");
+            for skeleton in ["hero-ess.json", "hero-ess.skel", "hero-pro.json", "hero-pro.skel"] {
+                std::fs::write(dir.join(skeleton), SKELETON_JSON).expect("skeleton");
+            }
+            for atlas in ["hero.atlas", "hero-run.atlas"] {
+                std::fs::write(dir.join(atlas), atlas_text("hero.png")).expect("atlas");
+            }
+            for name in ["hero-pro.json", "hero-pro.skel", "hero-ess.skel"] {
+                let sets = discover(&dir.join(name)).expect("discover");
+                assert_eq!(sets.len(), 1, "{name}");
+                assert!(sets[0].skeleton.ends_with(name), "{name}: {:?}", sets[0].skeleton);
+                assert!(
+                    sets[0].atlas.as_ref().is_some_and(|a| a.ends_with("hero.atlas")),
+                    "{name}: {:?}",
+                    sets[0].atlas
+                );
+                let mut report = LoadReport::new();
+                decode_ir(&sets[0], &mut report).expect("decode");
+                assert!(report.to_string().contains("; using \"hero.atlas\""), "{name}: {report}");
+            }
+            // The image does not say which of its two skeletons is meant.
+            std::fs::write(dir.join("hero-pro.png"), b"\x89PNG\r\n\x1a\nxxxx").expect("png");
+            assert_eq!(discover(&dir.join("hero-pro.png")).expect("discover").len(), 2);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
