@@ -1,6 +1,7 @@
 //! Skeleton structure: metadata, bones, slots, skins.
 
 use crate::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
+use crate::ir::spine::ConstraintKind;
 use crate::math::{Rgb, Rgba, Vec2};
 use crate::render::BlendMode;
 
@@ -181,11 +182,14 @@ pub struct Skin {
     pub entries: Vec<SkinEntry>,
     /// Bones this skin needs updated, for `skin_required` bones.
     pub bones: Vec<BoneId>,
+    /// The constraints this skin switches on, for `skin_required` ones: kind
+    /// and index into that kind's arena.
+    pub constraints: Vec<(ConstraintKind, u16)>,
 }
 
 impl Skin {
     pub fn new(name: impl Into<String>) -> Self {
-        Skin { name: name.into(), entries: Vec::new(), bones: Vec::new() }
+        Skin { name: name.into(), entries: Vec::new(), bones: Vec::new(), constraints: Vec::new() }
     }
 
     /// Restores the sorted-by-`(slot, name)` invariant. Call once after parsing.

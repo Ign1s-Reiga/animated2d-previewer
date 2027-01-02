@@ -241,7 +241,7 @@ impl AnimatedModel for GenericSpineModel {
     /// through the active skin (falling back to the default skin). So a slot
     /// counts when its setup attachment, or a name some animation's attachment
     /// timeline switches it to, resolves in the active skin to a bounding box
-    /// and the slot's bone exists. Boxes only in an inactive skin, or on a slot
+    /// and the slot's bone is active. Boxes only in an inactive skin, or on a slot
     /// that nothing ever shows, do not count. It is evaluated on demand, so it
     /// follows `set_expression`.
     ///
@@ -254,7 +254,7 @@ impl AnimatedModel for GenericSpineModel {
             ir.resolve_attachment(skin, slot, name)
                 .and_then(|id| ir.attachment(id))
                 .is_some_and(|a| matches!(a.kind, AttachmentKind::BoundingBox(_)))
-                && ir.slot(slot).is_some_and(|s| ir.bone(s.bone).is_some())
+                && ir.slot(slot).is_some_and(|s| self.pose.bone_active(s.bone))
         };
         let setup = ir.slots.iter().enumerate().any(|(i, s)| {
             SlotId::from_index(i).zip(s.setup_attachment.as_deref()).is_some_and(|(slot, name)| is_box(slot, name))
@@ -506,6 +506,60 @@ mod tests {
         m.set_expression("blue").unwrap();
         assert!(m.has_hit_areas());
         assert_eq!(m.hit_test(0.0, 0.0), Some(HitAreaId("hit".into())));
+    }
+
+    /// The image and box of `model` on an arm that only the "blue" skin
+    /// switches on, by listing the hand two bones below it, and a second image
+    /// that always shows.
+    fn skin_bone_model() -> GenericSpineModel {
+        let mut ir = (*model().ir).clone();
+        let skin_bone = |name: &str, parent: u16| Bone { skin_required: true, ..Bone::new(name, Some(BoneId(parent))) };
+        ir.bones[1] = skin_bone("arm", 0);
+        ir.bones[1].setup.position = Vec2::new(100.0, 0.0);
+        ir.bones.push(Bone::new("elbow", Some(BoneId(1))));
+        ir.bones.push(skin_bone("hand", 2));
+        ir.bones.push(skin_bone("finger", 3));
+        ir.slots[1].bone = BoneId(1);
+        ir.slots.push(Slot { setup_attachment: Some("body".into()), ..Slot::new("torso", BoneId(0)) });
+        ir.skins[0].entries.push(SkinEntry { slot: SlotId(2), name: "body".into(), attachment: AttachmentId(0) });
+        // A handle past the end is passed over.
+        ir.skins[1].bones = vec![BoneId(99), BoneId(3), BoneId(3)];
+        ir.rebuild_derived();
+        GenericSpineModel::load(Arc::new(ir), "Skins")
+    }
+
+    #[test]
+    fn a_skin_bone_and_those_above_it_show_only_in_a_skin_that_lists_it() {
+        let mut m = skin_bone_model();
+        for (skin, on) in [("default", false), ("blue", true), ("default", false), ("blue", true)] {
+            m.set_expression(skin).unwrap();
+            m.update(Duration::ZERO).unwrap();
+            let mut list = RenderList::new();
+            m.emit(&mut list);
+            assert_eq!(list.meshes().len(), if on { 2 } else { 1 }, "{skin}");
+            assert_eq!(m.hit_test(100.0, 0.0), on.then(|| HitAreaId("hit".into())), "{skin}");
+            assert_eq!(m.has_hit_areas(), on, "{skin}");
+            assert_close2(m.bounds().size(), Vec2::new(if on { 120.0 } else { 20.0 }, 40.0));
+            let active = [0, 1, 2, 3, 4].map(|b| m.pose().bone_active(BoneId(b)));
+            assert_eq!(active, [true, on, true, on, false], "{skin}");
+        }
+    }
+
+    #[test]
+    fn a_skin_change_during_a_crossfade_keeps_the_new_activity() {
+        let mut m = skin_bone_model();
+        let mix = PlayOptions { mix_duration: Duration::from_secs(1), ..PlayOptions::looping() };
+        m.play_animation("idle", PlayOptions::looping()).unwrap();
+        m.update(Duration::from_millis(100)).unwrap();
+        m.play_animation("wave", mix.clone()).unwrap();
+        m.update(Duration::from_millis(100)).unwrap();
+        // The second switch fades out of the pose held from before the change.
+        m.set_expression("blue").unwrap();
+        m.play_animation("idle", mix).unwrap();
+        m.update(Duration::from_millis(100)).unwrap();
+        let mut list = RenderList::new();
+        m.emit(&mut list);
+        assert_eq!(list.meshes().len(), 2);
     }
 
     #[test]

@@ -68,7 +68,10 @@ use serde::{Deserialize, Serialize};
 /// * 23 -- Spine `model.bin` holds the atlas region of every frame of a sequence,
 ///   and sequence timelines. An older package reads with neither, so it lacks the
 ///   images that exist only as numbered frames. Cubism is unchanged.
-pub const FORMAT_VERSION: u32 = 23;
+/// * 24 -- Spine `model.bin` holds the constraints each skin lists. An older
+///   package reads with none and `skin_required` clear on every constraint, so
+///   they act in every skin. Cubism is unchanged.
+pub const FORMAT_VERSION: u32 = 24;
 
 /// Which runtime family loads this package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

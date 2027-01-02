@@ -326,10 +326,19 @@ impl Package {
                 && matches!(self.model, PackageModel::Cubism(_))
                 && w.contains("is newer than any layout checked against a real model")
         };
+        // Such a package recorded that a skin's constraint lists were not
+        // applied, and did not store them. Frozen wording from old manifests.
+        let lost_skin_constraints = |w: &str| {
+            self.manifest.format_version < 24
+                && matches!(self.model, PackageModel::Spine(_))
+                && w.contains("skin-scoped ")
+        };
         let mut report = LoadReport::new();
         for warning in &self.manifest.import_warnings {
             // The notes below say it better than the recorded warning.
-            if !derived.contains(warning) && !lost_groups(warning) && !lost_rate(warning) && !lost_blend(warning) {
+            let replaced =
+                lost_groups(warning) || lost_rate(warning) || lost_blend(warning) || lost_skin_constraints(warning);
+            if !derived.contains(warning) && !replaced {
                 report.note(format!("recorded at import: {warning}"));
             }
         }
@@ -355,6 +364,12 @@ impl Package {
             report.note(
                 "this package predates stored blend shapes and keyform colours (format 16): if the source has \
                  blend shapes or keyform colours they are not included; import it again to get them",
+            );
+        }
+        if self.manifest.import_warnings.iter().any(|w| lost_skin_constraints(w)) {
+            report.note(
+                "this package predates stored skin constraints (format 24): constraints of one skin act in every \
+                 skin; re-import the source to include them",
             );
         }
         // Likewise part opacity. Such a package either recorded that its curves
@@ -932,6 +947,35 @@ mod tests {
         ir
     }
 
+    /// `rich_ir_23` with what format 24 added.
+    fn rich_ir_24() -> SpineIr {
+        use ConstraintKind::{Ik, Path, Physics, Transform};
+        let mut ir = rich_ir_23();
+        ir.skins[1].constraints = vec![(Ik, 1), (Transform, 0), (Path, 0), (Physics, 2)];
+        ir
+    }
+
+    /// What a package from before format 24 reads as.
+    fn before_24(mut ir: SpineIr) -> SpineIr {
+        ir.ik_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir.transform_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir.path_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir.physics_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir
+    }
+
+    /// Takes out the empty constraint list of both skins of `rich_ir`, which
+    /// format 24 added.
+    fn without_skin_lists(mut bytes: Vec<u8>) -> Vec<u8> {
+        // How each skin ends: its last entry's attachment, then its bones.
+        for (attachment, bones) in [(1u32, &[0u8, 0, 0, 0][..]), (5, &[1, 0, 0, 0, 1, 0])] {
+            let end: Vec<u8> = attachment.to_le_bytes().iter().chain(bones).chain(&[0; 4]).copied().collect();
+            let at = bytes.windows(end.len()).position(|w| w == end).expect("the skin");
+            bytes.drain(at + end.len() - 4..at + end.len());
+        }
+        bytes
+    }
+
     /// Takes out the empty frame list of the one sequence of `rich_ir`, which
     /// format 23 added.
     fn without_frame_list(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -942,12 +986,44 @@ mod tests {
     }
 
     #[test]
+    fn a_version_23_spine_model_lets_every_constraint_act_in_every_skin() {
+        let mut ir = rich_ir_23();
+        ir.ik_constraints[0].skin_required = true;
+        ir.transform_constraints[0].skin_required = true;
+        ir.path_constraints[0].skin_required = true;
+        ir.physics_constraints[0].skin_required = true;
+        let mut bytes = without_skin_lists(Package::from_spine(ir.clone(), "Hero").encode_model().unwrap());
+        bytes[4..8].copy_from_slice(&23u32.to_le_bytes());
+        let decoded = Package::decode_model(&bytes).unwrap();
+        assert_eq!(decoded.as_spine().unwrap(), &before_24(ir));
+    }
+
+    #[test]
+    fn a_skin_naming_something_missing_is_rejected_on_load() {
+        use ConstraintKind::{Ik, Path, Physics, Transform};
+        for (kind, index) in [(Ik, 2), (Transform, 1), (Path, 1), (Physics, 3)] {
+            let mut ir = rich_ir_24();
+            ir.skins[1].constraints = vec![(kind, index)];
+            let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
+            let err = Package::decode_model(&bytes).unwrap_err().to_string();
+            let expected = format!("{} constraint {index} which does not exist", kind.as_str());
+            assert!(err.contains(&expected), "{err}");
+        }
+        let mut ir = rich_ir_24();
+        ir.skins[1].bones = vec![BoneId(2)];
+        let bytes = Package::from_spine(ir, "Hero").encode_model().unwrap();
+        let err = Package::decode_model(&bytes).unwrap_err().to_string();
+        assert!(err.contains("lists bone 2 which does not exist"), "{err}");
+    }
+
+    #[test]
     fn a_version_22_spine_model_has_sequences_without_frames() {
         let ir = rich_ir_22();
-        let mut bytes = without_frame_list(Package::from_spine(ir.clone(), "Hero").encode_model().unwrap());
+        let bytes = Package::from_spine(ir.clone(), "Hero").encode_model().unwrap();
+        let mut bytes = without_frame_list(without_skin_lists(bytes));
         bytes[4..8].copy_from_slice(&22u32.to_le_bytes());
         let decoded = Package::decode_model(&bytes).unwrap();
-        assert_eq!(decoded.as_spine().unwrap(), &ir);
+        assert_eq!(decoded.as_spine().unwrap(), &before_24(ir));
     }
 
     #[test]
@@ -966,18 +1042,19 @@ mod tests {
             }
         }
         let decoded = Package::decode_model(bytes).unwrap();
-        assert_eq!(decoded.as_spine().unwrap(), &expected);
+        assert_eq!(decoded.as_spine().unwrap(), &before_24(expected));
     }
 
     #[test]
     fn a_version_21_spine_model_does_not_keep_constrained_bones() {
         // Format 22 put one flag behind everything else.
         let ir = rich_ir_22();
-        let mut bytes = without_frame_list(Package::from_spine(ir.clone(), "Hero").encode_model().unwrap());
+        let bytes = Package::from_spine(ir.clone(), "Hero").encode_model().unwrap();
+        let mut bytes = without_frame_list(without_skin_lists(bytes));
         assert_eq!(bytes.pop(), Some(1));
         bytes[4..8].copy_from_slice(&21u32.to_le_bytes());
         let decoded = Package::decode_model(&bytes).unwrap();
-        assert_eq!(decoded.as_spine().unwrap(), &SpineIr { keeps_constrained: false, ..ir });
+        assert_eq!(decoded.as_spine().unwrap(), &before_24(SpineIr { keeps_constrained: false, ..ir }));
     }
 
     #[test]
@@ -1025,7 +1102,7 @@ mod tests {
     #[test]
     fn a_rich_skeleton_round_trips_through_model_bin() {
         for keeps_constrained in [true, false] {
-            let ir = SpineIr { keeps_constrained, ..rich_ir_23() };
+            let ir = SpineIr { keeps_constrained, ..rich_ir_24() };
             let package = Package::from_spine(ir.clone(), "Hero");
             let bytes = package.encode_model().unwrap();
             let decoded = Package::decode_model(&bytes).unwrap();
@@ -1043,7 +1120,7 @@ mod tests {
     #[test]
     fn re_encoding_a_decoded_model_reproduces_the_same_bytes() {
         // This is the property golden tests rely on.
-        let first = Package::from_spine(rich_ir_23(), "Hero").encode_model().unwrap();
+        let first = Package::from_spine(rich_ir_24(), "Hero").encode_model().unwrap();
         let decoded = Package::decode_model(&first).unwrap();
         let PackageModel::Spine(ir) = decoded else { panic!("a Spine package must decode as one") };
         let second = Package::from_spine(ir, "Hero").encode_model().unwrap();
@@ -1064,14 +1141,14 @@ mod tests {
         let bytes = include_bytes!("../tests/fixtures/spine_v1.model.bin");
         assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 1);
         let decoded = Package::decode_model(bytes).unwrap();
-        assert_eq!(decoded.as_spine().unwrap(), &rich_ir());
+        assert_eq!(decoded.as_spine().unwrap(), &before_24(rich_ir()));
     }
 
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 23);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 23);
+        assert_eq!(FORMAT_VERSION, 24);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 24);
     }
 
     #[test]
@@ -1367,8 +1444,24 @@ mod tests {
     }
 
     #[test]
+    fn an_older_package_with_skin_constraints_is_told_to_re_import() {
+        let old = "skin-scoped ik constraint \"a\" unsupported";
+        let notes = |format_version: u32| {
+            let mut package = healthy_package();
+            package.manifest.format_version = format_version;
+            package.manifest.import_warnings = vec![old.to_string()];
+            package.validate().to_string()
+        };
+        let text = notes(23);
+        assert!(text.contains("predates stored skin constraints (format 24)"), "{text}");
+        assert!(!text.contains(old), "the note replaces the recorded warning: {text}");
+        let text = notes(FORMAT_VERSION);
+        assert!(text.contains(old) && !text.contains("predates stored skin constraints"), "{text}");
+    }
+
+    #[test]
     fn corruption_sweep_spine_model_bin_and_manifest_never_panic() {
-        let package = Package::from_spine(rich_ir_22(), "Hero");
+        let package = Package::from_spine(rich_ir_24(), "Hero");
         let full = package.encode_model().unwrap();
         assert!(Package::decode_model(&full).is_ok(), "baseline must decode");
         a2d_core::sweep::sweep("a2dpack spine model.bin", &full, |b| {

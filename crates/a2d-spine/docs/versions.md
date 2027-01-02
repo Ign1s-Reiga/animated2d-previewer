@@ -182,8 +182,10 @@ compared with the official runtime.
 - **In JSON:** physics constraints are the root `physics` array, and `mass` is stored as its
   inverse. An animation's `physics` object is keyed by constraint name, `""` meaning all that
   have the value's global flag (`reset`: all). A value key without `value` is 0. Inherit keys
-  are the bone timeline `inherit`. Skins may list `physics`; like `ik`, `transform` and `path`
-  lists they are reported, not applied.
+  are the bone timeline `inherit`. Skins may list `physics`.
+- **Constraints of a skin:** 3.8 to 4.1 give a skin one list each for `ik`, `transform` and
+  `path` (names in JSON, indices in binary), 4.2 also one for `physics`. The IR holds them as one
+  list of kind and index per skin (`Skin::constraints`).
 - **In binary** constraints and attachments pack their switches into flag bytes and leave out
   values at their default (an absent IK or transform mix is 0, unlike in JSON, where it is 1).
   A mesh states no triangle count (it is `2 * vertices - hull - 2` triangles) and writes its

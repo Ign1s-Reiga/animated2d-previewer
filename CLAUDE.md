@@ -65,8 +65,7 @@ the areas its `model3.json` lists, or, when it lists none, infers them from draw
 
 Known gaps, all reported rather than silently ignored: Spine binaries from before 3.8, Spine JSON
 from before 3.5 in part (its weighted meshes and bounding boxes may be refused, its mesh deforms and flips
-ignored), Spine 4.3
-and later and skin-scoped constraints in Spine;
+ignored), Spine 4.3 and later;
 for Cubism, expressions and pose files (not applied; none of the target bundles carries any), authored motion fades (crossfades use the host's mix duration, except hand-backs between motions that the source's animator controller states: the desktop viewer plays such an emotion once and crossfades to the default at the source's time and duration, and except the hand-backs of loose folders below),
 and the model-level curves (opacity, and for Unity bundles eye blink and lip sync) that motions may carry.
 Part opacity follows a motion's part curves (package format 13) and draw-order groups are painted as
@@ -136,7 +135,8 @@ The Spine constraint set is complete: IK, transform in all four modes, path, and
 They are pinned by property tests and hand-computed numbers, and physics by eye on four official
 examples, not by comparison against the official runtime. The §11 cross-implementation check is still
 outstanding. Physics is stepped only while a model plays; a pose that is only looked at (a scrub, the
-frames of `preview -o`) shows it at rest. In Spine 4.x a bone placed by one constraint keeps that place
+frames of `preview -o`) shows it at rest. A bone or constraint that belongs to a skin acts only while
+that skin is on (package format 24; import again to get it). In Spine 4.x a bone placed by one constraint keeps that place
 when a later constraint moves something above it (package format 22; import again to get it); 3.8 does not.
 Window dragging does not push physics.
 
@@ -352,7 +352,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 23,
+  "formatVersion": 24,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

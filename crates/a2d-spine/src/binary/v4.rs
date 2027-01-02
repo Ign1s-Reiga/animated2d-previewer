@@ -53,10 +53,10 @@ use a2d_core::ir::ids::{
 };
 use a2d_core::ir::spine::{
     Animation, Attachment, AttachmentKey, AttachmentKind, Axes, Bone, BoneLocal, BoundingBoxAttachment,
-    ClippingAttachment, ColorChannels, DeformKey, DrawOrderKey, EventData, EventKey, IkConstraint, LinkedMesh,
-    MeshAttachment, PathAttachment, PathConstraint, PathPositionMode, PathRotateMode, PathSpacingMode, PointAttachment,
-    RegionAttachment, ScalarKey, Sequence, SequenceKey, SequenceMode, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr,
-    Timeline, TransformConstraint, TransformInherit, Vec2Key, VertexData,
+    ClippingAttachment, ColorChannels, ConstraintKind, DeformKey, DrawOrderKey, EventData, EventKey, IkConstraint,
+    LinkedMesh, MeshAttachment, PathAttachment, PathConstraint, PathPositionMode, PathRotateMode, PathSpacingMode,
+    PointAttachment, RegionAttachment, ScalarKey, Sequence, SequenceKey, SequenceMode, SkeletonMetadata, Skin,
+    SkinEntry, Slot, SpineIr, Timeline, TransformConstraint, TransformInherit, Vec2Key, VertexData,
 };
 use a2d_core::{BlendMode, DecodeError, Degradation, Interpolation, LoadReport, ModelKind, Rgb, Rgba, Vec2};
 
@@ -481,27 +481,12 @@ fn read_skins(
         for _ in 0..bone_count {
             skin.bones.push(read_bone_ref(r, ir)?);
         }
-        // Skin-scoped constraint lists: indices only, which the IR does not
-        // model. Reading them keeps the stream aligned.
-        for (key, len) in [
-            ("ik", ir.ik_constraints.len()),
-            ("transform", ir.transform_constraints.len()),
-            ("path", ir.path_constraints.len()),
-            ("physics", ir.physics_constraints.len()),
-        ]
-        .into_iter()
-        .take(if ctx.minor >= 2 { 4 } else { 3 })
-        {
-            let count = r.count("skin constraint")?;
-            for _ in 0..count {
+        use ConstraintKind::{Ik, Path, Physics, Transform};
+        for kind in [Ik, Transform, Path, Physics].into_iter().take(if ctx.minor >= 2 { 4 } else { 3 }) {
+            for _ in 0..r.count("skin constraint")? {
                 // The range check catches a shifted layout.
-                r.index("skin constraint index", len)?;
-            }
-            if count > 0 {
-                report.warn(Degradation::UnsupportedConstraint {
-                    name: skin.name.clone(),
-                    kind: format!("skin-scoped {key}"),
-                });
+                let index = r.index("skin constraint index", ir.constraint_count(kind))?;
+                skin.constraints.push((kind, index));
             }
         }
         let slots = r.count("skin slot")?;
@@ -2064,17 +2049,12 @@ mod tests {
     }
 
     #[test]
-    fn skin_scoped_constraint_lists_are_reported_once_per_skin() {
-        let (_, report) = decode_fixture(&empty_default_skin_fixture(1, 0)).expect("should decode");
-        let got: Vec<_> = report
-            .warnings()
-            .iter()
-            .filter_map(|w| match w {
-                Degradation::UnsupportedConstraint { name, kind } => Some((name.as_str(), kind.as_str())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(got, [("a", "skin-scoped ik"), ("a", "skin-scoped path")]);
+    fn the_constraints_a_skin_lists_are_read() {
+        let (ir, report) = decode_fixture(&empty_default_skin_fixture(1, 0)).expect("should decode");
+        use a2d_core::ir::spine::ConstraintKind::{Ik, Path};
+        assert_eq!(ir.skins[1].constraints, [(Ik, 0), (Path, 0), (Path, 0)]);
+        assert!(ir.skins[2].constraints.is_empty());
+        assert!(report.is_empty(), "{report}");
     }
 
     #[test]

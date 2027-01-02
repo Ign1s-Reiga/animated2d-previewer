@@ -788,7 +788,8 @@ mod tests {
         assert!(matches!(a.timelines.last(), Some(Timeline::Event { .. })));
 
         assert_eq!(report.warnings(), json_report.warnings());
-        assert!(report.to_string().contains("skin-scoped physics"), "{report}");
+        use a2d_core::ir::spine::ConstraintKind::{Ik, Physics};
+        assert_eq!(binary.skins[1].constraints, [(Ik, 0), (Physics, 1)]);
     }
 
     #[test]

@@ -22,10 +22,10 @@ use a2d_core::ir::ids::{
 };
 use a2d_core::ir::spine::{
     Animation, Attachment, AttachmentKey, AttachmentKind, Axes, Bone, BoneLocal, BoundingBoxAttachment,
-    ClippingAttachment, ColorChannels, ColorKey, DeformKey, DrawOrderKey, EventData, EventKey, IkConstraint, IkKey,
-    LinkedMesh, MeshAttachment, PathAttachment, PathConstraint, PathMixKey, PathPositionMode, PathRotateMode,
-    PathSpacingMode, PointAttachment, RegionAttachment, ScalarKey, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr,
-    Timeline, TransformConstraint, TransformInherit, TransformKey, TwoColorKey, Vec2Key, VertexData,
+    ClippingAttachment, ColorChannels, ColorKey, ConstraintKind, DeformKey, DrawOrderKey, EventData, EventKey,
+    IkConstraint, IkKey, LinkedMesh, MeshAttachment, PathAttachment, PathConstraint, PathMixKey, PathPositionMode,
+    PathRotateMode, PathSpacingMode, PointAttachment, RegionAttachment, ScalarKey, SkeletonMetadata, Skin, SkinEntry,
+    Slot, SpineIr, Timeline, TransformConstraint, TransformInherit, TransformKey, TwoColorKey, Vec2Key, VertexData,
 };
 use a2d_core::math::Bezier;
 use a2d_core::{BlendMode, DecodeError, Degradation, Interpolation, LoadReport, ModelKind, Rgba, Vec2};
@@ -391,22 +391,11 @@ fn read_skins(
 
         let bones = read_bone_indices(r, ir)?;
         ir.skins[id.index()].bones = bones;
-        // Skin-scoped constraint lists: indices only, recorded as unsupported.
-        for (kind, len) in [
-            ("ik", ir.ik_constraints.len()),
-            ("transform", ir.transform_constraints.len()),
-            ("path", ir.path_constraints.len()),
-        ] {
-            let count = r.count("skin constraint")?;
-            for _ in 0..count {
-                let _ = r.varint()?;
-            }
-            if count > 0 {
-                let _ = len;
-                report.warn(Degradation::UnsupportedConstraint {
-                    name: ir.skins[id.index()].name.clone(),
-                    kind: format!("skin-scoped {kind}"),
-                });
+        // 3.8 has no physics constraints.
+        for kind in [ConstraintKind::Ik, ConstraintKind::Transform, ConstraintKind::Path] {
+            for _ in 0..r.count("skin constraint")? {
+                let index = r.index("skin constraint index", ir.constraint_count(kind))?;
+                ir.skins[id.index()].constraints.push((kind, index));
             }
         }
 
