@@ -554,6 +554,19 @@ fn two_atlases_with_no_stem_match_are_ambiguous_rather_than_guessed() {
     assert!(err.to_string().contains("ambiguous"), "{err}");
 }
 
+/// As the editor exports it: one character as both `.json` and `.skel`.
+#[test]
+fn a_folder_with_both_files_of_a_character_names_them_and_either_can_be_given() {
+    let dir = temp_dir("both-files");
+    Fixture::spine_json().write_to(dir.path());
+    std::fs::copy(dir.path().join("hero.json"), dir.path().join("hero.skel")).unwrap();
+
+    let output = dir.path().join("out.a2dpack");
+    let err = a2d_cli::import(&mut Vec::new(), dir.path(), &output, None).unwrap_err().to_string();
+    assert!(err.contains("hero.json, hero.skel"), "{err}");
+    capture(|out| a2d_cli::import(out, &dir.path().join("hero.skel"), &output, None).map_err(|e| e.to_string()));
+}
+
 #[test]
 fn an_unknown_importer_name_is_refused() {
     let dir = temp_dir("bad-game");

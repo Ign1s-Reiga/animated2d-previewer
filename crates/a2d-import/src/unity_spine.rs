@@ -304,7 +304,7 @@ fn build_inventory(scan: Scan, mut pixels_left: u64, report: &mut LoadReport) ->
         if let Some(atlas) = &atlas {
             if !atlases.contains_key(&stem) {
                 report.warn(Degradation::Note(format!(
-                    "skeleton {:?} has no atlas of its name; using the bundle's only atlas {:?}",
+                    "skeleton {:?} has no atlas of its name; using {:?}",
                     skeleton.name, atlas.name
                 )));
             }
@@ -361,7 +361,7 @@ fn build_inventory(scan: Scan, mut pixels_left: u64, report: &mut LoadReport) ->
 /// each was paired with.
 ///
 /// Mirrors loose-file discovery: skeletons are recognised by content, an atlas
-/// is paired by stem (or is the bundle's only one), and each atlas page is
+/// is paired by name (or is the bundle's only one), and each atlas page is
 /// resolved to a `Texture2D` by file stem. Two candidates for one slot is an
 /// error, never a pick. A bundle with no skeleton is an error that says what
 /// was searched rather than an empty success.
@@ -663,6 +663,18 @@ mod tests {
         let mut report = LoadReport::new();
         discover_spine_bundle(&complete_rig().build(), &mut report).expect("discover");
         assert!(notes(&report).is_empty());
+    }
+
+    #[test]
+    fn a_variant_takes_the_atlas_it_builds_on_and_says_so() {
+        let builder = complete_rig()
+            .text_asset("hero-pro.skel", SKELETON_JSON.as_bytes())
+            .text_asset("hero-run.atlas", atlas_text("run.png").as_bytes());
+        let mut report = LoadReport::new();
+        let rigs = discover_spine_bundle(&builder.build(), &mut report).expect("discover");
+        assert_eq!(rigs.iter().map(|r| r.atlas_name.as_deref()).collect::<Vec<_>>(), [Some("hero.atlas"); 2]);
+        let text = notes(&report).join("\n");
+        assert!(text.contains("\"hero-pro.skel\" has no atlas of its name; using \"hero.atlas\""), "{text}");
     }
 
     #[test]
