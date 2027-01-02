@@ -91,6 +91,10 @@ jobs:
     needs: check
     if: needs.check.outputs.worth-building == 'true'
     runs-on: ${{ matrix.os }}
+    env:
+      # Without it the program needs VCRUNTIME140.dll, which Windows lacks. Set
+      # for the whole job so that the build cache is keyed by it.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     strategy:
       fail-fast: false
       matrix:
@@ -149,6 +153,9 @@ jobs:
           mkdir -p "dist/$staging"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/animated2d.exe" "dist/$staging/"
+            if grep -q -i vcruntime "dist/$staging/animated2d.exe"; then
+              echo "::error::the program needs the Visual C++ runtime"; exit 1
+            fi
           else
             cp "target/${{ matrix.target }}/release/animated2d" "dist/$staging/"
           fi
