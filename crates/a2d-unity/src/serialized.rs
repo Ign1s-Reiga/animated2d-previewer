@@ -23,6 +23,8 @@
 //! space, and this bundle is no exception. Everything here therefore works from
 //! the *class id* and the script reference instead, and hands raw bytes onward.
 
+use std::collections::HashSet;
+
 use a2d_core::DecodeError;
 
 use crate::reader::{Endian, Reader};
@@ -214,6 +216,7 @@ impl SerializedFile {
 
         let types = read_types(&mut r, version, has_type_tree)?;
         let objects = read_objects(&mut r, version, &types)?;
+        check_objects(&objects, bytes.len() - data_offset as usize)?;
         read_script_types(&mut r)?;
         let externals = read_externals(&mut r)?;
 
@@ -320,6 +323,31 @@ fn read_objects(r: &mut Reader<'_>, version: u32, types: &[TypeEntry]) -> Result
     Ok(out)
 }
 
+/// Refuses objects that would take far more memory than the file when each is
+/// read: two with one path id, as an object is looked up by it and the first
+/// would be read for both, and those that share bytes so much that, together,
+/// they are larger than the `room` they lie in. One that does not fit at all is
+/// left for [`SerializedFile::object_data`] to refuse, so that it costs only
+/// itself.
+fn check_objects(objects: &[Object], room: usize) -> Result<(), DecodeError> {
+    let mut ids = HashSet::with_capacity(objects.len());
+    if let Some(twice) = objects.iter().find(|o| !ids.insert(o.path_id)) {
+        return Err(DecodeError::corrupt(format!("the file lists two objects with path id {}", twice.path_id)));
+    }
+    let room = room as u64;
+    let total: u64 = objects
+        .iter()
+        .filter(|o| o.byte_start.saturating_add(o.byte_size.into()) <= room)
+        .map(|o| u64::from(o.byte_size))
+        .sum();
+    if total > room {
+        return Err(DecodeError::corrupt(format!(
+            "the objects of a file of {room} bytes of data claim {total} of them"
+        )));
+    }
+    Ok(())
+}
+
 fn read_script_types(r: &mut Reader<'_>) -> Result<(), DecodeError> {
     let count = r.i32()?;
     if !(0..=1_000_000).contains(&count) {
@@ -387,6 +415,33 @@ mod tests {
             assert_eq!(matches!(result, Err(DecodeError::UnsupportedFormat(_))), refused, "{version}: {result:?}");
             assert_eq!(result.is_ok(), !refused, "{version}: {result:?}");
         }
+    }
+
+    #[test]
+    fn objects_that_claim_the_same_bytes_again_and_again_are_refused() {
+        // Objects of 520 and 12 bytes; the second, at 520, is made to start at 0.
+        let file =
+            crate::testing::BundleBuilder::new().text_asset("a", &[7; 508]).text_asset("b", &[]).serialized_file();
+        assert!(SerializedFile::parse(&file).is_ok());
+        let record = [2u64.to_le_bytes(), 520u64.to_le_bytes()].concat();
+        let at = file.windows(16).position(|w| w == record).expect("the second object's record") + 8;
+        let second = |start: u64, size: u32| {
+            let mut file = file.clone();
+            file[at..at + 8].copy_from_slice(&start.to_le_bytes());
+            file[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
+            SerializedFile::parse(&file)
+        };
+        // 536 bytes of data, and padding counts as room.
+        assert!(second(0, 16).is_ok());
+        assert!(second(0, 17).unwrap_err().to_string().contains("claim"));
+        // What does not fit in the file is no shared byte, and fails by itself.
+        let broken = second(520, 400).expect("the file still opens");
+        assert!(broken.object_data(&broken.objects[0]).is_ok());
+        assert!(broken.object_data(&broken.objects[1]).is_err());
+
+        let mut twice = file.clone();
+        twice[at - 8..at].copy_from_slice(&1u64.to_le_bytes());
+        assert!(SerializedFile::parse(&twice).unwrap_err().to_string().contains("two objects with path id 1"));
     }
 
     #[test]

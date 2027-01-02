@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use a2d_core::ir::atlas::{TextureFilter, TextureWrap};
-use a2d_core::TextureId;
+use a2d_core::{TextureId, MAX_PAGE_PIXELS};
 
 use crate::gpu::{GpuContext, RenderError};
 
@@ -84,21 +84,16 @@ impl Rgba8Image {
 /// takes.
 const MAX_PAGE_SIDE: u32 = 16_384;
 
-/// The most pixels the pages of one character may have together: two of the
-/// largest size, 2 GB before the copies made for drawing. The most among 1,569 real characters is a tenth of it.
-const MAX_PIXELS: u64 = 2 * (MAX_PAGE_SIDE as u64).pow(2);
-
 /// Decodes the pages of one character, several at a time. `page` gives the file
 /// of each and a label for it, or nothing where there is none.
 ///
-/// A small file can unpack to a thousand times its size, and a package can list
-/// it any number of times, so a page that would take the character over
-/// [`MAX_PIXELS`] is refused before it is decoded.
+/// A page that would take the character over [`MAX_PAGE_PIXELS`] is refused
+/// before it is decoded.
 pub fn decode_pages<'a, T>(
     pages: &'a [T],
     page: impl Fn(&'a T) -> Option<(&'a [u8], &'a str)>,
 ) -> Vec<Option<Result<Rgba8Image, RenderError>>> {
-    decode_within(MAX_PIXELS, pages, page)
+    decode_within(MAX_PAGE_PIXELS, pages, page)
 }
 
 fn decode_within<'a, T>(
