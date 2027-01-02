@@ -176,9 +176,9 @@ impl LoadedModel {
         // Pages are decoded in atlas order, and a page whose file is missing
         // keeps its slot as `None`. Skipping would shift every later texture id
         // and silently draw the wrong art.
-        let decoded = a2d_core::parallel_map(&ir.atlas.pages, |page| {
+        let decoded = a2d_render::decode_pages(&ir.atlas.pages, |page| {
             let file = package.textures.iter().find(|t| t.file == page.name)?;
-            Some(a2d_render::decode_png(&file.bytes, &page.name))
+            Some((&file.bytes, &page.name))
         });
         let mut pages = Vec::with_capacity(decoded.len());
         for (page, decoded) in ir.atlas.pages.iter().zip(decoded) {

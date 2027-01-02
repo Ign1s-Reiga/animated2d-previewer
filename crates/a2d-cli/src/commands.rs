@@ -512,9 +512,9 @@ type CubismPage = (String, Option<Rgba8Image>, bool);
 /// noted in `report`: skipping it would shift every later page into its place
 /// and draw the wrong art.
 fn cubism_pages(package: &Package, report: &mut LoadReport) -> Vec<CubismPage> {
-    let decoded = a2d_core::parallel_map(&package.manifest.textures, |entry| {
+    let decoded = a2d_render::decode_pages(&package.manifest.textures, |entry| {
         let file = package.textures.iter().find(|t| t.file == entry.file)?;
-        Some(a2d_render::decode_png(&file.bytes, &entry.file))
+        Some((&file.bytes, &entry.file))
     });
     let mut pages = Vec::with_capacity(decoded.len());
     for (entry, decoded) in package.manifest.textures.iter().zip(decoded) {

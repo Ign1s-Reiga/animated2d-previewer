@@ -84,6 +84,54 @@ impl Rgba8Image {
 /// takes.
 const MAX_PAGE_SIDE: u32 = 16_384;
 
+/// The most pixels the pages of one character may have together: two of the
+/// largest size, 2 GB before the copies made for drawing. The most among 1,569 real characters is a tenth of it.
+const MAX_PIXELS: u64 = 2 * (MAX_PAGE_SIDE as u64).pow(2);
+
+/// Decodes the pages of one character, several at a time. `page` gives the file
+/// of each and a label for it, or nothing where there is none.
+///
+/// A small file can unpack to a thousand times its size, and a package can list
+/// it any number of times, so a page that would take the character over
+/// [`MAX_PIXELS`] is refused before it is decoded.
+pub fn decode_pages<'a, T>(
+    pages: &'a [T],
+    page: impl Fn(&'a T) -> Option<(&'a [u8], &'a str)>,
+) -> Vec<Option<Result<Rgba8Image, RenderError>>> {
+    decode_within(MAX_PIXELS, pages, page)
+}
+
+fn decode_within<'a, T>(
+    limit: u64,
+    pages: &'a [T],
+    page: impl Fn(&'a T) -> Option<(&'a [u8], &'a str)>,
+) -> Vec<Option<Result<Rgba8Image, RenderError>>> {
+    let mut left = limit;
+    let pages: Vec<_> = pages
+        .iter()
+        .map(|p| {
+            let (bytes, label) = page(p)?;
+            // A file without a readable header fails on its own.
+            let size = png::Decoder::new(std::io::Cursor::new(bytes)).read_header_info().map_or((0, 0), |i| i.size());
+            let pixels = u64::from(size.0) * u64::from(size.1);
+            let fits = pixels <= left;
+            if fits {
+                left -= pixels;
+            }
+            Some((bytes, label, fits))
+        })
+        .collect();
+    a2d_core::parallel_map(&pages, |page| {
+        let (bytes, label, fits) = (*page)?;
+        Some(if fits {
+            decode_png(bytes, label)
+        } else {
+            let message = format!("the pages of this character have more than {limit} pixels together");
+            Err(RenderError::ImageDecode { label: label.to_string(), message })
+        })
+    })
+}
+
 /// Decodes a PNG into RGBA8.
 ///
 /// Paletted, greyscale and 16-bit sources are all normalised up to 8-bit RGBA,
@@ -707,6 +755,24 @@ mod tests {
         encoder.write_header().unwrap().write_chunk(png::chunk::IDAT, &[]).unwrap();
         let e = decode_png(&huge, "page").unwrap_err().to_string();
         assert!(e.contains("100000x100000 is larger"), "{e}");
+    }
+
+    #[test]
+    fn a_page_that_takes_all_together_over_the_limit_is_refused() {
+        let files = [Some(png(4, 2, png::ColorType::Rgba)), None, Some(b"no image".to_vec())];
+        let listed = [0, 1, 2, 0, 0];
+        let fits = |limit| -> Vec<Option<bool>> {
+            let decoded = decode_within(limit, &listed, |&i| files[i].as_deref().map(|bytes| (bytes, "page")));
+            decoded.into_iter().map(|d| d.map(|d| d.is_ok())).collect()
+        };
+        assert_eq!(fits(24), [Some(true), None, Some(false), Some(true), Some(true)]);
+        assert_eq!(fits(23), [Some(true), None, Some(false), Some(true), Some(false)]);
+        // A smaller one behind it may still fit.
+        let (wide, small) = (png(8, 8, png::ColorType::Rgba), png(1, 1, png::ColorType::Rgba));
+        let decoded = decode_within(63, &[&wide, &small], |f| Some((f.as_slice(), "page")));
+        let e = decoded[0].as_ref().unwrap().as_ref().unwrap_err().to_string();
+        assert!(e.contains("more than 63 pixels together"), "{e}");
+        assert!(decoded[1].as_ref().unwrap().is_ok());
     }
 
     #[test]

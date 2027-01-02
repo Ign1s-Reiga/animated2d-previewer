@@ -48,5 +48,6 @@ pub use pipeline::{blend_state, Pipelines, DEPTH_STENCIL_FORMAT};
 pub use renderer::{FrameSettings, FrameStats, Renderer};
 pub use target::OffscreenTarget;
 pub use texture::{
-    decode_png, encode_png, ImageDiff, PreparedPage, Rgba8Image, SamplerConfig, TextureCache, TextureUpload,
+    decode_pages, decode_png, encode_png, ImageDiff, PreparedPage, Rgba8Image, SamplerConfig, TextureCache,
+    TextureUpload,
 };
