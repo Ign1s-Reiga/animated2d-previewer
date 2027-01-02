@@ -1408,12 +1408,22 @@ impl SkeletonPose {
             .collect();
 
         let path_length = geometry.length();
-        let spaces = path_spaces(&constraint, pose.spacing, path_length, sample_count, &setup_lengths, &world_lengths);
+        let later_rules = self.ir.keeps_constrained;
+        let spaces = path_spaces(
+            &constraint,
+            pose.spacing,
+            path_length,
+            sample_count,
+            &setup_lengths,
+            &world_lengths,
+            later_rules,
+        );
 
         // Sample the path once per bone, walking forward by the gaps.
         let mut distance = match constraint.position_mode {
             PathPositionMode::Percent => pose.position * path_length,
-            PathPositionMode::Fixed => pose.position,
+            PathPositionMode::Fixed if later_rules => pose.position,
+            PathPositionMode::Fixed => pose.position * geometry.stretch,
         };
         let mut samples = Vec::with_capacity(sample_count);
         for space in spaces.iter().take(sample_count) {
@@ -1630,6 +1640,8 @@ struct PathGeometry {
     /// Per-curve arc-length tables, cumulative within the curve. Empty when the
     /// authored lengths are used instead of measured ones.
     tables: Vec<Vec<f32>>,
+    /// Measured length over the authored one; 1 when there is nothing to compare.
+    stretch: f32,
     closed: bool,
 }
 
@@ -1638,6 +1650,7 @@ impl PathGeometry {
         let curves = path_curves(world, closed);
         let mut ends = Vec::with_capacity(curves.len());
         let mut tables = Vec::new();
+        let mut stretch = 1.0;
 
         // A path authored without constant speed carries its own cumulative
         // lengths and is walked by curve parameter; one with constant speed has
@@ -1660,11 +1673,18 @@ impl PathGeometry {
                 ends.push(total);
                 tables.push(table);
             }
+            // An open path's authored lengths end with an entry for a closing
+            // curve it does not have, so the last one is not its length.
+            let authored = curves.len().checked_sub(1).and_then(|last| authored.get(last));
+            let ratio = total / authored.copied().unwrap_or(total);
+            if ratio >= 0.0 && ratio.is_finite() {
+                stretch = ratio;
+            }
         } else {
             ends.extend_from_slice(&authored[..curves.len()]);
         }
 
-        PathGeometry { curves, ends, tables, closed }
+        PathGeometry { curves, ends, tables, stretch, closed }
     }
 
     fn is_empty(&self) -> bool {
@@ -1746,6 +1766,7 @@ fn path_curves(world: &[Vec2], closed: bool) -> Vec<[Vec2; 4]> {
 
 /// The gap in world units before each sample, with `spaces[0]` always zero so
 /// the first bone lands exactly on the position the constraint asks for.
+/// `later_rules` is [`SpineIr::keeps_constrained`].
 fn path_spaces(
     constraint: &PathConstraint,
     spacing: f32,
@@ -1753,7 +1774,9 @@ fn path_spaces(
     sample_count: usize,
     setup_lengths: &[f32],
     world_lengths: &[f32],
+    later_rules: bool,
 ) -> Vec<f32> {
+    let chain_scale = constraint.rotate_mode == PathRotateMode::ChainScale;
     let mut spaces = vec![0.0f32; sample_count];
     // `spaces[0]` stays zero: the gaps sit *before* each sample, so the first
     // bone lands exactly on the position the constraint asks for.
@@ -1761,13 +1784,20 @@ fn path_spaces(
         let (setup, world) =
             (setup_lengths.get(b).copied().unwrap_or(0.0), world_lengths.get(b).copied().unwrap_or(0.0));
         *space = match constraint.spacing_mode {
+            PathSpacingMode::Percent if setup < PATH_EPSILON && chain_scale && !later_rules => 0.0,
             // A fraction of the whole path, so a chain keeps its share of the
             // path as the path grows or shrinks.
             PathSpacingMode::Percent => spacing * path_length,
             // Proportional to bone length, normalised below.
             PathSpacingMode::Proportional => world,
             // World units, scaled by how much the bone itself is scaled.
-            _ if setup < PATH_EPSILON => spacing,
+            _ if setup < PATH_EPSILON => {
+                if later_rules {
+                    spacing
+                } else {
+                    0.0
+                }
+            }
             PathSpacingMode::Length => (setup + spacing) * world / setup,
             PathSpacingMode::Fixed => spacing * world / setup,
         };
@@ -2871,6 +2901,61 @@ mod tests {
         pc.position = 100.0;
         let pose = pc.pose();
         assert_close(pose.bones[1].world.translation().x, 50.0, "half the curve, not half the geometry");
+    }
+
+    /// Where the bones after the root lie along the straight path, by the older
+    /// and by the later rules.
+    fn by_rules(pc: impl Fn() -> Pc) -> [Vec<f32>; 2] {
+        [false, true].map(|keeps_constrained| {
+            let pose = built(SpineIr { keeps_constrained, ..pc().ir() });
+            pose.bones[1..].iter().map(|b| b.world.translation().x).collect()
+        })
+    }
+
+    #[test]
+    fn by_the_older_rules_a_fixed_position_stretches_with_the_path() {
+        let at = |constant_speed, lengths: &[f32]| {
+            by_rules(|| Pc { constant_speed, lengths: lengths.to_vec(), position: 25.0, ..Pc::new(1) })
+        };
+        // 100 long where 50 were authored. The second entry belongs to the curve
+        // that would close the path.
+        assert_eq!(at(true, &[50.0, 400.0]), [[50.0], [25.0]]);
+        // Nothing to compare with.
+        for lengths in [&[0.0, 0.0][..], &[-5.0, 0.0], &[1e-39, 0.0], &[f32::NAN, 0.0], &[]] {
+            assert_eq!(at(true, lengths), [[25.0], [25.0]]);
+        }
+        // Walked by its authored length, so a stretch would count twice.
+        assert_eq!(at(false, &[50.0, 400.0]), [[50.0], [50.0]]);
+        // A damaged file's: the start of the path, not a place that is no number.
+        assert_eq!(at(false, &[f32::INFINITY, 1.0]), [[0.0], [0.0]]);
+        // 400 long where 200 were authored, which a closed path's last entry says.
+        let closed = by_rules(|| Pc {
+            vertices: square_path(100.0),
+            closed: true,
+            lengths: vec![10.0, 20.0, 30.0, 200.0],
+            position: 25.0,
+            ..Pc::new(1)
+        });
+        assert_close(closed[0][0], 50.0, "older rules");
+        assert_close(closed[1][0], 25.0, "later rules");
+        // Shrunk to a point, which the bone stays on.
+        let mut ir = Pc { lengths: vec![50.0], position: 25.0, ..Pc::new(1) }.ir();
+        ir.bones[0].setup.scale = Vec2::ZERO;
+        ir.bones[1].parent = None;
+        assert_eq!(built(ir).bones[1].world.translation(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn by_the_older_rules_a_bone_without_length_leaves_no_gap() {
+        let at = |spacing_mode, rotate_mode, spacing| {
+            by_rules(|| Pc { spacing_mode, rotate_mode, spacing, bone_length: 0.0, ..Pc::new(2) })
+        };
+        let (tangent, scaled) = (PathRotateMode::Tangent, PathRotateMode::ChainScale);
+        assert_eq!(at(PathSpacingMode::Fixed, tangent, 10.0), [[0.0, 0.0], [0.0, 10.0]]);
+        assert_eq!(at(PathSpacingMode::Length, tangent, 10.0), [[0.0, 0.0], [0.0, 10.0]]);
+        // A share of the path asks for no bone length, except where bones are scaled.
+        assert_eq!(at(PathSpacingMode::Percent, tangent, 0.25), [[0.0, 25.0], [0.0, 25.0]]);
+        assert_eq!(at(PathSpacingMode::Percent, scaled, 0.25), [[0.0, 0.0], [0.0, 25.0]]);
     }
 
     // ---------------------------------------------------- constraint update order

@@ -70,6 +70,9 @@ pub struct SpineIr {
     /// relative to its parent. Clear: it goes back to its animated pose there.
     /// It also decides which parent counts for a child that a constraint lists
     /// before its parent: where that was (set), or where it is moved to (clear).
+    /// Clear, a path constraint also stretches a fixed position along with a path
+    /// of constant speed, and leaves no gap at a bone without length, except with
+    /// percent spacing where the bones are not scaled.
     pub keeps_constrained: bool,
     /// Sorted by name, so lookup is a binary search.
     pub animations: Vec<Animation>,
