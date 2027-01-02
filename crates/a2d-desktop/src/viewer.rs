@@ -128,6 +128,47 @@ fn frame_of(model: &mut dyn AnimatedModel) -> Aabb {
     }
 }
 
+/// How many skins a model is framed for.
+const SKINS_FRAMED: usize = 256;
+
+/// The box to frame a model in that can change its skin: the one around
+/// [`frame_of`] in every skin, so that the character keeps its size and place
+/// when another is put on. Leaves it in `worn`, the skin it is in now.
+fn frame_of_skins(model: &mut dyn AnimatedModel, worn: &str) -> Aabb {
+    // shortcut: a crafted file can list any number of skins, each posed several
+    // times here. One past the limit, or one that shows nothing until later in the
+    // opening animation, may reach out of the window.
+    let others = model.expressions().iter().map(|e| e.name.clone()).filter(|name| name != worn);
+    let others: Vec<String> = others.take(SKINS_FRAMED).collect();
+    let (mut frame, mut list) = (Aabb::EMPTY, RenderList::default());
+    // Where nothing shows, the box is one around bones, some of them far out.
+    let mut shows = |model: &dyn AnimatedModel| {
+        list.clear();
+        model.emit(&mut list);
+        list.meshes().iter().any(|m| m.color.a > 0.0)
+    };
+    for skin in &others {
+        if model.set_expression(skin).is_err() {
+            continue;
+        }
+        let around = frame_of(model);
+        if shows(model) {
+            frame.union(&around);
+        }
+    }
+    if !others.is_empty() {
+        let _ = model.set_expression(worn);
+    }
+    let own = frame_of(model);
+    if frame.is_empty() {
+        return own;
+    }
+    if shows(model) {
+        frame.union(&own);
+    }
+    frame
+}
+
 /// The box around all of `boxes`, without the bursts [`span`] leaves out.
 fn frame_around(boxes: &[Aabb]) -> Aabb {
     let (left, right) = span(boxes.iter().map(|b| (b.min.x, b.max.x)));
@@ -240,7 +281,10 @@ impl LoadedModel {
         let idle = IdleDirector::from_animations(model.animations(), model.default_animation(), rng.next_u64());
         let mut model = model;
         let start_skin = model.current_expression().map(str::to_string);
-        let framing = frame_of(model.as_mut());
+        let framing = match &start_skin {
+            Some(skin) => frame_of_skins(model.as_mut(), skin),
+            None => frame_of(model.as_mut()),
+        };
         // Not remembered unless the caller says so (see `reopenable`): it may
         // have built this from more than the path.
         LoadedModel {
@@ -294,17 +338,11 @@ impl LoadedModel {
         worn.and(played)
     }
 
-    /// Puts on the skin called `skin` and takes the frame again for it, which
-    /// stops what plays. The skin already on changes nothing.
+    /// Puts on the skin called `skin`, in which what plays goes on.
     fn wear(&mut self, skin: &str) -> Result<(), ViewerError> {
-        if self.model.current_expression() == Some(skin) {
-            return Ok(());
+        if self.model.current_expression() != Some(skin) {
+            self.model.set_expression(skin)?;
         }
-        // The frame is that of a model that is not mirrored, and a skin is posed
-        // as it is put on.
-        self.model.set_scale(Vec2::ONE);
-        self.model.set_expression(skin)?;
-        self.framing = frame_of(self.model.as_mut());
         Ok(())
     }
 
@@ -625,6 +663,11 @@ impl Viewer {
     /// See [`LoadedModel::start`].
     pub fn start(&mut self, state: &ViewerState) -> Result<(), ViewerError> {
         self.model.start(state)
+    }
+
+    /// See [`LoadedModel::wear`].
+    pub(crate) fn wear(&mut self, skin: &str) -> Result<(), ViewerError> {
+        self.model.wear(skin)
     }
 
     /// The animation the active model is showing as of the last update, which
@@ -2416,14 +2459,12 @@ mod tests {
         assert_eq!(seen.len(), 3, "all of them come up");
     }
 
-    /// Two skins; the box grows with the second and lies the other way mirrored,
-    /// as of the last time it was posed.
+    /// Three skins: a tall one, a wide one, and one that shows nothing and has a
+    /// box far out. Posing it stops what plays, as in the real models.
     struct Dressed {
         skins: Vec<a2d_core::ExpressionInfo>,
         animations: Vec<a2d_core::AnimationInfo>,
         skin: String,
-        mirrored: bool,
-        posed_mirrored: bool,
         played: Arc<Mutex<Vec<(String, Duration)>>>,
     }
 
@@ -2431,7 +2472,11 @@ mod tests {
         fn update(&mut self, _dt: Duration) -> Result<(), a2d_core::RuntimeError> {
             Ok(())
         }
-        fn emit(&self, _out: &mut RenderList) {}
+        fn emit(&self, out: &mut RenderList) {
+            if self.skin != "bare" {
+                out.push_mesh(a2d_core::RenderMesh { color: Rgba::WHITE, ..Default::default() });
+            }
+        }
         fn play_animation(&mut self, n: &str, o: PlayOptions) -> Result<(), a2d_core::RuntimeError> {
             self.played.lock().unwrap().push((n.to_string(), o.mix_duration));
             Ok(())
@@ -2439,7 +2484,6 @@ mod tests {
         fn stop_animation(&mut self, _n: &str) {}
         fn set_expression(&mut self, n: &str) -> Result<(), a2d_core::RuntimeError> {
             self.skin = n.to_string();
-            self.posed_mirrored = self.mirrored;
             Ok(())
         }
         fn current_expression(&self) -> Option<&str> {
@@ -2452,12 +2496,9 @@ mod tests {
             &self.skins
         }
         fn bounds(&self) -> Aabb {
-            let right = if self.skin == "big" { 40.0 } else { 10.0 };
-            let (left, right) = if self.posed_mirrored { (-right, 0.0) } else { (0.0, right) };
-            Aabb::new(Vec2::new(left, 0.0), Vec2::new(right, 10.0))
-        }
-        fn set_scale(&mut self, scale: Vec2) {
-            self.mirrored = scale.x < 0.0;
+            let far = [("tall", (10.0, 50.0)), ("wide", (40.0, 10.0)), ("bare", (900.0, 900.0))];
+            let (right, top) = far.iter().find(|s| s.0 == self.skin).unwrap().1;
+            Aabb::new(Vec2::ZERO, Vec2::new(right, top))
         }
         fn hit_test(&self, _x: f32, _y: f32) -> Option<a2d_core::HitAreaId> {
             None
@@ -2467,21 +2508,19 @@ mod tests {
             "dressed"
         }
         fn pose_at(&mut self, _animation: &str, _time: f32) -> Result<(), a2d_core::RuntimeError> {
-            self.posed_mirrored = self.mirrored;
+            self.played.lock().unwrap().clear();
             Ok(())
         }
     }
 
     type Played = Arc<Mutex<Vec<(String, Duration)>>>;
 
-    fn dressed(animations: &[&str]) -> (LoadedModel, Played) {
+    fn dressed(animations: &[&str], skin: &str) -> (LoadedModel, Played) {
         let played = Played::default();
         let model = Dressed {
-            skins: ["small", "big"].map(|n| a2d_core::ExpressionInfo { name: n.into() }).to_vec(),
+            skins: ["tall", "wide", "bare"].map(|n| a2d_core::ExpressionInfo { name: n.into() }).to_vec(),
             animations: animations.iter().map(|n| info(n, None)).collect(),
-            skin: "small".into(),
-            mirrored: false,
-            posed_mirrored: false,
+            skin: skin.into(),
             played: played.clone(),
         };
         let lm = LoadedModel::from_parts(Path::new("m"), Box::new(model), Vec::new(), &mut LoadReport::new());
@@ -2490,27 +2529,37 @@ mod tests {
 
     #[test]
     fn a_start_puts_on_the_picked_skin_and_plays_the_picked_animation() {
-        let (mut lm, played) = dressed(&["idle", "wave"]);
+        let (mut lm, played) = dressed(&["idle", "wave"], "tall");
         let mut state = ViewerState::from_config(&crate::config::Config::default(), vec![lm.entry()]);
         state.select_animation(1);
         state.select_skin(1);
         lm.start(&state).unwrap();
-        assert_eq!(lm.framing.max.x, 40.0, "the frame is taken again");
+        assert_eq!(lm.model.current_expression(), Some("wide"));
         assert_eq!(*played.lock().unwrap(), [("wave".to_string(), Duration::ZERO)]);
         let entry = lm.entry();
-        assert_eq!((entry.skins, entry.start_skin.as_deref()), (vec!["small".into(), "big".into()], Some("small")));
+        assert_eq!(
+            (entry.skins, entry.start_skin.as_deref()),
+            (vec!["tall".into(), "wide".into(), "bare".into()], Some("tall"))
+        );
         lm.start_skin = None;
         assert!(lm.entry().skins.is_empty(), "no choice where the model cannot tell which is on");
     }
 
     #[test]
-    fn a_mirrored_model_is_framed_unmirrored_in_another_skin() {
-        // Without an animation, nothing poses it again after the skin is on.
+    fn a_model_is_framed_for_every_skin_and_keeps_playing_in_another() {
         for animations in [&["idle"][..], &[]] {
-            let (mut lm, _) = dressed(animations);
-            lm.model.set_scale(Vec2::new(-1.0, 1.0));
-            lm.wear("big").unwrap();
-            assert_eq!((lm.framing.min.x, lm.framing.max.x), (0.0, 40.0), "{animations:?}");
+            for first in ["tall", "bare"] {
+                let (mut lm, played) = dressed(animations, first);
+                assert_eq!(lm.model.current_expression(), Some(first), "it opens in the skin it came in");
+                lm.model.play_animation("wave", PlayOptions::default()).unwrap();
+                for skin in ["wide", "tall", "bare"] {
+                    assert_eq!(lm.framing.max, Vec2::new(40.0, 50.0), "{animations:?} {first}, before {skin}");
+                    lm.wear(skin).unwrap();
+                    assert_eq!(lm.model.current_expression(), Some(skin));
+                }
+                assert_eq!(lm.framing.max, Vec2::new(40.0, 50.0));
+                assert_eq!(played.lock().unwrap().len(), 1, "what plays goes on");
+            }
         }
     }
 }
