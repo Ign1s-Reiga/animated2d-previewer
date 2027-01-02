@@ -30,6 +30,9 @@ const KEEPS_CONSTRAINED_FORMAT: u32 = 22;
 /// First format with the frames of sequences and sequence timelines.
 const SEQUENCE_FORMAT: u32 = 23;
 
+/// First format with the constraints that skins list.
+const SKIN_CONSTRAINTS_FORMAT: u32 = 24;
+
 /// Writes a whole skeleton.
 pub fn write(w: &mut Writer, ir: &SpineIr) {
     write_metadata(w, &ir.metadata);
@@ -57,7 +60,7 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<SpineIr, DecodeError> {
         reference_scale: if new { r.f32()? } else { DEFAULT_REFERENCE_SCALE },
         bones: r.seq("bone", 24, read_bone)?,
         slots: r.seq("slot", 16, read_slot)?,
-        skins: r.seq("skin", 8, read_skin)?,
+        skins: r.seq("skin", 8, |r| read_skin(r, version))?,
         attachments: r.seq("attachment", 8, |r| read_attachment(r, version))?,
         ik_constraints: r.seq("ik constraint", 24, |r| read_ik(r, version))?,
         transform_constraints: r.seq("transform constraint", 48, |r| read_transform(r, version))?,
@@ -69,6 +72,13 @@ pub fn read(r: &mut Reader<'_>, version: u32) -> Result<SpineIr, DecodeError> {
         keeps_constrained: version >= KEEPS_CONSTRAINED_FORMAT && r.bool()?,
         constraint_order: Vec::new(),
     };
+    if version < SKIN_CONSTRAINTS_FORMAT {
+        // No skin lists a constraint here, so each acts in every skin, as it did.
+        ir.ik_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir.transform_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir.path_constraints.iter_mut().for_each(|c| c.skin_required = false);
+        ir.physics_constraints.iter_mut().for_each(|c| c.skin_required = false);
+    }
     ir.check_handles()?;
     ir.rebuild_derived();
     validate_references(&ir)?;
@@ -101,6 +111,15 @@ fn validate_references(ir: &SpineIr) -> Result<(), DecodeError> {
         }
     }
     for skin in &ir.skins {
+        if let Some(b) = skin.bones.iter().find(|b| b.index() >= ir.bones.len()) {
+            return fail(format!("skin {:?} lists bone {} which does not exist", skin.name, b.0));
+        }
+        for &(kind, index) in &skin.constraints {
+            if usize::from(index) >= ir.constraint_count(kind) {
+                let kind = kind.as_str();
+                return fail(format!("skin {:?} lists {kind} constraint {index} which does not exist", skin.name));
+            }
+        }
         for entry in &skin.entries {
             if entry.slot.index() >= ir.slots.len() {
                 return fail(format!("skin {:?} binds to slot {} which does not exist", skin.name, entry.slot.0));
@@ -326,15 +345,40 @@ fn write_skin(w: &mut Writer, s: &Skin) {
         w.u32(e.attachment.0);
     });
     w.seq(&s.bones, |w, b| w.u16(b.0));
+    w.seq(&s.constraints, |w, &(kind, index)| {
+        w.u8(match kind {
+            ConstraintKind::Ik => 0,
+            ConstraintKind::Transform => 1,
+            ConstraintKind::Path => 2,
+            ConstraintKind::Physics => 3,
+        });
+        w.u16(index);
+    });
 }
 
-fn read_skin(r: &mut Reader<'_>) -> Result<Skin, DecodeError> {
+fn read_constraint_ref(r: &mut Reader<'_>) -> Result<(ConstraintKind, u16), DecodeError> {
+    let kind = match r.u8()? {
+        0 => ConstraintKind::Ik,
+        1 => ConstraintKind::Transform,
+        2 => ConstraintKind::Path,
+        3 => ConstraintKind::Physics,
+        other => return Err(DecodeError::corrupt(format!("unknown constraint kind {other}"))),
+    };
+    Ok((kind, r.u16()?))
+}
+
+fn read_skin(r: &mut Reader<'_>, version: u32) -> Result<Skin, DecodeError> {
     Ok(Skin {
         name: r.str()?,
         entries: r.seq("skin entry", 10, |r| {
             Ok(SkinEntry { slot: SlotId(r.u16()?), name: r.str()?, attachment: AttachmentId(r.u32()?) })
         })?,
         bones: r.seq("skin bone", 2, |r| Ok(BoneId(r.u16()?)))?,
+        constraints: if version >= SKIN_CONSTRAINTS_FORMAT {
+            r.seq("skin constraint", 3, read_constraint_ref)?
+        } else {
+            Vec::new()
+        },
     })
 }
 

@@ -140,6 +140,16 @@ impl SpineIr {
         self.skins.iter().position(|s| s.name == name).and_then(SkinId::from_index)
     }
 
+    /// How many constraints of `kind` there are.
+    pub fn constraint_count(&self, kind: ConstraintKind) -> usize {
+        match kind {
+            ConstraintKind::Ik => self.ik_constraints.len(),
+            ConstraintKind::Transform => self.transform_constraints.len(),
+            ConstraintKind::Path => self.path_constraints.len(),
+            ConstraintKind::Physics => self.physics_constraints.len(),
+        }
+    }
+
     pub fn animation_by_name(&self, name: &str) -> Option<&Animation> {
         self.animations.binary_search_by(|a| a.name.as_str().cmp(name)).ok().map(|i| &self.animations[i])
     }

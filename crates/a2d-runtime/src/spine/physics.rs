@@ -53,7 +53,8 @@ pub(crate) struct PhysicsState {
     scale: Spring,
     /// Time not yet stepped.
     remaining: f32,
-    /// Time that passed while the mix was 0, which the next step takes.
+    /// Time that passed while the mix was 0 or the skin left the constraint
+    /// out, which the next step takes.
     pending: f32,
 }
 
@@ -70,11 +71,16 @@ pub(crate) struct Step<'a> {
 }
 
 impl PhysicsState {
+    /// Lets time pass without a step.
+    pub(crate) fn wait(&mut self, dt: f32) {
+        self.pending += dt;
+    }
+
     /// Advances the simulation and returns the bone's new world transform.
     /// Damaged values leave the bone where it is.
     pub(crate) fn apply(&mut self, step: &Step, world: Affine2) -> Affine2 {
         if step.values.mix == 0.0 {
-            self.pending += step.dt;
+            self.wait(step.dt);
             return world;
         }
         let mut next = *self;
@@ -229,7 +235,9 @@ mod tests {
     use crate::spine::pose::{mix_mass_inverse, SkeletonPose};
     use crate::spine::GenericSpineModel;
     use a2d_core::ir::ids::{BoneId, PhysicsConstraintId};
-    use a2d_core::ir::spine::{Animation, Bone, IkConstraint, ScalarKey, SpineIr, Timeline, TransformConstraint};
+    use a2d_core::ir::spine::{
+        Animation, Bone, ConstraintKind, IkConstraint, ScalarKey, Skin, SpineIr, Timeline, TransformConstraint,
+    };
     use a2d_core::{AnimatedModel, Interpolation, PlayOptions};
     use std::sync::Arc;
     use std::time::Duration;
@@ -302,6 +310,92 @@ mod tests {
 
     fn near(got: f32, expected: f32) {
         assert!((got - expected).abs() < 1e-4, "{got} != {expected}");
+    }
+
+    #[test]
+    fn a_skin_physics_constraint_acts_only_with_a_skin_that_lists_it() {
+        let mut c = constraint();
+        (c.x, c.skin_required) = (1.0, true);
+        let mut ir = ir(c, Vec::new());
+        let mut on = Skin::new("on");
+        on.constraints = vec![(ConstraintKind::Physics, 0)];
+        ir.skins = vec![Skin::new("default"), on];
+        for (skin, x) in [("default", 6.0), ("on", 0.166667)] {
+            let mut m = model(ir.clone());
+            m.set_expression(skin).unwrap();
+            step(&mut m, 0.0);
+            m.set_position(Vec2::new(6.0, 0.0));
+            step(&mut m, FRAME);
+            near(root(&m).tx, x);
+        }
+        // Not skin required, but on a bone the skin leaves out.
+        ir.physics_constraints[0].skin_required = false;
+        ir.bones[0].skin_required = true;
+        let mut m = model(ir);
+        step(&mut m, 0.0);
+        m.set_position(Vec2::new(6.0, 0.0));
+        step(&mut m, FRAME);
+        near(root(&m).tx, 6.0);
+    }
+
+    #[test]
+    fn a_swing_has_died_down_when_its_skin_comes_back() {
+        let mut c = constraint();
+        (c.x, c.skin_required, c.damping) = (1.0, true, 0.8);
+        let mut ir = ir(c, Vec::new());
+        let mut on = Skin::new("on");
+        on.constraints = vec![(ConstraintKind::Physics, 0)];
+        ir.skins = vec![Skin::new("default"), on];
+        let mut m = model(ir);
+        m.set_expression("on").unwrap();
+        step(&mut m, 0.0);
+        m.set_position(Vec2::new(6.0, 0.0));
+        step(&mut m, FRAME);
+        assert!(root(&m).tx < 1.0, "it lags: {}", root(&m).tx);
+        m.set_expression("default").unwrap();
+        for _ in 0..60 {
+            step(&mut m, FRAME);
+        }
+        m.set_expression("on").unwrap();
+        step(&mut m, FRAME);
+        // One second of steps leaves about 0.001 of a swing of 6.
+        assert!((root(&m).tx - 6.0).abs() < 0.01, "{}", root(&m).tx);
+    }
+
+    #[test]
+    fn an_inactive_physics_constraint_leaves_the_bones_below_it_alone() {
+        let mut c = constraint();
+        (c.x, c.skin_required, c.order) = (1.0, true, 1);
+        let mut ir = ir(c, Vec::new());
+        let mut target = Bone::new("target", None);
+        target.setup.position = Vec2::new(50.0, 20.0);
+        ir.bones.push(target);
+        ir.transform_constraints.push(TransformConstraint {
+            name: "hold".into(),
+            order: 0,
+            skin_required: false,
+            bones: vec![BoneId(1)],
+            target: BoneId(2),
+            offset_rotation: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_scale_x: 0.0,
+            offset_scale_y: 0.0,
+            offset_shear_y: 0.0,
+            mix_rotate: 0.0,
+            mix_x: 1.0,
+            mix_y: 1.0,
+            mix_scale_x: 0.0,
+            mix_scale_y: 0.0,
+            mix_shear_y: 0.0,
+            relative: false,
+            local: false,
+            shortest_turn: true,
+        });
+        ir.rebuild_derived();
+        let child = model(ir).pose().bones[1].world;
+        near(child.tx, 50.0);
+        near(child.ty, 20.0);
     }
 
     #[test]

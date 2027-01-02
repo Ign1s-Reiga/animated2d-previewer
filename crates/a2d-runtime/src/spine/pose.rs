@@ -5,6 +5,7 @@
 //! "nearly identical geometry at the same timestamp" bar in spec §17.4. Where
 //! this file departs from the reference, the comment says why.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
@@ -185,6 +186,10 @@ pub struct SkeletonPose {
     animated: Vec<BoneLocal>,
     /// Which bones each constraint re-updates, derived once from the hierarchy.
     plans: Arc<UpdatePlans>,
+    /// Which bones the current skin leaves in play.
+    active_bones: Vec<bool>,
+    /// The same for constraints, indexed like `ir.constraint_order`.
+    active_constraints: Vec<bool>,
 }
 
 /// One bone to recompute after a constraint has run.
@@ -324,7 +329,10 @@ impl SkeletonPose {
             reported_unsupported: Vec::new(),
             animated: Vec::new(),
             plans,
+            active_bones: Vec::new(),
+            active_constraints: Vec::new(),
         };
+        pose.update_activity();
         pose.reset_to_setup();
         pose.update_world_transforms();
         pose
@@ -341,7 +349,55 @@ impl SkeletonPose {
     /// Switches the active skin and re-resolves every slot's attachment.
     pub fn set_skin(&mut self, skin: SkinId) {
         self.skin = skin;
+        self.update_activity();
         self.reset_attachments_to_setup();
+    }
+
+    /// Whether the current skin leaves `bone` in play; false for a bone that
+    /// does not exist.
+    pub(crate) fn bone_active(&self, bone: BoneId) -> bool {
+        self.active_bones.get(bone.index()).copied().unwrap_or(false)
+    }
+
+    /// Works out what the current skin switches on. A bone is active unless it
+    /// is skin required, and also when the skin lists it or one below it. A
+    /// constraint is active when its target bone is and, if it is skin required,
+    /// the skin lists it. The default skin's lists count like any other's.
+    fn update_activity(&mut self) {
+        let ir = &self.ir;
+        let skin = ir.skins.get(self.skin.index());
+        self.active_bones.clear();
+        self.active_bones.extend(ir.bones.iter().map(|b| !b.skin_required));
+        // Each bone is walked through once, which keeps long lists and chains linear.
+        let mut walked = vec![false; ir.bones.len()];
+        for &listed in skin.into_iter().flat_map(|s| &s.bones) {
+            let mut next = Some(listed);
+            while let Some(i) = next.map(BoneId::index).filter(|&i| walked.get(i) == Some(&false)) {
+                walked[i] = true;
+                self.active_bones[i] = true;
+                next = ir.bones[i].parent;
+            }
+        }
+        let listed: HashSet<(ConstraintKind, u16)> = skin.into_iter().flat_map(|s| &s.constraints).copied().collect();
+        let active = ir
+            .constraint_order
+            .iter()
+            .map(|entry| {
+                let i = usize::from(entry.index);
+                let target = match entry.kind {
+                    ConstraintKind::Ik => ir.ik_constraints.get(i).map(|c| (c.target, c.skin_required)),
+                    ConstraintKind::Transform => ir.transform_constraints.get(i).map(|c| (c.target, c.skin_required)),
+                    ConstraintKind::Path => {
+                        ir.path_constraints.get(i).and_then(|c| Some((ir.slot(c.target_slot)?.bone, c.skin_required)))
+                    }
+                    ConstraintKind::Physics => ir.physics_constraints.get(i).map(|c| (c.bone, c.skin_required)),
+                };
+                target.is_some_and(|(bone, required)| {
+                    self.bone_active(bone) && (!required || listed.contains(&(entry.kind, entry.index)))
+                })
+            })
+            .collect();
+        self.active_constraints = active;
     }
 
     /// Restores every animatable value to the setup pose.
@@ -772,7 +828,8 @@ impl SkeletonPose {
     }
 
     /// Applies the constraints in declared order, IK -> Transform -> Path as
-    /// the skeleton authored them.
+    /// the skeleton authored them. One the skin leaves inactive is passed over,
+    /// with its descendant update.
     ///
     /// This follows the reference runtime's update cache. After a constraint
     /// runs, the *descendants* of the bones it constrains are updated again
@@ -805,7 +862,9 @@ impl SkeletonPose {
     ///   exact where there is shear or uneven scale, or where the bone does not
     ///   inherit normally, and with the flag later updates start from them. Ours
     ///   are exact.
-    /// - `skin_required` constraints are always applied (pre-existing).
+    /// - Timelines of inactive targets are still applied, so an active bone
+    ///   below an inactive one is posed normally here, where the reference uses
+    ///   the parent's stale transform.
     ///
     /// Two details carry over from the reference on purpose:
     /// - the descendant update runs whether or not the constraint did anything
@@ -818,8 +877,17 @@ impl SkeletonPose {
     fn apply_constraints(&mut self, mut physics: Option<(&mut [PhysicsState], f32)>) {
         let ir = Arc::clone(&self.ir);
         let plans = Arc::clone(&self.plans);
-        for entry in &ir.constraint_order {
+        for (n, entry) in ir.constraint_order.iter().enumerate() {
             let i = entry.index as usize;
+            if !self.active_constraints.get(n).copied().unwrap_or(false) {
+                // Time goes on for it, or an old swing would resume with its skin.
+                if let (ConstraintKind::Physics, Some((states, dt))) = (entry.kind, &mut physics) {
+                    if let Some(state) = states.get_mut(i) {
+                        state.wait(*dt);
+                    }
+                }
+                continue;
+            }
             let steps = match entry.kind {
                 ConstraintKind::Ik => {
                     self.apply_ik(i);
@@ -3058,6 +3126,100 @@ mod tests {
 
     fn world_at(pose: &SkeletonPose, bone: usize) -> Vec2 {
         pose.bones[bone].world.translation()
+    }
+
+    // ---------------------------------------------------- skin constraints
+
+    /// Bone 3 is moved by a constraint of `kind` that the "on" skin lists, after
+    /// an always-on constraint has placed its child, bone 4, on bone 1.
+    fn skin_only(kind: ConstraintKind) -> SpineIr {
+        let mut ir = Pc::new(0).ir();
+        ir.bones.extend([
+            bone("first_target", Some(0), at(50.0, 20.0), 0.0),
+            bone("target", Some(0), at(0.0, 100.0), 0.0),
+            bone("moved", Some(0), at(0.0, 30.0), 100.0),
+            bone("child", Some(3), at(10.0, 0.0), 0.0),
+        ]);
+        ir.transform_constraints.push(world_tc(0, &[4], 1, false));
+        match kind {
+            ConstraintKind::Path => {
+                let path = &mut ir.path_constraints[0];
+                (path.order, path.bones, path.skin_required) = (1, vec![BoneId(3)], true);
+            }
+            _ => ir.path_constraints.clear(),
+        }
+        match kind {
+            ConstraintKind::Ik => {
+                ir.ik_constraints.push(IkConstraint { skin_required: true, ..ik_for(1, 3, 2) });
+            }
+            ConstraintKind::Transform => {
+                let tc = TransformConstraint { skin_required: true, ..world_tc(1, &[3], 2, false) };
+                ir.transform_constraints.push(tc);
+            }
+            _ => {}
+        }
+        let index = u16::from(kind == ConstraintKind::Transform);
+        let mut on = Skin::new("on");
+        on.constraints = vec![(kind, 99), (kind, index)];
+        ir.skins.push(on);
+        ir
+    }
+
+    const KINDS: [ConstraintKind; 3] = [ConstraintKind::Ik, ConstraintKind::Transform, ConstraintKind::Path];
+
+    /// Where the moved bone's child is, with `skin` set.
+    fn child_in(pose: &mut SkeletonPose, skin: u16) -> Vec2 {
+        pose.set_skin(SkinId(skin));
+        pose.reset_to_setup();
+        pose.update_world_transforms();
+        world_at(pose, 4)
+    }
+
+    #[test]
+    fn a_skin_constraint_acts_only_with_a_skin_that_lists_it() {
+        // Left out, it does not update the bones below it either: the child
+        // stays where the earlier constraint put it.
+        let placed = Vec2::new(50.0, 20.0);
+        let moved = [Vec2::new(0.0, 40.0), Vec2::new(10.0, 100.0), Vec2::new(10.0, 0.0)];
+        for (kind, moved) in KINDS.into_iter().zip(moved) {
+            let mut pose = built(skin_only(kind));
+            for (skin, want) in [(0, placed), (1, moved), (0, placed), (1, moved)] {
+                let got = child_in(&mut pose, skin);
+                assert!((got - want).length() < 1e-3, "{kind:?}, skin {skin}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_skin_constraint_that_no_skin_lists_never_acts() {
+        for kind in KINDS {
+            let mut ir = skin_only(kind);
+            // Another kind under the same numbers is not this one.
+            ir.skins[1].constraints = vec![(ConstraintKind::Physics, 0), (ConstraintKind::Physics, 1)];
+            assert!((child_in(&mut built(ir), 1) - Vec2::new(50.0, 20.0)).length() < 1e-3, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_constraint_with_an_inactive_target_bone_does_not_act() {
+        for kind in KINDS {
+            let mut ir = skin_only(kind);
+            ir.ik_constraints.iter_mut().for_each(|c| c.skin_required = false);
+            ir.transform_constraints.iter_mut().for_each(|c| c.skin_required = false);
+            ir.path_constraints.iter_mut().for_each(|c| c.skin_required = false);
+            // The path slot is on the root, the others aim at bone 2.
+            let target: u16 = if kind == ConstraintKind::Path { 0 } else { 2 };
+            ir.bones[usize::from(target)].skin_required = true;
+            // Without the root nothing else may be listed, as that would switch it on.
+            if target == 0 {
+                ir.transform_constraints.clear();
+            }
+            ir.skins[1].bones = vec![BoneId(target)];
+            let mut pose = built(ir);
+            let untouched = if target == 0 { Vec2::new(10.0, 30.0) } else { Vec2::new(50.0, 20.0) };
+            assert!((child_in(&mut pose, 0) - untouched).length() < 1e-3, "{kind:?} off");
+            assert!((child_in(&mut pose, 1) - untouched).length() > 1.0, "{kind:?} on");
+        }
     }
 
     #[test]

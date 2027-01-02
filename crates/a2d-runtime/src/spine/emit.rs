@@ -22,6 +22,9 @@ pub fn emit(pose: &SkeletonPose, alpha: f32, out: &mut RenderList) {
     for (z, slot_id) in pose.draw_order.iter().enumerate() {
         let Some(slot_pose) = pose.slots.get(slot_id.index()) else { continue };
         let Some(slot_data) = ir.slot(*slot_id) else { continue };
+        if !pose.bone_active(slot_data.bone) {
+            continue;
+        }
         let Some(attachment_id) = slot_pose.attachment else { continue };
         let Some(attachment) = ir.attachment(attachment_id) else { continue };
         let Some(bone) = pose.bones.get(slot_data.bone.index()) else { continue };
@@ -245,6 +248,9 @@ pub fn pose_bounds(pose: &SkeletonPose) -> Aabb {
     for slot_id in &pose.draw_order {
         let Some(slot_pose) = pose.slots.get(slot_id.index()) else { continue };
         let Some(slot_data) = ir.slot(*slot_id) else { continue };
+        if !pose.bone_active(slot_data.bone) {
+            continue;
+        }
         let Some(attachment_id) = slot_pose.attachment else { continue };
         let Some(attachment) = ir.attachment(attachment_id) else { continue };
         let Some(bone) = pose.bones.get(slot_data.bone.index()) else { continue };
@@ -324,6 +330,9 @@ pub fn bounding_box_polygon(pose: &SkeletonPose, slot: a2d_core::ir::ids::SlotId
     let ir = pose.ir();
     let slot_pose = pose.slots.get(slot.index())?;
     let slot_data = ir.slot(slot)?;
+    if !pose.bone_active(slot_data.bone) {
+        return None;
+    }
     let attachment = ir.attachment(slot_pose.attachment?)?;
     let AttachmentKind::BoundingBox(b) = &attachment.kind else { return None };
     let bone = pose.bones.get(slot_data.bone.index())?;
@@ -622,8 +631,13 @@ mod tests {
 
     /// The same after `change` was made to the pose.
     fn clipped_in(slots: &[Option<u16>], change: impl FnOnce(&mut SkeletonPose)) -> Vec<Option<u32>> {
+        clipped_rig(slots, &[], change)
+    }
+
+    /// `off` are the slots on a bone that no skin switches on.
+    fn clipped_rig(slots: &[Option<u16>], off: &[usize], change: impl FnOnce(&mut SkeletonPose)) -> Vec<Option<u32>> {
         let mut ir = SpineIr {
-            bones: vec![Bone::new("root", None)],
+            bones: vec![Bone::new("root", None), Bone { skin_required: true, ..Bone::new("off", Some(BoneId(0))) }],
             skins: vec![Skin::new("default")],
             atlas: atlas(vec![region("r", (0, 0), (10, 10), 0)]),
             ..Default::default()
@@ -639,7 +653,8 @@ mod tests {
                 }),
                 None => region_attachment(Vec2::new(10.0, 10.0)),
             };
-            ir.slots.push(Slot { setup_attachment: Some(name.clone()), ..Slot::new(&name, BoneId(0)) });
+            let bone = BoneId(u16::from(off.contains(&i)));
+            ir.slots.push(Slot { setup_attachment: Some(name.clone()), ..Slot::new(&name, bone) });
             ir.attachments.push(Attachment { name: name.clone(), kind });
             let attachment = AttachmentId(i as u32);
             ir.skins[0].entries.push(SkinEntry { slot: SlotId(i as u16), name, attachment });
@@ -686,6 +701,18 @@ mod tests {
     #[test]
     fn a_clip_is_not_ended_by_a_slot_that_holds_a_clip() {
         assert_eq!(clipped(&[Some(1), Some(2), None, None]), [Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_clip_on_an_inactive_bone_does_not_start() {
+        assert_eq!(clipped_rig(&[Some(2), None, None], &[0], |_| {}), [None, None]);
+    }
+
+    #[test]
+    fn a_clip_ends_at_its_end_slot_on_an_inactive_bone() {
+        assert_eq!(clipped_rig(&[Some(1), None, None], &[1], |_| {}), [None]);
+        // Also when that slot holds a clip, which would not end it if active.
+        assert_eq!(clipped_rig(&[Some(1), Some(2), None, None], &[1], |_| {}), [None, None]);
     }
 
     #[test]

@@ -374,7 +374,7 @@ pub(crate) mod tests {
         w.varint(1);
         w.string_ref(s("blue"));
         w.varint(0); // skin bones
-        w.varint(0).varint(0).varint(0); // skin ik/transform/path
+        w.varint(1).varint(0).varint(1).varint(0).varint(0); // skin ik, transform, no path
         w.varint(1); // slot count
         w.varint(0); // slot 0
         w.varint(1); // one entry
@@ -684,6 +684,32 @@ pub(crate) mod tests {
             other => panic!("expected a mesh, got {other:?}"),
         }
         assert!(report.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn the_constraints_a_38_skin_lists_are_read() {
+        let (ir, _) = decode_fixture(true);
+        use a2d_core::ir::spine::ConstraintKind::{Ik, Transform};
+        let blue = ir.skin_by_name("blue").expect("the extra skin");
+        assert_eq!(ir.skins[blue.index()].constraints, [(Ik, 0), (Transform, 0)]);
+    }
+
+    #[test]
+    fn a_38_skin_constraint_index_past_its_list_is_corrupt() {
+        // No skin bones, ik [0], transform [0], no path, one slot, slot 0, one entry.
+        let lists = [0u8, 1, 0, 1, 0, 0, 1, 0, 1];
+        let bytes = fixture(true);
+        let at: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i..].starts_with(&lists)).collect();
+        assert_eq!(at.len(), 1);
+        for (replacement, available) in [(&[1u8, 1, 1, 0, 0][..], 1), (&[1, 0, 1, 1, 0], 1), (&[1, 0, 1, 0, 1, 0], 0)] {
+            let mut bytes = bytes.clone();
+            bytes.splice(at[0] + 1..at[0] + 6, replacement.iter().copied());
+            let d = crate::detect::detect(&bytes).expect("detectable");
+            let err = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).unwrap_err().to_string();
+            let index = u8::from(available == 1);
+            let expected = format!("skin constraint index {index} out of range ({available} available)");
+            assert!(err.contains(&expected), "{err}");
+        }
     }
 
     #[test]

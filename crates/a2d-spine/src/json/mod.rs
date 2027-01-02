@@ -10,12 +10,14 @@ pub mod curve;
 pub mod fields;
 mod keys;
 
+use std::collections::HashMap;
+
 use a2d_core::ir::atlas::Atlas;
 use a2d_core::ir::ids::{AttachmentId, BoneId, SkinId, SlotId};
 use a2d_core::ir::spine::{
-    Attachment, AttachmentKind, Bone, BoneLocal, IkConstraint, PathConstraint, PathPositionMode, PathRotateMode,
-    PathSpacingMode, PhysicsConstraint, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr, TransformConstraint,
-    TransformInherit,
+    Attachment, AttachmentKind, Bone, BoneLocal, ConstraintKind, IkConstraint, PathConstraint, PathPositionMode,
+    PathRotateMode, PathSpacingMode, PhysicsConstraint, SkeletonMetadata, Skin, SkinEntry, Slot, SpineIr,
+    TransformConstraint, TransformInherit,
 };
 use a2d_core::ir::spine::{EventData, DEFAULT_REFERENCE_SCALE, DEFAULT_SKIN};
 use a2d_core::{BlendMode, DecodeError, Degradation, LoadReport, Rgb, Rgba, Vec2};
@@ -255,21 +257,70 @@ fn parse_blend_mode(s: &str) -> Option<BlendMode> {
     })
 }
 
+/// The names listed under `key`. An empty object counts as an empty list.
+fn name_list<'a>(f: &mut Fields<'a>, key: &'static str, context: &str) -> Result<Vec<&'a str>, DecodeError> {
+    let names = match f.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(map)) if map.is_empty() => return Ok(Vec::new()),
+        Some(value) => value,
+    };
+    let names = names.as_array().ok_or_else(|| DecodeError::corrupt(format!("{context}: `{key}` is not a list")))?;
+    let name = |v: &'a Value| {
+        v.as_str().ok_or_else(|| DecodeError::corrupt(format!("{context}: `{key}` contains a non-string entry")))
+    };
+    names.iter().map(name).collect()
+}
+
 fn read_bone_list(
     f: &mut Fields<'_>,
     ir: &SpineIr,
     context: &str,
     report: &mut LoadReport,
 ) -> Result<Vec<BoneId>, DecodeError> {
-    let Some(names) = f.array("bones") else { return Ok(Vec::new()) };
+    let names = name_list(f, "bones", context)?;
     let mut out = Vec::with_capacity(names.len());
-    for value in names {
-        let Some(name) = value.as_str() else {
-            return Err(DecodeError::corrupt(format!("{context}: `bones` contains a non-string entry")));
-        };
+    for name in names {
         match ir.bone_by_name(name) {
             Some(id) => out.push(id),
             None => report.warn(Degradation::MissingReference { kind: "constrained bone".into(), name: name.into() }),
+        }
+    }
+    Ok(out)
+}
+
+/// Where each constraint is, by kind and name; the first where a name repeats.
+fn index_constraints(ir: &SpineIr) -> HashMap<(ConstraintKind, String), u16> {
+    use ConstraintKind::{Ik, Path, Physics, Transform};
+    let ik = ir.ik_constraints.iter().map(|c| &c.name).enumerate().map(|(i, n)| (Ik, i, n));
+    let transform = ir.transform_constraints.iter().map(|c| &c.name).enumerate().map(|(i, n)| (Transform, i, n));
+    let path = ir.path_constraints.iter().map(|c| &c.name).enumerate().map(|(i, n)| (Path, i, n));
+    let physics = ir.physics_constraints.iter().map(|c| &c.name).enumerate().map(|(i, n)| (Physics, i, n));
+    let mut out = HashMap::new();
+    for (kind, i, name) in ik.chain(transform).chain(path).chain(physics) {
+        if let Ok(i) = u16::try_from(i) {
+            out.entry((kind, name.clone())).or_insert(i);
+        }
+    }
+    out
+}
+
+/// The constraints a skin lists, one list of names per kind.
+fn read_constraint_lists(
+    f: &mut Fields<'_>,
+    constraints: &HashMap<(ConstraintKind, String), u16>,
+    context: &str,
+    report: &mut LoadReport,
+) -> Result<Vec<(ConstraintKind, u16)>, DecodeError> {
+    use ConstraintKind::{Ik, Path, Physics, Transform};
+    let mut out = Vec::new();
+    for kind in [Ik, Transform, Path, Physics] {
+        let key = kind.as_str();
+        for name in name_list(f, key, context)? {
+            match constraints.get(&(kind, name.to_string())) {
+                Some(&index) => out.push((kind, index)),
+                None => report
+                    .warn(Degradation::MissingReference { kind: format!("skin {key} constraint"), name: name.into() }),
+            }
         }
     }
     Ok(out)
@@ -596,10 +647,11 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
     if merged_default {
         report.note(
             "skins: a second skin named \"default\" is merged into the default skin; where both bind a \
-             placeholder the later one wins, and the later entry's bone list replaces the earlier one",
+             placeholder the later one wins, and the later entry's bone and constraint lists replace the earlier ones",
         );
     }
 
+    let constraints = index_constraints(ir);
     for ((skin_name, attachments, meta), index) in skins.into_iter().zip(indices) {
         let skin_id = SkinId::from_index(index).ok_or_else(|| DecodeError::corrupt("skin index out of range"))?;
 
@@ -609,15 +661,8 @@ fn read_skins(f: &mut Fields<'_>, ir: &mut SpineIr, report: &mut LoadReport) -> 
             m.mark("attachments");
             let bones = read_bone_list(&mut m, ir, &format!("skins.{skin_name}"), report)?;
             ir.skins[skin_id.index()].bones = bones;
-            // Skin-scoped constraint lists are recorded but not yet applied.
-            for key in ["ik", "transform", "path", "physics"] {
-                if m.get(key).is_some() {
-                    report.warn(Degradation::UnsupportedConstraint {
-                        name: skin_name.clone(),
-                        kind: format!("skin-scoped {key}"),
-                    });
-                }
-            }
+            let constraints = read_constraint_lists(&mut m, &constraints, &format!("skins.{skin_name}"), report)?;
+            ir.skins[skin_id.index()].constraints = constraints;
             m.mark("color");
             m.finish(report);
         }
@@ -929,8 +974,11 @@ mod tests {
     fn a_later_default_entry_wins_a_shared_placeholder() {
         let bytes = skeleton(
             r#""bones":[{"name":"root"},{"name":"arm","parent":"root"}],"slots":[{"name":"body","bone":"root"}],
-               "skins":[{"name":"default","bones":["arm"],"attachments":{"body":{"shirt":{"path":"old"},"hat":{}}}},
-                        {"name":"default","attachments":{"body":{"shirt":{"path":"new"}}}}]"#,
+               "ik":[{"name":"i","bones":["arm"],"target":"root"}],
+               "transform":[{"name":"t","bones":["arm"],"target":"root"}],
+               "skins":[{"name":"default","bones":["arm"],"ik":["i"],
+                         "attachments":{"body":{"shirt":{"path":"old"},"hat":{}}}},
+                        {"name":"default","transform":["t"],"attachments":{"body":{"shirt":{"path":"new"}}}}]"#,
         );
         let (ir, report) = decode_str(&bytes);
         let shirt = ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "shirt").expect("bound");
@@ -939,6 +987,7 @@ mod tests {
         assert_eq!(shirts, 1, "the later entry replaces the earlier one");
         assert!(ir.resolve_attachment(DEFAULT_SKIN, SlotId(0), "hat").is_some(), "unshared placeholders merge");
         assert!(ir.skins[0].bones.is_empty(), "the later entry's (empty) bone list wins too");
+        assert_eq!(ir.skins[0].constraints, [(ConstraintKind::Transform, 0)]);
         assert!(report.to_string().contains("the later one wins"), "{report}");
     }
 
@@ -1427,12 +1476,44 @@ mod tests {
     }
 
     #[test]
-    fn a_skin_ik_list_is_reported() {
-        let (_, report) = decode_str(&skeleton_42(
-            r#""bones":[{"name":"root"}],"ik":[{"name":"i","bones":["root"],"target":"root","skin":true}],
-               "skins":[{"name":"a","ik":["i"]}]"#,
+    fn the_constraints_a_skin_lists_are_read() {
+        let (ir, report) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"slots":[{"name":"s","bone":"root"}],
+               "ik":[{"name":"i0","bones":["root"],"target":"root"},{"name":"i1","bones":["root"],"target":"root"}],
+               "transform":[{"name":"t","bones":["root"],"target":"root"}],
+               "path":[{"name":"p","bones":["root"],"target":"s"}],
+               "physics":[{"name":"ph","bone":"root"}],
+               "skins":[{"name":"a","physics":["ph"],"path":["p"],"transform":["t"],"ik":["i1","ghost"]},
+                        {"name":"b","ik":{}}]"#,
         ));
-        assert!(report.to_string().contains("skin-scoped ik"), "{report}");
+        use a2d_core::ir::spine::ConstraintKind::{Ik, Path, Physics, Transform};
+        assert_eq!(ir.skins[1].constraints, [(Ik, 1), (Transform, 0), (Path, 0), (Physics, 0)]);
+        assert!(ir.skins[2].constraints.is_empty());
+        let [Degradation::MissingReference { kind, name }] = report.warnings() else { panic!("{report}") };
+        assert_eq!((kind.as_str(), name.as_str()), ("skin ik constraint", "ghost"));
+    }
+
+    #[test]
+    fn a_skin_list_that_holds_or_is_something_else_is_corrupt() {
+        for (list, message) in [
+            (r#""path":[1]"#, "`path` contains a non-string entry"),
+            (r#""path":"p""#, "`path` is not a list"),
+            (r#""bones":{"0":"root"}"#, "`bones` is not a list"),
+        ] {
+            let bytes = skeleton_42(&format!(r#""bones":[{{"name":"root"}}],"skins":[{{"name":"a",{list}}}]"#));
+            let d = detect::detect(&bytes).expect("detectable");
+            let err = decode(&bytes, &d, Atlas::default(), &mut LoadReport::new()).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_skin_takes_the_first_of_two_constraints_of_a_name() {
+        let (ir, _) = decode_str(&skeleton_42(
+            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root"},{"name":"p","bone":"root"}],
+               "skins":[{"name":"a","physics":["p"]}]"#,
+        ));
+        assert_eq!(ir.skins[1].constraints, [(ConstraintKind::Physics, 0)]);
     }
 
     #[test]
@@ -1585,17 +1666,12 @@ mod tests {
     }
 
     #[test]
-    fn skin_physics_lists_are_reported_and_editor_keys_are_not() {
+    fn editor_keys_are_not_reported() {
         let (_, report) = decode_str(&skeleton_42(
             r#""bones":[{"name":"root","visible":false,"icon":"x"}],
                "slots":[{"name":"s","bone":"root","visible":false}]"#,
         ));
         assert!(report.is_empty(), "{report}");
-        let (_, report) = decode_str(&skeleton_42(
-            r#""bones":[{"name":"root"}],"physics":[{"name":"p","bone":"root","skin":true}],
-               "skins":[{"name":"a","physics":["p"]}]"#,
-        ));
-        assert!(report.to_string().contains("skin-scoped physics"), "{report}");
     }
 
     #[test]
