@@ -1452,16 +1452,16 @@ impl SkeletonPose {
             let delta = next - here;
 
             if pose.mix_rotate != 0.0 {
-                // A chain aims at the next sample; a degenerate gap has no
-                // direction of its own, so the path tangent stands in.
+                // A chain aims at the next sample.
                 let aim = if tangents {
                     // Tangent mode follows the path itself rather than the
                     // shape of the chain.
                     samples[i].angle
-                } else if delta.length_squared() < PATH_EPSILON * PATH_EPSILON {
-                    // Two samples coincide, so there is no direction between
-                    // them; the path's own direction stands in.
-                    samples.get(i + 1).map_or(samples[i].angle, |s| s.angle)
+                } else if spaces[i + 1] < PATH_EPSILON {
+                    // The next sample is no further along, so the path's own
+                    // direction stands in. The gap says so and not `delta`,
+                    // which starts at the tip of the bone before.
+                    samples[i + 1].angle
                 } else {
                     delta.angle_rad()
                 };
@@ -2778,6 +2778,32 @@ mod tests {
         pc.position = -15.0;
         let pose = pc.pose();
         assert_close(pose.bones[1].world.translation().x, -15.0, "before the start");
+    }
+
+    #[test]
+    fn a_chain_without_gaps_follows_the_path_instead_of_turning_back() {
+        for spacing in [0.0, -5.0] {
+            let pc =
+                Pc { rotate_mode: PathRotateMode::Chain, position: 20.0, spacing, bone_length: 30.0, ..Pc::new(3) };
+            // Each tip lies ahead of where the next bone is sampled.
+            for bone in &pc.pose().bones[1..] {
+                assert_close(bone.world.a, 1.0, "along the path");
+            }
+        }
+    }
+
+    #[test]
+    fn around_a_corner_a_chain_aims_at_the_next_bone_or_along_the_path_there() {
+        let turned = |position, spacing| {
+            let (rotate_mode, vertices) = (PathRotateMode::Chain, square_path(100.0));
+            let pc = Pc { rotate_mode, vertices, closed: true, position, spacing, ..Pc::new(1) };
+            let world = pc.pose().bones[1].world;
+            world.c.atan2(world.a).to_degrees()
+        };
+        // From ten before the corner to ten after it.
+        assert_close(turned(90.0, 20.0), 45.0, "towards the next");
+        // The other way round: along the edge before the corner.
+        assert_close(turned(110.0, -20.0), 0.0, "along the path at the next");
     }
 
     #[test]
