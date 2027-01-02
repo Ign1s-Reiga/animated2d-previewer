@@ -1725,12 +1725,10 @@ impl PathGeometry {
             });
         }
 
-        let mut index = 0;
-        while index + 1 < self.ends.len() && distance > self.ends[index] {
-            index += 1;
-        }
+        // By halving, as every bone of a constraint asks and a path can have very many curves.
+        let index = self.ends.partition_point(|end| distance > *end);
         let start = if index == 0 { 0.0 } else { self.ends[index - 1] };
-        let span = self.ends[index] - start;
+        let span = self.ends.get(index)? - start;
         let fraction = if span > PATH_EPSILON { (distance - start) / span } else { 0.0 };
 
         let curve = self.curves.get(index)?;
@@ -2819,6 +2817,24 @@ mod tests {
             for bone in &pc.pose().bones[1..] {
                 assert_close(bone.world.a, 1.0, "along the path");
             }
+        }
+    }
+
+    #[test]
+    fn a_corner_belongs_to_the_curve_before_it() {
+        // 30 to the right, 30 up, 30 to the right again.
+        let corners = [(0.0, 0.0), (30.0, 0.0), (30.0, 30.0), (60.0, 30.0)].map(|(x, y)| Vec2::new(x, y));
+        let mut world = vec![corners[0]];
+        for pair in corners.windows(2) {
+            let step = (pair[1] - pair[0]) * (1.0 / 3.0);
+            world.extend([pair[0], pair[0] + step, pair[1] - step]);
+        }
+        world.extend([corners[3]; 2]);
+        let angle = |path: &PathGeometry, distance| path.sample(distance).expect("on the path").angle.to_degrees();
+        for lengths in [&[][..], &[30.0, 60.0, 90.0]] {
+            let path = PathGeometry::measure(&world, false, lengths.is_empty(), lengths);
+            let angles = [0.0, 30.0, 30.1, 60.0, 60.1, 90.0].map(|d| angle(&path, d).round());
+            assert_eq!(angles, [0.0, 0.0, 90.0, 90.0, 0.0, 0.0], "{lengths:?}");
         }
     }
 
