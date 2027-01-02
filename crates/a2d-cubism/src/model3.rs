@@ -23,6 +23,7 @@ pub struct Model3 {
     /// of an entry that is not a path.
     pub textures: Vec<Option<String>>,
     pub physics: Option<String>,
+    pub pose: Option<String>,
     /// Every motion entry, in group name order and then list order.
     pub motions: Vec<MotionRef>,
     pub hit_areas: Vec<HitAreaRef>,
@@ -203,9 +204,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
             "an expression list is present and not applied (expressions are not supported): {expressions} listed"
         ));
     }
-    if !optional::<String>(refs.pose, "Pose", report).is_empty() {
-        report.note("a pose file is listed and not applied (poses are not supported)");
-    }
+    let pose: String = optional(refs.pose, "Pose", report);
     if !optional::<String>(refs.user_data, "UserData", report).is_empty() {
         report.note("a user data file is listed and not applied (user data is not supported)");
     }
@@ -246,6 +245,7 @@ pub fn parse(text: &str, report: &mut LoadReport) -> Result<Model3, DecodeError>
         moc: refs.moc,
         textures: textures.into_iter().enumerate().map(|(i, v)| entry(v, &format!("Textures[{i}]"), report)).collect(),
         physics: (!physics.is_empty()).then_some(physics),
+        pose: (!pose.is_empty()).then_some(pose),
         motions: motions
             .into_iter()
             .map(|(group, i, m)| {
@@ -307,6 +307,7 @@ mod tests {
             \"HitAreas\":[{\"Id\":\"HitHead\",\"Name\":\"Head\"}]}",
         );
         assert_eq!((model.moc.as_str(), model.physics.as_deref()), ("m.moc3", Some("p.json")));
+        assert_eq!(model.pose.as_deref(), Some("pose.json"));
         assert_eq!(model.textures, [Some("b.png".to_string()), Some("a.png".to_string())]);
         assert_eq!(model.motions.iter().map(|m| m.group.as_str()).collect::<Vec<_>>(), ["a", "z"]);
         let motions: Vec<_> = model.motions.iter().map(|m| (m.file.as_str(), m.fade_in, m.fade_out)).collect();
@@ -317,7 +318,6 @@ mod tests {
             "model FileReferences: ignored unknown key `New`",
             "model Motions: ignored unknown key `Extra`",
             "expressions are not supported): 2 listed",
-            "a pose file",
             "a user data file",
             "the EyeBlink group names 2 parameter(s) a host may blink by itself",
             "1 motion sound(s)",
@@ -325,7 +325,7 @@ mod tests {
             assert!(notes.iter().any(|n| n.contains(wanted)), "{wanted}: {notes:?}");
         }
         assert_eq!((model.lip_sync, model.eye_blink), (vec!["M".into()], vec!["L".into(), "R".into()]));
-        assert_eq!(notes.len(), 8, "{notes:?}");
+        assert_eq!(notes.len(), 7, "{notes:?}");
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub fn model() -> CubismIr {
         underlay: None,
         look: None,
         hit_areas: Vec::new(),
+        part_pose: None,
         drawables: vec![
             Drawable {
                 id: "ArtMesh1".into(),

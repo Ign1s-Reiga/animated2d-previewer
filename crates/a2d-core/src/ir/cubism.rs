@@ -541,6 +541,27 @@ pub struct CubismIr {
     /// empty list means the source declared none (or a package written before
     /// they were stored is read).
     pub hit_areas: Vec<HitArea>,
+    /// Groups of parts of which one shows at a time. `None` when the source has
+    /// no pose file, or when a package older than format 25 is read.
+    pub part_pose: Option<PartPose>,
+}
+
+/// Which parts stand in for each other, and how long a switch takes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartPose {
+    /// Seconds a newly chosen part takes to appear; 0 switches at once.
+    pub fade: f32,
+    /// One part of each group shows at a time; the first one to begin with.
+    pub groups: Vec<Vec<PosePart>>,
+}
+
+/// One part of a [`PartPose`] group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PosePart {
+    /// Index into [`CubismIr::part_ids`].
+    pub part: u32,
+    /// Parts that always take this one's opacity, as indices into the same.
+    pub links: Vec<u32>,
 }
 
 /// How many parameters of one keyform binding are blended at once; see

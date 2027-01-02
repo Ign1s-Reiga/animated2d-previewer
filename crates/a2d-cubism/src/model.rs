@@ -54,6 +54,11 @@
 //! survives a change of motion. [`AnimatedModel::pose_at`] replays it from rest
 //! so that a pose stays a function of the timestamp alone.
 //!
+//! A model's pose ([`CubismIr::part_pose`]) keeps one part of each of its groups
+//! shown. Part curves no longer set the opacity of the parts it names: they
+//! choose which part of a group shows, and the chosen one fades in over the
+//! pose's own time, whatever crossfade is running.
+//!
 //! When no motion is playing, [`AnimatedModel::update`] drives a small idle of
 //! its own, from Cubism's conventional parameter names. That is **synthetic
 //! motion**, not the character's: it exists so a viewer shows something alive
@@ -73,6 +78,7 @@ use crate::eval::{partial_stretches, pose_shown, separate_states, unseen_paramet
 use crate::look::LookState;
 use crate::moc3::CubismIr;
 use crate::motion::{wrap_time, MotionPlayer};
+use crate::part_pose::PartPoseState;
 use crate::physics::PhysicsState;
 
 /// Cubism's conventional parameter names, and how the idle moves each.
@@ -155,7 +161,7 @@ fn default_value(ir: &CubismIr, i: usize) -> f32 {
 }
 
 /// One value per parameter, then one per part, all at rest.
-fn default_values(ir: &CubismIr) -> Vec<f32> {
+pub(crate) fn default_values(ir: &CubismIr) -> Vec<f32> {
     (0..ir.parameters.len() + ir.part_ids.len()).map(|i| default_value(ir, i)).collect()
 }
 
@@ -234,6 +240,8 @@ pub struct GenericCubismModel {
     expressions: Vec<ExpressionInfo>,
     /// The physics simulation, if the model has a rig with anything to simulate.
     physics: Option<PhysicsState>,
+    /// Which part of each pose group shows and how far in, when the model has a pose.
+    part_pose: Option<PartPoseState>,
     /// The look-at rig and its smoothing, when the model has a usable one.
     look: Option<LookState>,
     /// The presentation scale from [`AnimatedModel::set_scale`]; a negative
@@ -283,6 +291,7 @@ impl GenericCubismModel {
             .as_ref()
             .and_then(|rig| LookState::new(rig, &moc.parameters, &moc.canvas))
             .filter(|state| !state.is_empty());
+        let part_pose = PartPoseState::new(&moc);
         let underlay = moc
             .underlay
             .as_ref()
@@ -304,6 +313,7 @@ impl GenericCubismModel {
             stretches,
             expressions: Vec::new(),
             physics,
+            part_pose,
             look,
             scale: a2d_core::Vec2::ONE,
             look_target: None,
@@ -319,6 +329,8 @@ impl GenericCubismModel {
             // frame 0 rather than bare defaults until then.
             model.step_physics(0.0);
         }
+        model.settle_pose();
+        model.write_pose();
         // Complete, so that `unstable` covers every drawable right after loading.
         model.pose = model.full_pose();
         model
@@ -372,9 +384,19 @@ impl GenericCubismModel {
             // poses more than a cut, once per fade.
             let [start, half] = [0.0, mix / 2.0].map(|at| {
                 let mut values = self.base_values();
-                if let Some(mut player) = self.motion.clone() {
+                let mut incoming = self.motion.clone();
+                if let Some(player) = &mut incoming {
                     player.advance(&self.moc, at);
                     player.apply(&self.moc, &mut values);
+                }
+                // The parts the pose would settle on once this motion has chosen.
+                if let Some(mut pose) = self.part_pose.clone() {
+                    [self.underlay.as_ref(), incoming.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .for_each(|p| pose.follow(&self.moc, p));
+                    pose.step(f32::INFINITY);
+                    pose.write(values.get_mut(self.moc.parameters.len()..).unwrap_or_default());
                 }
                 pose_shown(&self.moc, &values).opacities
             });
@@ -558,7 +580,44 @@ impl GenericCubismModel {
         look.set_target(own);
     }
 
+    /// Lets the playing motions' part curves choose among the pose's parts, the
+    /// incoming one last so that it decides at once.
+    fn choose_parts(&mut self) {
+        let Some(pose) = &mut self.part_pose else { return };
+        let outgoing = match &self.fading {
+            Some(Fade { from: FadeFrom::Player(player), .. }) => Some(player),
+            _ => None,
+        };
+        let players = [self.underlay.as_ref(), outgoing, self.motion.as_ref()];
+        players.into_iter().flatten().for_each(|p| pose.follow(&self.moc, p));
+    }
+
+    /// Chooses the parts and fades the pose on by `dt` seconds.
+    fn step_pose(&mut self, dt: f32) {
+        self.choose_parts();
+        if let Some(pose) = &mut self.part_pose {
+            pose.step(dt);
+        }
+    }
+
+    /// The pose as if the motions playing now had always been: no fade under way,
+    /// and nothing left of what an earlier motion chose.
+    fn settle_pose(&mut self) {
+        if let Some(pose) = &mut self.part_pose {
+            pose.reset();
+        }
+        self.step_pose(f32::INFINITY);
+    }
+
+    /// Puts the pose's opacities over what the curves wrote for its parts.
+    fn write_pose(&mut self) {
+        if let (Some(pose), Some(parts)) = (&self.part_pose, self.values.get_mut(self.moc.parameters.len()..)) {
+            pose.write(parts);
+        }
+    }
+
     fn repose(&mut self) {
+        self.write_pose();
         self.pose = pose_shown(&self.moc, &self.values);
     }
 }
@@ -605,6 +664,8 @@ impl AnimatedModel for GenericCubismModel {
                     player.detach_at(&self.moc, at);
                     player.advance(&self.moc, over);
                 }
+                // A cut keeps nothing of the outgoing motion but what it chose.
+                self.choose_parts();
                 self.start_motion(next.index, next.looping, next.speed, next.mix);
                 // Carry the time past `at` into the new motion and the fade, so
                 // the result does not depend on where the step boundaries fell.
@@ -623,6 +684,7 @@ impl AnimatedModel for GenericCubismModel {
                 if let Some(player) = &mut self.motion {
                     player.hold_end(&self.moc);
                 }
+                self.choose_parts();
                 self.start_motion(next.index, next.looping, next.speed, next.mix);
                 // Carry the time that was past the old pass's end into the new
                 // one, so the handover does not stall for the overshoot.
@@ -638,6 +700,7 @@ impl AnimatedModel for GenericCubismModel {
             // A motion that does not loop leaves the track empty (see
             // `PlayOptions::once`) once its final frame has been shown.
             self.write_motion_values();
+            self.step_pose(step);
             self.motion = None;
             self.fading = None;
             self.step_physics(step);
@@ -645,7 +708,9 @@ impl AnimatedModel for GenericCubismModel {
             return Ok(());
         }
 
-        let driven = self.underlay.is_some() || self.physics.is_some() || self.look.is_some();
+        // A pose may still be fading after its motion has gone.
+        let driven =
+            self.underlay.is_some() || self.physics.is_some() || self.look.is_some() || self.part_pose.is_some();
         if self.motion.is_none() && self.idle.is_empty() && !driven {
             // Nothing drives anything: only repose if something was left off rest.
             if self.values.iter().enumerate().any(|(i, v)| *v != default_value(&self.moc, i)) {
@@ -654,6 +719,8 @@ impl AnimatedModel for GenericCubismModel {
             }
             return Ok(());
         }
+        // Before a finished fade is dropped, so its outgoing motion has its say.
+        self.choose_parts();
         if self.motion.is_some() {
             // The motion owns its parameters, and the idle stays off so the two
             // never fight over one.
@@ -672,6 +739,9 @@ impl AnimatedModel for GenericCubismModel {
             }
         }
         self.step_physics(step);
+        if let Some(pose) = &mut self.part_pose {
+            pose.step(step);
+        }
         self.repose();
         Ok(())
     }
@@ -793,6 +863,7 @@ impl AnimatedModel for GenericCubismModel {
             self.apply_look();
         }
         self.look = saved_look;
+        self.settle_pose();
         self.repose();
         Ok(())
     }
@@ -932,6 +1003,7 @@ impl AnimatedModel for GenericCubismModel {
         self.fading = None;
         self.pending = None;
         self.physics = None;
+        self.part_pose = None;
         self.look = None;
     }
 
@@ -1051,7 +1123,7 @@ mod tests {
         assert!(m.elapsed <= 1.0, "a blocked host must not teleport the idle: {}", m.elapsed);
     }
 
-    use a2d_core::ir::cubism::{CurveKey, Motion, MotionCurve};
+    use a2d_core::ir::cubism::{CurveKey, KeyformBinding, Motion, MotionCurve, ParameterBinding, PartPose, PosePart};
 
     fn k(time: f32, value: f32, slope: f32) -> CurveKey {
         CurveKey { time, value, in_slope: slope, out_slope: slope, stepped: false }
@@ -3276,6 +3348,227 @@ mod tests {
 
     fn part_hold(name: &str, v: f32) -> Motion {
         parts_motion(name, vec![k(0.0, v, 0.0), k(1.0, v, 0.0)])
+    }
+
+    /// Parts A and B take turns over half a second, C is on its own; one drawable
+    /// in A and one in B.
+    fn with_pose_ir(motions: Vec<Motion>) -> CubismIr {
+        let bytes = crate::moc3::tests::Builder::new().drawables(2).build();
+        let mut ir: CubismIr = Moc3::parse(&bytes).expect("should parse").into();
+        ir.part_ids = vec!["A".into(), "B".into(), "C".into()];
+        ir.part_parents.clear();
+        ir.drawables[0].part = Some(0);
+        ir.drawables[1].part = Some(1);
+        let entry = |part| PosePart { part, links: Vec::new() };
+        ir.part_pose = Some(PartPose { fade: 0.5, groups: vec![vec![entry(0), entry(1)]] });
+        ir.motions = motions;
+        ir
+    }
+
+    fn with_pose(motions: Vec<Motion>) -> GenericCubismModel {
+        GenericCubismModel::load(with_pose_ir(motions), "test")
+    }
+
+    /// A motion holding each part curve at its value.
+    fn parts_held(name: &str, parts: &[(&str, f32)]) -> Motion {
+        let curve = |&(target, v): &(&str, f32)| MotionCurve {
+            target: target.into(),
+            keys: vec![k(0.0, v, 0.0), k(1.0, v, 0.0)],
+            ..MotionCurve::default()
+        };
+        Motion { name: name.into(), duration: 1.0, part_curves: parts.iter().map(curve).collect(), ..Motion::default() }
+    }
+
+    fn ab(m: &GenericCubismModel) -> [f32; 2] {
+        [m.pose().opacities[0], m.pose().opacities[1]]
+    }
+
+    #[track_caller]
+    fn assert_ab(m: &GenericCubismModel, a: f32, b: f32) {
+        let got = ab(m);
+        assert!((got[0] - a).abs() < 1e-5 && (got[1] - b).abs() < 1e-5, "{got:?}, expected {a} / {b}");
+    }
+
+    #[test]
+    fn a_pose_shows_its_first_part_without_any_motion() {
+        let mut m = with_pose(Vec::new());
+        assert_eq!(ab(&m), [1.0, 0.0]);
+        let mut list = RenderList::new();
+        m.emit(&mut list);
+        assert_eq!(list.meshes().len(), 1);
+        m.idle.clear();
+        m.update(Duration::from_millis(50)).expect("update");
+        assert_eq!(ab(&m), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_part_curve_chooses_and_the_choice_stays_without_one() {
+        let mut m = with_pose(vec![hold("Idle", "ParamAngleX", 1.0), parts_held("B", &[("B", 1.0), ("A", 0.0)])]);
+        m.play_animation("B", PlayOptions::looping()).expect("known");
+        assert_ab(&m, 1.0, 0.0);
+        step(&mut m, 0.05);
+        assert_ab(&m, 0.9, 0.1);
+        step(&mut m, 0.05);
+        assert_ab(&m, 0.8125, 0.2);
+        m.play_animation("Idle", PlayOptions::looping()).expect("known");
+        step(&mut m, 0.15);
+        assert_ab(&m, 0.7, 0.5);
+        m.stop_animation("Idle");
+        m.idle.clear();
+        step(&mut m, 0.25);
+        assert_ab(&m, 0.0, 1.0);
+    }
+
+    #[test]
+    fn the_incoming_motion_chooses_at_once_whatever_the_crossfade_weighs() {
+        let a = parts_held("Idle", &[("A", 1.0), ("B", 0.0)]);
+        let mut m = with_pose(vec![a, parts_held("B", &[("B", 1.0), ("A", 0.0)])]);
+        m.play_animation("B", mix(2.0)).expect("known");
+        step(&mut m, 0.25);
+        assert_ab(&m, 0.7, 0.5);
+    }
+
+    #[test]
+    fn the_underlay_chooses_only_where_the_playing_motion_does_not() {
+        let under = parts_held("Clouds", &[("B", 1.0), ("A", 0.0)]);
+        for (idle, want) in [
+            (parts_held("Idle", &[("A", 1.0), ("B", 0.0)]), [1.0, 0.0]),
+            (hold("Idle", "ParamAngleX", 1.0), [0.0, 1.0]),
+        ] {
+            let mut ir = with_pose_ir(vec![idle, under.clone()]);
+            ir.underlay = Some("Clouds".into());
+            let mut m = GenericCubismModel::load(ir, "test");
+            assert_eq!(ab(&m), want, "settled on load");
+            step(&mut m, 0.25);
+            assert_eq!(ab(&m), want);
+        }
+    }
+
+    #[test]
+    fn a_motion_that_ends_mid_fade_still_chooses_and_the_fade_goes_on() {
+        let mut short = parts_held("B", &[("B", 1.0), ("A", 0.0)]);
+        short.duration = 0.1;
+        let mut m = with_pose(vec![hold("Idle", "ParamAngleX", 1.0), short]);
+        m.idle.clear();
+        m.play_animation("B", PlayOptions::once()).expect("known");
+        step(&mut m, 0.25);
+        assert!(m.motion.is_none());
+        assert_ab(&m, 0.7, 0.5);
+        step(&mut m, 0.25);
+        assert_ab(&m, 0.0, 1.0);
+    }
+
+    /// Shows A and, from half a second on, B.
+    fn switching(name: &str) -> Motion {
+        let stepped = |v| CurveKey { stepped: true, ..k(0.0, v, 0.0) };
+        let mut motion = parts_held(name, &[("A", 0.0), ("B", 0.0)]);
+        motion.part_curves[0].keys = vec![stepped(1.0), k(0.5, 0.0, 0.0)];
+        motion.part_curves[1].keys = vec![stepped(0.0), k(0.5, 1.0, 0.0)];
+        motion
+    }
+
+    #[test]
+    fn the_outgoing_motion_chooses_to_the_last_step_of_the_crossfade() {
+        let mut m = with_pose(vec![switching("Idle"), hold("Next", "ParamAngleX", 1.0)]);
+        m.update(Duration::from_millis(400)).expect("update");
+        m.play_animation("Next", mix(0.25)).expect("known");
+        assert_ab(&m, 1.0, 0.0);
+        m.update(Duration::from_millis(250)).expect("update");
+        assert!(m.fading.is_none(), "the fade ended in this step");
+        assert_ab(&m, 0.7, 0.5);
+    }
+
+    #[test]
+    fn a_cut_to_a_queued_motion_keeps_the_last_choice_of_the_one_before() {
+        for at in [None, Some(0.75)] {
+            let mut m = with_pose(vec![switching("Once"), hold("Next", "ParamAngleX", 1.0)]);
+            m.play_animation("Once", PlayOptions::once()).expect("known");
+            let mut next = PlayOptions::looping().queued();
+            next.handover_at = at.map(Duration::from_secs_f32);
+            m.play_animation("Next", next).expect("known");
+            m.update(Duration::from_millis(400)).expect("update");
+            assert_ab(&m, 1.0, 0.0);
+            // One step past both the switch and the end.
+            m.update(Duration::from_millis(700)).expect("update");
+            assert!(m.fading.is_none() && m.pending.is_none(), "{at:?}");
+            assert_ab(&m, 0.0, 1.0);
+        }
+    }
+
+    #[test]
+    fn the_underlay_chooses_again_once_the_motion_has_ended() {
+        let mut ir = with_pose_ir(vec![
+            parts_held("A", &[("A", 1.0), ("B", 0.0)]),
+            parts_held("Clouds", &[("B", 1.0), ("A", 0.0)]),
+        ]);
+        ir.underlay = Some("Clouds".into());
+        let mut m = GenericCubismModel::load(ir, "test");
+        m.play_animation("A", PlayOptions::once()).expect("known");
+        m.update(Duration::from_secs(1)).expect("update");
+        assert!(m.motion.is_none());
+        assert_ab(&m, 1.0, 0.0);
+        m.update(Duration::from_millis(250)).expect("update");
+        assert_ab(&m, 0.7, 0.5);
+    }
+
+    #[test]
+    fn a_part_outside_the_pose_follows_its_curve_and_the_crossfade() {
+        let mut m = with_pose(vec![parts_held("Idle", &[("C", 1.0)]), parts_held("Off", &[("C", 0.0)])]);
+        m.play_animation("Off", mix(1.0)).expect("known");
+        step(&mut m, 0.5);
+        let c = m.values[m.moc.parameters.len() + 2];
+        assert!((c - 0.5).abs() < 1e-5, "{c}");
+        step(&mut m, 0.5);
+        assert_eq!(m.values[m.moc.parameters.len() + 2], 0.0);
+    }
+
+    #[test]
+    fn pose_at_settles_the_pose_the_same_way_every_time() {
+        let mut m = with_pose(vec![hold("Idle", "ParamAngleX", 1.0), switching("Switch")]);
+        m.pose_at("Switch", 0.5).expect("known");
+        assert_eq!(ab(&m), [0.0, 1.0], "no fade");
+        let settled = m.full_pose();
+        // What `Switch` chose does not carry over to a motion that chooses nothing.
+        m.pose_at("Idle", 0.5).expect("known");
+        assert_eq!(ab(&m), [1.0, 0.0]);
+        m.pose_at("Switch", 0.25).expect("known");
+        assert_eq!(ab(&m), [1.0, 0.0]);
+        // Nor does a fade under way.
+        m.pose_at("Switch", 0.5).expect("known");
+        m.play_animation("Idle", PlayOptions::looping()).expect("known");
+        step(&mut m, 0.1);
+        for _ in 0..2 {
+            m.pose_at("Switch", 0.5).expect("known");
+            assert_eq!(m.full_pose(), settled);
+        }
+    }
+
+    /// `ParamAngleX` half way through a fade from -30 to `to`, with only the
+    /// drawable in B following it.
+    fn fade_over_part_b(to: Motion) -> f32 {
+        let mut ir = with_pose_ir(vec![hold("Idle", "ParamAngleX", -30.0), to]);
+        ir.parameter_bindings = vec![ParameterBinding { parameter: 0, keys: vec![-30.0, 30.0] }];
+        ir.keyform_bindings = [vec![], vec![0]].map(|axes| KeyformBinding { axes }).to_vec();
+        ir.drawables[0].keyform_binding = 0;
+        ir.drawables[1].keyform_binding = 1;
+        ir.rotation_deformers[0].keyform_binding = 0;
+        ir.warp_deformers[0].keyform_binding = 0;
+        ir.glues.clear();
+        let mut m = GenericCubismModel::load(ir, "test");
+        m.play_animation("Turn", mix(1.0)).expect("known");
+        step(&mut m, 0.25);
+        value(&m, "ParamAngleX")
+    }
+
+    #[test]
+    fn a_crossfade_sees_the_parts_that_the_pose_will_show() {
+        // A stays: nothing in sight follows the parameter, so it changes half way.
+        assert_eq!(fade_over_part_b(hold("Turn", "ParamAngleX", 30.0)), -30.0);
+        // The incoming motion brings B in, so the change can be seen.
+        let mut turn = hold("Turn", "ParamAngleX", 30.0);
+        turn.part_curves = parts_held("", &[("B", 1.0), ("A", 0.0)]).part_curves;
+        let got = fade_over_part_b(turn);
+        assert!(got > -30.0 && got < 30.0, "{got}");
     }
 
     #[test]

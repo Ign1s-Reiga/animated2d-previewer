@@ -333,11 +333,20 @@ impl Package {
                 && matches!(self.model, PackageModel::Spine(_))
                 && w.contains("skin-scoped ")
         };
+        // Such a package recorded that a pose file was not applied, and did not
+        // store it. Frozen wording from old manifests.
+        let lost_pose = |w: &str| {
+            self.manifest.format_version < 25
+                && matches!(self.model, PackageModel::Cubism(_))
+                && w.contains("a pose file is listed and not applied")
+        };
         let mut report = LoadReport::new();
         for warning in &self.manifest.import_warnings {
             // The notes below say it better than the recorded warning.
             let replaced =
-                lost_groups(warning) || lost_rate(warning) || lost_blend(warning) || lost_skin_constraints(warning);
+                [&lost_groups as &dyn Fn(&str) -> bool, &lost_rate, &lost_blend, &lost_skin_constraints, &lost_pose]
+                    .iter()
+                    .any(|lost| lost(warning));
             if !derived.contains(warning) && !replaced {
                 report.note(format!("recorded at import: {warning}"));
             }
@@ -370,6 +379,12 @@ impl Package {
             report.note(
                 "this package predates stored skin constraints (format 24): constraints of one skin act in every \
                  skin; re-import the source to include them",
+            );
+        }
+        if self.manifest.import_warnings.iter().any(|w| lost_pose(w)) {
+            report.note(
+                "this package predates stored poses (format 25): parts that stand in for each other may show \
+                 together; re-import the source to include the pose",
             );
         }
         // Likewise part opacity. Such a package either recorded that its curves
@@ -1147,8 +1162,8 @@ mod tests {
     #[test]
     fn writers_always_write_the_current_version() {
         let bytes = Package::from_spine(rich_ir(), "Hero").encode_model().unwrap();
-        assert_eq!(FORMAT_VERSION, 24);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 24);
+        assert_eq!(FORMAT_VERSION, 25);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 25);
     }
 
     #[test]
@@ -1457,6 +1472,22 @@ mod tests {
         assert!(!text.contains(old), "the note replaces the recorded warning: {text}");
         let text = notes(FORMAT_VERSION);
         assert!(text.contains(old) && !text.contains("predates stored skin constraints"), "{text}");
+    }
+
+    #[test]
+    fn an_older_package_whose_pose_file_was_not_applied_is_told_to_re_import() {
+        let old = "a pose file is listed and not applied (poses are not supported)";
+        let notes = |format_version: u32| {
+            let mut package = Package::from_cubism(a2d_core::ir::cubism::CubismIr::default(), "Hero", "x");
+            package.manifest.format_version = format_version;
+            package.manifest.import_warnings = vec![old.to_string()];
+            package.validate().to_string()
+        };
+        let text = notes(24);
+        assert!(text.contains("predates stored poses (format 25)"), "{text}");
+        assert!(!text.contains(old), "the note replaces the recorded warning: {text}");
+        let text = notes(FORMAT_VERSION);
+        assert!(text.contains(old) && !text.contains("predates stored poses"), "{text}");
     }
 
     #[test]

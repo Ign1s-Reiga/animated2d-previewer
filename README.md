@@ -17,7 +17,7 @@
 | `unity_cubism` | Unity AssetBundle に同梱された Cubism モデル |
 | `spine_bytes` | `.skel.bytes` / `.atlas.txt` / `.png` で配布される Spine スケルトン |
 | `unity_spine` | Unity AssetBundle に同梱された Spine リグ（立ち絵・idle のみ） |
-| `cubism_files` | `.model3.json` と `.moc3` / テクスチャ / モーション / 物理のファイル群（フォルダ） |
+| `cubism_files` | `.model3.json` と `.moc3` / テクスチャ / モーション / 物理 / ポーズのファイル群（フォルダ） |
 | `generic` | 素の Spine JSON / バイナリ / atlas |
 
 ---
@@ -59,7 +59,8 @@ Spine と Cubism の両方をインポートし、同じ透過デスクトップ
 - Spine: 3.8 より前のバイナリ、4.3 以降、4.2 のベータ版（4.2.48 より前）で書き出したバイナリ。
   3.5 より前の JSON は一部のみ対応します（古い形式の重み付きメッシュと当たり判定ボックスは読み込めず、
   メッシュ変形と反転は警告を出して無視します）。
-- Cubism: 表情、ポーズ、モデル単位のカーブ（不透明度。まばたきとリップシンクは
+- Cubism: 表情、AssetBundle のポーズ（`.model3.json` のフォルダの `pose3.json` は反映します。
+  公式ランタイムとは未比較です）、モデル単位のカーブ（不透明度。まばたきとリップシンクは
   `.model3.json` のフォルダでは反映し、AssetBundle では未対応）、作者が設定したモーションのフェード
   時間（クロスフェードはビューアの既定時間を使います。AnimatorController の遷移で既定
   モーションへ戻る場合だけは元の時間を使います。`.model3.json` のフォルダでは、終わりの
@@ -261,7 +262,7 @@ character.a2dpack/
 
 ```json
 {
-  "formatVersion": 24,
+  "formatVersion": 25,
   "modelType": "spine",
   "sourceGame": "spine_bytes",
   "sourceFormat": "spine-3.8",

@@ -8,7 +8,7 @@
 //! plays. Authored fades are stored in the IR but not applied here; crossfades
 //! between motions are the model's business (`GenericCubismModel`).
 
-use a2d_core::ir::cubism::{CubismIr, CurveKey, Parameter};
+use a2d_core::ir::cubism::{CubismIr, CurveKey, Motion, Parameter};
 
 /// Samples a curve at `t` seconds.
 ///
@@ -244,25 +244,34 @@ impl MotionPlayer {
     /// Part opacities, clamped to 0..1, go after the parameters in `values`.
     pub fn apply(&self, ir: &CubismIr, values: &mut [f32]) {
         let Some(m) = ir.motions.get(self.motion) else { return };
-        let value = |keys: &[CurveKey], repeat: Option<&Parameter>| {
-            if self.gap > 0.0 {
-                sample_closing(keys, self.time, m.duration + self.gap, repeat)
-            } else {
-                sample(keys, self.time)
-            }
-        };
         for &(ci, pi, repeats) in &self.bindings {
             let (Some(curve), Some(param)) = (m.curves.get(ci), ir.parameters.get(pi)) else { continue };
-            let Some(v) = value(&curve.keys, repeats.then_some(param)) else { continue };
+            let Some(v) = self.value(m, &curve.keys, repeats.then_some(param)) else { continue };
             if let Some(slot) = values.get_mut(pi) {
                 *slot = if repeats { param.wrap(v) } else { param.clamp(v) };
             }
         }
-        for &(ci, part) in &self.part_bindings {
-            let Some(v) = m.part_curves.get(ci).and_then(|c| value(&c.keys, None)) else { continue };
+        for (part, v) in self.part_values(ir) {
             if let Some(slot) = values.get_mut(ir.parameters.len() + part) {
                 *slot = v.clamp(0.0, 1.0);
             }
+        }
+    }
+
+    /// `(part, value)` for every part curve, at the playhead.
+    pub fn part_values<'a>(&'a self, ir: &'a CubismIr) -> impl Iterator<Item = (usize, f32)> + 'a {
+        ir.motions.get(self.motion).into_iter().flat_map(move |m| {
+            self.part_bindings
+                .iter()
+                .filter_map(move |&(ci, part)| Some((part, self.value(m, &m.part_curves.get(ci)?.keys, None)?)))
+        })
+    }
+
+    fn value(&self, m: &Motion, keys: &[CurveKey], repeat: Option<&Parameter>) -> Option<f32> {
+        if self.gap > 0.0 {
+            sample_closing(keys, self.time, m.duration + self.gap, repeat)
+        } else {
+            sample(keys, self.time)
         }
     }
 }
