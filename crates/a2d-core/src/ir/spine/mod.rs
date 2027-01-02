@@ -44,6 +44,10 @@ use crate::DecodeError;
 /// real packages holds about 96,000.
 pub const MAX_FRAME_GEOMETRY: usize = 1 << 20;
 
+/// The most bones that the constraints of one frame may move between them, when
+/// each moves all. The largest of 1,298 real rigs could move about 122,000.
+pub const MAX_CONSTRAINED_BONES: usize = 1 << 22;
+
 /// A fully normalised Spine skeleton.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpineIr {
@@ -186,7 +190,18 @@ impl SpineIr {
     /// Why one frame cannot be drawn, if it cannot: more than
     /// [`MAX_FRAME_GEOMETRY`]. Slots and draw-order keys repeat geometry the
     /// file stores once, so a crafted file could ask for far more than it holds.
+    /// So can constraints, each of which moves the bones below its own again:
+    /// more than [`MAX_CONSTRAINED_BONES`]. Call
+    /// [`rebuild_derived`](Self::rebuild_derived) first, which lists them.
     pub fn frame_geometry_problem(&self) -> Option<String> {
+        let constraints = self.constraint_order.len();
+        let moved = constraints.saturating_mul(self.bones.len());
+        if moved > MAX_CONSTRAINED_BONES {
+            return Some(format!(
+                "{constraints} constraints on {} bones can move {moved} bones a frame, more than {MAX_CONSTRAINED_BONES}",
+                self.bones.len()
+            ));
+        }
         let size = |a: &Attachment| {
             // Boxes and paths are never drawn, but each slot still poses its own.
             let posed = a.kind.deformable_vertices().map_or(0, VertexData::posed_len);
@@ -221,6 +236,12 @@ impl SpineIr {
                 order.iter().map(|s| largest.get(s.index()).copied().unwrap_or(0)).fold(0, usize::saturating_add)
             })
             .fold(every_slot, usize::max);
+        // Each path constraint poses and measures the path in its slot again.
+        let total = self
+            .path_constraints
+            .iter()
+            .map(|c| largest.get(c.target_slot.index()).copied().unwrap_or(0))
+            .fold(total, usize::saturating_add);
         (total > MAX_FRAME_GEOMETRY).then(|| {
             format!("one frame can hold {total} vertices, weights and indices, more than {MAX_FRAME_GEOMETRY}")
         })
@@ -482,6 +503,65 @@ mod tests {
             let problem = ir.frame_geometry_problem().unwrap();
             assert!(problem.contains(&format!("hold {} ", times * size)), "{size}: {problem}");
         }
+    }
+
+    #[test]
+    fn constraints_count_every_bone_they_could_move() {
+        let ik = IkConstraint {
+            name: "ik".into(),
+            order: 0,
+            skin_required: false,
+            bones: vec![BoneId(0)],
+            target: BoneId(0),
+            mix: 1.0,
+            softness: 0.0,
+            bend_positive: true,
+            compress: false,
+            stretch: false,
+            uniform: false,
+            stretch_zeroes_child_y: false,
+        };
+        let bone = Bone::new("b", None);
+        let rig = |bones: usize| {
+            let mut ir = SpineIr {
+                bones: vec![bone.clone(); bones],
+                ik_constraints: vec![ik.clone(); MAX_CONSTRAINED_BONES / 1024],
+                ..Default::default()
+            };
+            ir.rebuild_derived();
+            ir
+        };
+        assert_eq!(rig(1024).frame_geometry_problem(), None);
+        let problem = rig(1025).frame_geometry_problem().unwrap();
+        assert!(problem.contains("4096 constraints on 1025 bones"), "{problem}");
+    }
+
+    #[test]
+    fn a_path_counts_again_for_every_constraint_that_follows_it() {
+        let follows = |times: usize, slot| {
+            let mut ir = bound(1, vec![indices(MAX_FRAME_GEOMETRY / 4)], &[(0, 0)]);
+            let path = PathConstraint {
+                name: "p".into(),
+                order: 0,
+                skin_required: false,
+                bones: Vec::new(),
+                target_slot: SlotId(slot),
+                position_mode: PathPositionMode::default(),
+                spacing_mode: PathSpacingMode::default(),
+                rotate_mode: PathRotateMode::default(),
+                offset_rotation: 0.0,
+                position: 0.0,
+                spacing: 0.0,
+                mix_rotate: 1.0,
+                mix_x: 1.0,
+                mix_y: 1.0,
+            };
+            ir.path_constraints = vec![path; times];
+            ir.frame_geometry_problem()
+        };
+        assert_eq!(follows(3, 0), None);
+        assert!(follows(4, 0).is_some());
+        assert_eq!(follows(4, 9), None, "a slot that does not exist");
     }
 
     #[test]
