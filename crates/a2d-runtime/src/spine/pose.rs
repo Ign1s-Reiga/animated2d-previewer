@@ -906,7 +906,8 @@ impl SkeletonPose {
     // ------------------------------------------------------------ IK
 
     fn apply_ik(&mut self, index: usize) {
-        let Some(constraint) = self.ir.ik_constraints.get(index).cloned() else { return };
+        let ir = self.ir.clone();
+        let Some(constraint) = ir.ik_constraints.get(index) else { return };
         let Some(pose) = self.ik.get(index).copied() else { return };
         if pose.mix == 0.0 || constraint.bones.is_empty() {
             return;
@@ -1153,7 +1154,8 @@ impl SkeletonPose {
     // ------------------------------------------------------------ transform constraints
 
     fn apply_transform_constraint(&mut self, index: usize) {
-        let Some(constraint) = self.ir.transform_constraints.get(index).cloned() else { return };
+        let ir = self.ir.clone();
+        let Some(constraint) = ir.transform_constraints.get(index) else { return };
         let Some(mix) = self.transform.get(index).copied() else { return };
 
         // The reference runtime splits these four cases into four functions
@@ -1162,10 +1164,10 @@ impl SkeletonPose {
         // `world` works on the composed matrix; `relative` adds the transform
         // of the target on top where absolute replaces it.
         match (constraint.local, constraint.relative) {
-            (false, false) => self.apply_transform_absolute_world(&constraint, mix),
-            (false, true) => self.apply_transform_relative_world(&constraint, mix),
-            (true, false) => self.apply_transform_absolute_local(&constraint, mix),
-            (true, true) => self.apply_transform_relative_local(&constraint, mix),
+            (false, false) => self.apply_transform_absolute_world(constraint, mix),
+            (false, true) => self.apply_transform_relative_world(constraint, mix),
+            (true, false) => self.apply_transform_absolute_local(constraint, mix),
+            (true, true) => self.apply_transform_relative_local(constraint, mix),
         }
     }
 
@@ -1369,7 +1371,8 @@ impl SkeletonPose {
     /// not an error: a skin may legitimately leave it off, and the constraint
     /// then has nothing to follow.
     fn apply_path_constraint(&mut self, index: usize) {
-        let Some(constraint) = self.ir.path_constraints.get(index).cloned() else { return };
+        let ir = self.ir.clone();
+        let Some(constraint) = ir.path_constraints.get(index) else { return };
         let Some(pose) = self.path.get(index).copied() else { return };
         if constraint.bones.is_empty() || (pose.mix_rotate == 0.0 && pose.mix_x == 0.0 && pose.mix_y == 0.0) {
             return;
@@ -1377,7 +1380,7 @@ impl SkeletonPose {
 
         // Everything is read from the pose before anything is written back, so
         // the whole chain is placed against one consistent skeleton.
-        let Some((geometry, slot_bone)) = self.path_geometry(&constraint) else { return };
+        let Some((geometry, slot_bone)) = self.path_geometry(constraint) else { return };
         if geometry.is_empty() {
             self.note_unsupported("path attachment with too few control points");
             return;
@@ -1410,7 +1413,7 @@ impl SkeletonPose {
         let path_length = geometry.length();
         let later_rules = self.ir.keeps_constrained;
         let spaces = path_spaces(
-            &constraint,
+            constraint,
             pose.spacing,
             path_length,
             sample_count,
