@@ -26,6 +26,10 @@ pub struct ModelEntry {
     /// The animation the model opens on, when it names one. Selected on a
     /// fresh start and on a model switch; absent or unlisted means the first.
     pub default_animation: Option<String>,
+    /// Skin names, in the order the selector lists them.
+    pub skins: Vec<String>,
+    /// The skin the model opens in.
+    pub start_skin: Option<String>,
     /// Whether the host can open `package` again from its path alone, so that the
     /// next start can list it.
     ///
@@ -41,7 +45,16 @@ impl ModelEntry {
     /// One that has not been opened. What is `reopenable` can be told only of
     /// what was opened before.
     pub(crate) fn unopened(package: PathBuf, display_name: String, reopenable: bool) -> ModelEntry {
-        ModelEntry { package, display_name, animations: Vec::new(), default_animation: None, reopenable, failed: false }
+        ModelEntry {
+            package,
+            display_name,
+            animations: Vec::new(),
+            default_animation: None,
+            skins: Vec::new(),
+            start_skin: None,
+            reopenable,
+            failed: false,
+        }
     }
 
     /// What the tray menu calls it. One that failed can still be picked.
@@ -96,6 +109,7 @@ pub struct ViewerState {
     /// which are the active model's. No key means the defaults.
     settings: BTreeMap<usize, ModelConfig>,
     animation: usize,
+    skin: usize,
     /// The animation actually showing when it is not the pick: an emotion that
     /// has handed back to the default. `None` while the pick is what shows.
     shown: Option<usize>,
@@ -127,6 +141,7 @@ impl Default for ViewerState {
             stand_in: false,
             settings: BTreeMap::new(),
             animation: 0,
+            skin: 0,
             shown: None,
             paused: false,
             scale: 1.0,
@@ -259,6 +274,15 @@ impl ViewerState {
             .unwrap_or(0)
     }
 
+    /// Where `name` is first among the active model's skins.
+    fn skin_position(&self, name: &str) -> Option<usize> {
+        self.active_model()?.skins.iter().position(|s| s == name)
+    }
+
+    fn start_skin_index(&self) -> usize {
+        self.active_model().and_then(|m| self.skin_position(m.start_skin.as_deref()?)).unwrap_or(0)
+    }
+
     /// Makes the live fields the active model's own: its remembered settings,
     /// or the defaults. A remembered animation it no longer has plays the
     /// default.
@@ -267,11 +291,13 @@ impl ViewerState {
         let remembered = saved
             .and_then(|c| c.animation.as_ref())
             .and_then(|name| self.active_model()?.animations.iter().position(|a| a == name));
+        let skin = saved.and_then(|c| self.skin_position(c.skin.as_deref()?));
         self.scale = saved.map_or(1.0, |c| c.scale.clamp(MIN_SCALE, MAX_SCALE));
         self.offset = saved.map_or(Vec2::ZERO, |c| Vec2::new(c.offset.0, c.offset.1));
         self.flip_x = saved.is_some_and(|c| c.flip_x);
         self.place = saved.and_then(|c| c.place);
         self.animation = remembered.unwrap_or_else(|| self.default_animation_index());
+        self.skin = skin.unwrap_or_else(|| self.start_skin_index());
         self.shown = None;
     }
 
@@ -285,6 +311,7 @@ impl ViewerState {
                 .animation_name()
                 .filter(|_| self.animation != self.default_animation_index())
                 .map(str::to_string),
+            skin: self.skin_name().filter(|_| self.skin != self.start_skin_index()).map(str::to_string),
             scale: self.scale,
             offset: (self.offset.x, self.offset.y),
             flip_x: self.flip_x,
@@ -344,8 +371,9 @@ impl ViewerState {
             } else {
                 let before = before.cloned().unwrap_or_else(|| ModelConfig::new(&model.package));
                 // By name, so that a field added later cannot be left out.
-                let ModelConfig { package: _, animation, scale, offset, flip_x, place } = entry;
+                let ModelConfig { package: _, animation, skin, scale, offset, flip_x, place } = entry;
                 keep(&mut saved.animation, before.animation, animation);
+                keep(&mut saved.skin, before.skin, skin);
                 keep(&mut saved.scale, before.scale, scale);
                 keep(&mut saved.offset, before.offset, offset);
                 keep(&mut saved.flip_x, before.flip_x, flip_x);
@@ -403,6 +431,14 @@ impl ViewerState {
 
     pub fn animation_name(&self) -> Option<&str> {
         self.active_model()?.animations.get(self.animation).map(String::as_str)
+    }
+
+    pub fn skin_index(&self) -> usize {
+        self.skin
+    }
+
+    pub fn skin_name(&self) -> Option<&str> {
+        self.active_model()?.skins.get(self.skin).map(String::as_str)
     }
 
     /// Index of the animation actually showing: the pick, until a handover moves it.
@@ -510,6 +546,17 @@ impl ViewerState {
     pub(crate) fn others(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         let count = self.models.len();
         (1..count).map(move |step| (index + step) % count).filter(|other| self.is_listed(*other))
+    }
+
+    /// Picks a skin by index. Of skins with one name it is the first, which is
+    /// the one a model puts on by that name.
+    pub fn select_skin(&mut self, index: usize) -> bool {
+        let name = self.active_model().and_then(|m| m.skins.get(index));
+        let Some(first) = name.and_then(|name| self.skin_position(name)).filter(|first| *first != self.skin) else {
+            return false;
+        };
+        self.skin = first;
+        true
     }
 
     pub fn select_animation(&mut self, index: usize) -> bool {
@@ -692,6 +739,8 @@ mod tests {
             display_name: name.to_string(),
             animations: animations.iter().map(|a| a.to_string()).collect(),
             default_animation: None,
+            skins: Vec::new(),
+            start_skin: None,
             reopenable: true,
             failed: false,
         }
@@ -1754,5 +1803,62 @@ mod tests {
         s.note_shown(Some("wave"));
         next_model(&mut s);
         assert_eq!(s.shown_index(), s.animation_index());
+    }
+
+    fn skinned(name: &str) -> ModelEntry {
+        let skins = ["default", "red", "blue", "red"].map(String::from).to_vec();
+        ModelEntry { skins, start_skin: Some("red".into()), ..entry(name, &["idle"]) }
+    }
+
+    #[test]
+    fn a_picked_skin_is_remembered_by_name_unless_it_is_the_start_skin() {
+        let mut s = ViewerState::from_config(&Config::default(), vec![skinned("hero"), entry("villain", &["idle"])]);
+        assert_eq!((s.skin_index(), s.skin_name()), (1, Some("red")), "opens in the start skin");
+        assert!(!s.select_skin(1), "already on");
+        assert!(!s.select_skin(3), "the same name is the same skin");
+        assert!(!s.select_skin(4), "there is none");
+        assert!(s.select_skin(2));
+
+        let mut config = Config::default();
+        s.write_into(&mut config);
+        // The active one is written last.
+        assert_eq!(config.models[1].skin.as_deref(), Some("blue"));
+        assert_eq!(config.models[0].skin, None);
+
+        // Its own, not another character's.
+        assert!(s.select_model(1));
+        assert_eq!(s.skin_name(), None);
+        assert!(s.select_model(0));
+        assert_eq!(s.skin_name(), Some("blue"));
+
+        let mut again = ViewerState::from_config(&config, vec![skinned("hero")]);
+        assert_eq!(again.skin_name(), Some("blue"));
+        assert!(again.select_skin(3));
+        assert_eq!(again.skin_index(), 1);
+        again.write_into(&mut config);
+        assert_eq!(config.models[1].skin, None, "the start skin is not remembered");
+        assert!(!config.to_json().unwrap().contains("\"skin\""));
+    }
+
+    #[test]
+    fn a_remembered_skin_the_model_no_longer_has_falls_back_to_the_start_skin() {
+        let gone = ModelConfig { skin: Some("green".into()), ..ModelConfig::new("hero.a2dpack") };
+        let config = Config { models: vec![gone], ..Config::default() };
+        let s = ViewerState::from_config(&config, vec![skinned("hero")]);
+        assert_eq!(s.skin_name(), Some("red"));
+    }
+
+    #[test]
+    fn a_skin_another_viewer_saved_is_kept_unless_one_is_picked_here() {
+        let mut s = ViewerState::from_config(&Config::default(), vec![skinned("hero")]);
+        let mut file = Config::default();
+        s.write_into(&mut file);
+        file.models[0].skin = Some("blue".into());
+        s.toggle_flip();
+        s.write_into(&mut file);
+        assert_eq!(file.models[0].skin.as_deref(), Some("blue"));
+        s.select_skin(0);
+        s.write_into(&mut file);
+        assert_eq!(file.models[0].skin.as_deref(), Some("default"));
     }
 }

@@ -112,6 +112,9 @@ pub struct ModelConfig {
     /// Animation to start on. `None` uses the package's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<String>,
+    /// Skin to wear. `None` uses the one the model opens in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
     pub scale: f32,
     /// Offset within the window, in logical pixels from the centre.
     pub offset: (f32, f32),
@@ -129,6 +132,7 @@ impl ModelConfig {
         ModelConfig {
             package: package.into(),
             animation: None,
+            skin: None,
             scale: 1.0,
             offset: (0.0, 0.0),
             flip_x: false,
@@ -610,6 +614,7 @@ mod tests {
                 ModelConfig {
                     package: PathBuf::from("hero.a2dpack"),
                     animation: Some("idle".into()),
+                    skin: Some("red".into()),
                     scale: 1.5,
                     offset: (10.0, -20.0),
                     flip_x: true,
@@ -1045,6 +1050,13 @@ mod tests {
             Config { models: vec![ModelConfig { scale: f32::NAN, ..ModelConfig::new("a") }], ..Default::default() };
         let err = config.to_json().unwrap_err();
         assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+
+    #[test]
+    fn settings_written_before_there_were_skins_still_load() {
+        let json = r#"{"package":"a","animation":"idle","scale":1.0,"offset":[0.0,0.0]}"#;
+        assert_eq!(serde_json::from_str::<ModelConfig>(json).unwrap().skin, None);
+        assert!(!serde_json::to_string(&ModelConfig::new("a")).unwrap().contains("skin"));
     }
 
     #[test]

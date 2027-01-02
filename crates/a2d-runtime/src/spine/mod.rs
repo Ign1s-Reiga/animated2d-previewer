@@ -6,11 +6,12 @@ mod physics;
 pub mod pose;
 pub mod state;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use a2d_core::ir::ids::SlotId;
-use a2d_core::ir::spine::SpineIr;
+use a2d_core::ir::ids::{SkinId, SlotId};
+use a2d_core::ir::spine::{AttachmentKind, SpineIr, DEFAULT_SKIN};
 use a2d_core::{
     Aabb, AnimatedModel, AnimationInfo, ExpressionInfo, HitAreaId, LoadReport, PlayOptions, RenderList, RuntimeError,
     Vec2,
@@ -62,6 +63,51 @@ pub struct GenericSpineModel {
     disposed: bool,
 }
 
+/// Above this many skins times what putting one on goes through, none is looked for.
+const SKIN_SEARCH: usize = 1 << 22;
+
+/// Puts `skin` on, and poses the setup pose in it.
+fn wear(pose: &mut SkeletonPose, skin: SkinId) {
+    pose.set_skin(skin);
+    pose.reset_to_setup();
+    pose.update_world_transforms();
+}
+
+/// Puts on the skin a model starts in: the default one, unless it shows less
+/// than half as many parts as the fullest skin, and then the first of the
+/// fullest. A part is a slot that shows a region or mesh in the setup pose on an
+/// active bone. Of skins with one name only the first counts, the one that name
+/// puts on. This rule is our own: no file or format states one.
+fn wear_start_skin(pose: &mut SkeletonPose) {
+    let ir = pose.ir().clone();
+    let names: usize = ir.slots.iter().filter_map(|s| s.setup_attachment.as_ref()).map(String::len).sum();
+    // shortcut: skins times slots grows with the square of a crafted file, so a
+    // larger rig stays in its default skin; raise the limit if a real one does.
+    let each = ir.slots.len() + names + ir.bones.len() + ir.constraint_order.len();
+    if ir.skins.len() < 2 || ir.skins.len().saturating_mul(each) > SKIN_SEARCH {
+        return;
+    }
+    let mut parts = |skin| {
+        pose.set_skin(skin);
+        let shows = |(slot, data): &(&a2d_core::ir::spine::Slot, &pose::SlotPose)| {
+            let kind = data.attachment.and_then(|id| ir.attachment(id)).map(|a| &a.kind);
+            matches!(kind, Some(AttachmentKind::Region(_) | AttachmentKind::Mesh(_))) && pose.bone_active(slot.bone)
+        };
+        ir.slots.iter().zip(&pose.slots).filter(shows).count()
+    };
+    let default = parts(DEFAULT_SKIN);
+    let (mut fullest, mut most) = (DEFAULT_SKIN, default);
+    let mut seen = HashSet::new();
+    for (i, data) in ir.skins.iter().enumerate() {
+        let Some(skin) = SkinId::from_index(i).filter(|_| seen.insert(&data.name)) else { continue };
+        let count = parts(skin);
+        if count > most {
+            (fullest, most) = (skin, count);
+        }
+    }
+    wear(pose, if default.saturating_mul(2) < most { fullest } else { DEFAULT_SKIN });
+}
+
 impl GenericSpineModel {
     /// Builds a playable model from decoded IR.
     pub fn load(ir: Arc<SpineIr>, display_name: impl Into<String>) -> Self {
@@ -71,7 +117,8 @@ impl GenericSpineModel {
             .map(|a| AnimationInfo { name: a.name.clone(), duration: a.duration, then: None })
             .collect();
         let expressions = ir.skins.iter().map(|s| ExpressionInfo { name: s.name.clone() }).collect();
-        let pose = SkeletonPose::new(ir.clone());
+        let mut pose = SkeletonPose::new(ir.clone());
+        wear_start_skin(&mut pose);
         let physics = vec![Default::default(); ir.physics_constraints.len()];
         GenericSpineModel {
             ir,
@@ -219,8 +266,12 @@ impl AnimatedModel for GenericSpineModel {
 
     fn set_expression(&mut self, name: &str) -> Result<(), RuntimeError> {
         let skin = self.ir.skin_by_name(name).ok_or_else(|| RuntimeError::UnknownExpression(name.to_string()))?;
-        self.pose.set_skin(skin);
+        wear(&mut self.pose, skin);
         Ok(())
+    }
+
+    fn current_expression(&self) -> Option<&str> {
+        self.ir.skins.get(self.pose.skin().index()).map(|s| s.name.as_str())
     }
 
     fn animations(&self) -> &[AnimationInfo] {
@@ -247,7 +298,7 @@ impl AnimatedModel for GenericSpineModel {
     ///
     /// [`hit_test`]: AnimatedModel::hit_test
     fn has_hit_areas(&self) -> bool {
-        use a2d_core::ir::spine::{AttachmentKind, Timeline};
+        use a2d_core::ir::spine::Timeline;
         let ir = &*self.ir;
         let skin = self.pose.skin();
         let is_box = |slot: SlotId, name: &str| {
@@ -407,6 +458,99 @@ mod tests {
         ir.skins[1].entries.push(SkinEntry { slot: SlotId(0), name: "body".into(), attachment: AttachmentId(0) });
         ir.rebuild_derived();
         GenericSpineModel::load(Arc::new(ir), "Test")
+    }
+
+    /// A skin per entry, filling that many of six slots with a region; the
+    /// default skin is first. Every slot's setup attachment is "x".
+    fn skinned(filled: &[usize]) -> SpineIr {
+        let mut ir = (*model().ir).clone();
+        ir.slots = (0..6)
+            .map(|i| Slot { setup_attachment: Some("x".into()), ..Slot::new(format!("s{i}"), BoneId(0)) })
+            .collect();
+        ir.animations = Vec::new();
+        ir.skins = filled
+            .iter()
+            .enumerate()
+            .map(|(n, &count)| {
+                let mut skin = Skin::new(if n == 0 { "default".to_string() } else { format!("skin{n}") });
+                skin.entries.extend((0..count as u16).map(|slot| SkinEntry {
+                    slot: SlotId(slot),
+                    name: "x".into(),
+                    attachment: AttachmentId(0),
+                }));
+                skin
+            })
+            .collect();
+        ir.rebuild_derived();
+        ir
+    }
+
+    fn starts_in(ir: SpineIr) -> String {
+        GenericSpineModel::load(Arc::new(ir), "T").current_expression().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_model_starts_in_its_default_skin_unless_that_shows_less_than_half() {
+        assert_eq!(starts_in(skinned(&[6])), "default");
+        assert_eq!(starts_in(skinned(&[0])), "default");
+        assert_eq!(starts_in(skinned(&[3, 6])), "default", "half is enough");
+        assert_eq!(starts_in(skinned(&[2, 5])), "skin1");
+        assert_eq!(starts_in(skinned(&[0, 3, 5, 5])), "skin2", "the first of the fullest");
+        // The fuller "skin1" is out of reach by its name.
+        let mut ir = skinned(&[0, 1, 6, 3]);
+        ir.skins[2].name = "skin1".into();
+        assert_eq!(starts_in(ir), "skin3");
+    }
+
+    #[test]
+    fn a_part_is_a_region_or_mesh_on_an_active_bone() {
+        // Bounding boxes are no parts.
+        let mut ir = skinned(&[1, 6]);
+        ir.skins[1].entries.iter_mut().for_each(|e| e.attachment = AttachmentId(1));
+        ir.rebuild_derived();
+        assert_eq!(starts_in(ir), "default");
+
+        // Nor is what hangs on a bone that the skin leaves out, until it lists it.
+        let mut ir = skinned(&[1, 6]);
+        ir.bones[1].skin_required = true;
+        ir.slots.iter_mut().skip(1).for_each(|s| s.bone = BoneId(1));
+        assert_eq!(starts_in(ir.clone()), "default");
+        ir.skins[1].bones = vec![BoneId(1)];
+        assert_eq!(starts_in(ir), "skin1");
+    }
+
+    #[test]
+    fn a_rig_too_large_to_search_stays_in_its_default_skin() {
+        let mut ir = skinned(&[0, 6]);
+        let skins = SKIN_SEARCH / (ir.slots.len() + ir.bones.len()) + 1;
+        ir.skins.resize(skins, Skin::new("spare"));
+        ir.rebuild_derived();
+        assert_eq!(starts_in(ir), "default");
+
+        // Each skin compares the names.
+        let mut ir = skinned(&[0, 6]);
+        let name = "x".repeat(SKIN_SEARCH / 2);
+        ir.slots[0].setup_attachment = Some(name.clone());
+        ir.skins[1].entries[0].name = name;
+        ir.rebuild_derived();
+        assert_eq!(starts_in(ir), "default");
+    }
+
+    #[test]
+    fn the_chosen_skin_is_posed_and_stays() {
+        let mut ir = skinned(&[0, 6]);
+        ir.animations = vec![Animation::new("idle")];
+        let mut m = GenericSpineModel::load(Arc::new(ir), "T");
+        let mut list = RenderList::new();
+        m.emit(&mut list);
+        assert_eq!(list.meshes().len(), 6, "before any update");
+        m.pose_at("idle", 0.0).unwrap();
+        assert_eq!(m.current_expression(), Some("skin1"));
+        assert!(!m.bounds().is_empty());
+        // Putting one on poses it, for a host that asks before any update.
+        m.set_scale(Vec2::new(2.0, 2.0));
+        m.set_expression("skin1").unwrap();
+        assert_close2(m.bounds().max, Vec2::new(20.0, 40.0));
     }
 
     #[test]
