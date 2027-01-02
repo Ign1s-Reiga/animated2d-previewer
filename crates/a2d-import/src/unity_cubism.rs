@@ -470,7 +470,10 @@ struct MotionSet {
 
 /// Follows each of a controller's clip pointers to the motion it became, or
 /// says why it became none.
-fn resolve_clips(pointers: &[PPtr], set: &MotionSet) -> Vec<Result<handover::ClipMotion, handover::ClipGap>> {
+fn resolve_clips<'a>(
+    pointers: &[PPtr],
+    set: &'a MotionSet,
+) -> Vec<Result<handover::ClipMotion<'a>, handover::ClipGap>> {
     use handover::ClipGap;
     pointers
         .iter()
@@ -483,7 +486,7 @@ fn resolve_clips(pointers: &[PPtr], set: &MotionSet) -> Vec<Result<handover::Cli
                     .motions
                     .iter()
                     .find(|m| &m.name == name)
-                    .map(|m| handover::ClipMotion { name: m.name.clone(), duration: m.duration })
+                    .map(|m| handover::ClipMotion { name: &m.name, duration: m.duration })
                     .ok_or(ClipGap::NotConverted),
                 None if set.fade_covered.contains(&pointer.path_id) => Err(ClipGap::FromFadeData),
                 None => Err(ClipGap::NotConverted),
@@ -1146,7 +1149,7 @@ mod tests {
         let set = MotionSet { motions, by_clip, fade_covered: HashSet::from([12]) };
         let local = |id| PPtr { file_index: 0, path_id: id };
         let resolved = resolve_clips(&[local(11), PPtr { file_index: 1, path_id: 10 }, local(12), local(13)], &set);
-        assert_eq!(resolved[0], Ok(handover::ClipMotion { name: "Pose_2".into(), duration: 3.0 }));
+        assert_eq!(resolved[0], Ok(handover::ClipMotion { name: "Pose_2", duration: 3.0 }));
         assert_eq!(resolved[1], Err(ClipGap::OtherFile));
         assert_eq!(resolved[2], Err(ClipGap::FromFadeData));
         assert_eq!(resolved[3], Err(ClipGap::NotConverted));

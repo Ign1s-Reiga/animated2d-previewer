@@ -295,7 +295,7 @@ impl AnimationClip {
             events.push(ClipEvent {
                 time: r.f32()?,
                 function_name: r.string()?,
-                data: r.string()?,
+                data: r.text()?,
                 object_reference: PPtr { file_index: r.i32()?, path_id: r.i64()? },
                 float_parameter: r.f32()?,
                 int_parameter: r.i32()?,

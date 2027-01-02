@@ -16,6 +16,10 @@ pub enum Endian {
     Little,
 }
 
+/// Most bytes a name or a path may have. One that thousands of objects refer to is
+/// copied for each in places, so a long one would fill the memory.
+const MAX_NAME: i32 = 4096;
+
 /// A bounds-checked cursor over a byte slice.
 #[derive(Debug, Clone)]
 pub struct Reader<'a> {
@@ -155,11 +159,24 @@ impl<'a> Reader<'a> {
         Ok(text)
     }
 
-    /// A length-prefixed string, padded to four bytes, as serialized files use.
+    /// A name or a path: a length-prefixed string, padded to four bytes, as
+    /// serialized files use. Refused when longer than [`MAX_NAME`].
     pub fn string(&mut self) -> Result<String, DecodeError> {
+        self.string_within(MAX_NAME)
+    }
+
+    /// Like [`Reader::string`], for a text that may have any length.
+    pub fn text(&mut self) -> Result<String, DecodeError> {
+        self.string_within(i32::MAX)
+    }
+
+    fn string_within(&mut self, most: i32) -> Result<String, DecodeError> {
         let len = self.i32()?;
-        if len < 0 {
-            return Err(DecodeError::corrupt_at(format!("string length {len} is negative"), self.pos as u64));
+        if !(0..=most).contains(&len) {
+            return Err(DecodeError::corrupt_at(
+                format!("string length {len} is negative or more than {most}"),
+                self.pos as u64,
+            ));
         }
         let raw = self.bytes(len as usize)?;
         let text = String::from_utf8_lossy(raw).into_owned();
@@ -293,6 +310,16 @@ mod tests {
         assert!(r.u32().is_err());
         assert!(r.seek(99).is_err());
         assert!(Reader::new(b"no terminator", Endian::Big).cstring().is_err());
+    }
+
+    #[test]
+    fn a_name_has_a_limit_and_a_text_has_none() {
+        let of = |len: i32| [&len.to_le_bytes()[..], &vec![b'a'; len as usize]].concat();
+        let longest = of(MAX_NAME);
+        assert_eq!(Reader::new(&longest, Endian::Little).string().unwrap().len(), MAX_NAME as usize);
+        let longer = of(MAX_NAME + 4);
+        assert!(Reader::new(&longer, Endian::Little).string().is_err());
+        assert_eq!(Reader::new(&longer, Endian::Little).text().unwrap().len(), MAX_NAME as usize + 4);
     }
 
     #[test]

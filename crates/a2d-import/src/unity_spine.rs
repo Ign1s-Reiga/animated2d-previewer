@@ -272,6 +272,11 @@ fn find_texture<'a>(
     Ok(None)
 }
 
+/// What the atlases of all rigs of a bundle may take together, in bytes. Each rig
+/// gets a copy of its own, and a small bundle can pair one large atlas with
+/// thousands of skeletons. Real ones take some ten thousand bytes each.
+const MAX_ATLAS_BYTES: usize = 16 << 20;
+
 /// Finds every rig in a scanned bundle and what each one is paired with.
 /// `pixels_left` is what all pages of the bundle may have together.
 fn build_inventory(scan: Scan, mut pixels_left: u64, report: &mut LoadReport) -> Result<SpineInventory, DecodeError> {
@@ -297,11 +302,17 @@ fn build_inventory(scan: Scan, mut pixels_left: u64, report: &mut LoadReport) ->
     }
 
     let mut rigs = Vec::with_capacity(scan.skeletons.len());
+    let mut atlas_bytes_left = MAX_ATLAS_BYTES;
     for (skeleton, kind) in scan.skeletons {
         let AssetKind::SpineSkeleton { version, .. } = kind else { continue };
         let stem = normalize_asset_stem(&skeleton.name);
         let atlas = pair_atlas(&stem, &atlases)?;
         if let Some(atlas) = &atlas {
+            atlas_bytes_left = atlas_bytes_left.checked_sub(atlas.bytes.len() + atlas.name.len()).ok_or_else(|| {
+                DecodeError::corrupt(format!(
+                    "the atlases of all skeletons take more than {MAX_ATLAS_BYTES} bytes together"
+                ))
+            })?;
             if !atlases.contains_key(&stem) {
                 report.warn(Degradation::Note(format!(
                     "skeleton {:?} has no atlas of its name; using {:?}",
@@ -888,6 +899,19 @@ mod tests {
         assert_eq!(inventory.rigs.len(), 2);
         assert!(inventory.rigs.iter().all(|r| r.atlas_name.as_deref() == Some("hero.atlas")));
         assert_eq!(inventory.textures.len(), 1);
+    }
+
+    #[test]
+    fn one_atlas_is_not_copied_for_any_number_of_skeletons() {
+        let atlas = atlas_text("hero.png") + &"\n".repeat(MAX_ATLAS_BYTES / 4);
+        let bundle = |skeletons: usize| {
+            let builder = BundleBuilder::new().text_asset("hero.atlas", atlas.as_bytes());
+            (0..skeletons).fold(builder, |b, n| b.text_asset(&format!("rig{n}.skel"), SKELETON_JSON.as_bytes())).build()
+        };
+        let inspect = |skeletons| inspect_spine_bundle(&bundle(skeletons), &mut LoadReport::new());
+        assert_eq!(inspect(3).expect("within the limit").rigs.len(), 3);
+        let error = inspect(4).map(|i| i.rigs.len()).expect_err("four copies are too much").to_string();
+        assert!(error.contains("atlases of all skeletons"), "{error}");
     }
 
     #[test]
