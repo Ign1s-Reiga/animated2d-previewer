@@ -205,14 +205,12 @@ fn apply_timeline(
             match search_keys(keys, time, |k| k.time) {
                 None => {
                     if blend == MixBlend::Setup {
-                        let setup = pose.ir().slots.get(slot.index()).and_then(|s| s.setup_attachment.clone());
-                        pose.set_slot_attachment(*slot, setup.as_deref());
+                        let ir = pose.ir().clone();
+                        let setup = ir.slots.get(slot.index()).and_then(|s| s.setup_attachment.as_deref());
+                        pose.set_slot_attachment(*slot, setup);
                     }
                 }
-                Some(i) => {
-                    let name = keys[i].name.clone();
-                    pose.set_slot_attachment(*slot, name.as_deref());
-                }
+                Some(i) => pose.set_slot_attachment(*slot, keys[i].name.as_deref()),
             }
         }
 
@@ -293,7 +291,8 @@ fn apply_timeline(
 
         Timeline::IkConstraint { constraint, keys } => {
             let i = constraint.index();
-            let Some(setup) = pose.ir().ik_constraints.get(i).cloned() else { return };
+            let ir = pose.ir().clone();
+            let Some(setup) = ir.ik_constraints.get(i) else { return };
             let Some(key) = search_keys(keys, time, |k| k.time) else {
                 if blend == MixBlend::Setup {
                     if let Some(p) = pose.ik.get_mut(i) {
@@ -320,7 +319,8 @@ fn apply_timeline(
 
         Timeline::TransformConstraint { constraint, keys } => {
             let i = constraint.index();
-            let Some(setup) = pose.ir().transform_constraints.get(i).cloned() else { return };
+            let ir = pose.ir().clone();
+            let Some(setup) = ir.transform_constraints.get(i) else { return };
             let Some(key) = search_keys(keys, time, |k| k.time) else {
                 if blend == MixBlend::Setup {
                     if let Some(p) = pose.transform.get_mut(i) {
@@ -390,7 +390,8 @@ fn apply_timeline(
 
         Timeline::PathMix { constraint, keys } => {
             let i = constraint.index();
-            let Some(setup) = pose.ir().path_constraints.get(i).cloned() else { return };
+            let ir = pose.ir().clone();
+            let Some(setup) = ir.path_constraints.get(i) else { return };
             let Some(key) = search_keys(keys, time, |k| k.time) else {
                 if blend == MixBlend::Setup {
                     if let Some(p) = pose.path.get_mut(i) {
