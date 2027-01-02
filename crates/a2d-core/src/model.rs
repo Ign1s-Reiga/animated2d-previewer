@@ -219,6 +219,12 @@ pub trait AnimatedModel {
 
     fn set_expression(&mut self, name: &str) -> Result<(), RuntimeError>;
 
+    /// The name of the expression in effect. Default `None`, for a model with
+    /// none in effect or that cannot tell.
+    fn current_expression(&self) -> Option<&str> {
+        None
+    }
+
     fn animations(&self) -> &[AnimationInfo];
 
     fn expressions(&self) -> &[ExpressionInfo];

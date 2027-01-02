@@ -1125,7 +1125,10 @@ impl App {
     }
 
     /// Shows `model` in a window that has just been opened, playing the pick.
-    fn show_in(&mut self, opened: Opened, model: LoadedModel) -> Result<Active, ViewerError> {
+    fn show_in(&mut self, opened: Opened, mut model: LoadedModel) -> Result<Active, ViewerError> {
+        if let Err(e) = model.start(&self.state) {
+            self.report.note(format!("the picked animation or skin could not be started: {e}"));
+        }
         let Opened { target, format, surface_config } = opened;
         let alpha_mode = surface_config.alpha_mode;
         self.backend = target.gpu.backend.clone();
@@ -1140,10 +1143,7 @@ impl App {
         // shortcut: the model goes with it, so one that cannot be opened again is
         // gone. Hand it back if that is ever seen.
         let viewer = catch_unwind(AssertUnwindSafe(|| Viewer::new(target.gpu, model)));
-        let mut viewer = viewer.map_err(|_| unsupported("the character could not be uploaded".into()))??;
-        if let Some(Err(e)) = self.state.animation_name().map(|name| viewer.play(name, Duration::ZERO)) {
-            self.report.note(format!("the picked animation could not be started: {e}"));
-        }
+        let viewer = viewer.map_err(|_| unsupported("the character could not be uploaded".into()))??;
 
         Ok(Active {
             surface: target.surface,
@@ -1674,6 +1674,7 @@ impl App {
             TrayCommand::NextScreen => self.move_to(CENTER, true, None),
             TrayCommand::NextAnimation => self.change_animation(|s| s.next_animation()),
             TrayCommand::SelectAnimation(index) => self.change_animation(move |s| s.select_animation(index)),
+            TrayCommand::SelectSkin(index) => self.change_skin(index),
             TrayCommand::NextModel => {
                 // From the one being opened, if any, or a second press would do
                 // nothing. One that cannot be opened is stepped over, or the key
@@ -1764,6 +1765,18 @@ impl App {
         }
     }
 
+    fn change_skin(&mut self, index: usize) {
+        if !self.state.select_skin(index) {
+            return;
+        }
+        // Without a device, `show_in` puts it on once there is one.
+        let Some(active) = &mut self.active else { return };
+        if let Err(e) = active.viewer.start(&self.state) {
+            self.report.note(format!("the picked skin could not be put on: {e}"));
+        }
+        active.viewer.reset_idle();
+    }
+
     /// Where the window stands now. `None` while it is minimized: it then
     /// reports a parked position and a 0x0 size, which would reopen it
     /// off-screen at the minimum size.
@@ -1789,8 +1802,8 @@ impl App {
         }
         self.drawn = None;
         active.window.set_title(&self.state.title());
-        if let Some(name) = self.state.animation_name() {
-            let _ = active.viewer.play(name, Duration::ZERO);
+        if let Err(e) = active.viewer.start(&self.state) {
+            self.report.note(format!("the picked animation or skin could not be started: {e}"));
         }
         active.viewer.reset_idle();
         self.rebuild_tray();

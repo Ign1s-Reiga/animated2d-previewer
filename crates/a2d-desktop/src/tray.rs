@@ -52,6 +52,7 @@ pub enum TrayCommand {
     NextScreen,
     NextAnimation,
     SelectAnimation(usize),
+    SelectSkin(usize),
     NextModel,
     SelectModel(usize),
     /// Shows this model in a second viewer.
@@ -101,6 +102,9 @@ pub fn command_for(id: &str) -> Option<TrayCommand> {
     if let Some(rest) = id.strip_prefix("animation:") {
         return rest.parse().ok().map(TrayCommand::SelectAnimation);
     }
+    if let Some(rest) = id.strip_prefix("skin:") {
+        return rest.parse().ok().map(TrayCommand::SelectSkin);
+    }
     if let Some(rest) = id.strip_prefix("speed:") {
         return rest.parse().ok().map(TrayCommand::SelectSpeed);
     }
@@ -127,6 +131,10 @@ fn remove_id(index: usize) -> String {
 
 pub fn animation_id(index: usize) -> String {
     format!("animation:{index}")
+}
+
+fn skin_id(index: usize) -> String {
+    format!("skin:{index}")
 }
 
 fn speed_id(index: usize) -> String {
@@ -164,6 +172,8 @@ pub struct Tray {
     /// One per animation of the model the tray was built for, so the check mark
     /// can follow what is showing rather than only what was picked.
     animations: Vec<CheckMenuItem>,
+    /// One per skin of that model, or none when there is no choice to make.
+    skins: Vec<CheckMenuItem>,
 }
 
 impl std::fmt::Debug for Tray {
@@ -222,6 +232,16 @@ impl Tray {
                 }
                 menu.append(&animations)?;
             }
+        }
+        let mut skin_items = Vec::new();
+        if let Some(model) = state.active_model().filter(|m| m.skins.len() > 1) {
+            let skins = Submenu::new("Skin", true);
+            for (i, name) in model.skins.iter().enumerate() {
+                let item = CheckMenuItem::with_id(skin_id(i), name, true, i == state.skin_index(), None);
+                skins.append(&item)?;
+                skin_items.push(item);
+            }
+            menu.append(&skins)?;
         }
         menu.append(&PredefinedMenuItem::separator())?;
 
@@ -283,6 +303,7 @@ impl Tray {
             models: model_items,
             others: other_items,
             animations: animation_items,
+            skins: skin_items,
         })
     }
 
@@ -309,6 +330,7 @@ impl Tray {
         check_only(&self.speeds, speed_index(state));
         check_only(&self.models, state.active_index());
         check_only(&self.animations, state.shown_index());
+        check_only(&self.skins, state.skin_index());
     }
 
     /// Writes the label of model `index` anew.
@@ -425,6 +447,7 @@ mod tests {
             assert_eq!(command_for(&open_id(i)), Some(TrayCommand::OpenModel(i)));
             assert_eq!(command_for(&remove_id(i)), Some(TrayCommand::RemoveModel(i)));
             assert_eq!(command_for(&animation_id(i)), Some(TrayCommand::SelectAnimation(i)));
+            assert_eq!(command_for(&skin_id(i)), Some(TrayCommand::SelectSkin(i)));
             assert_eq!(command_for(&speed_id(i)), Some(TrayCommand::SelectSpeed(i)));
             assert_eq!(command_for(&height_id(i)), Some(TrayCommand::SelectHeight(i)));
             assert_eq!(command_for(&spot_id(i)), Some(TrayCommand::MoveTo(i)));

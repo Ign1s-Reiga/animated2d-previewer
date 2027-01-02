@@ -33,7 +33,7 @@ all four modes, path constraints, physics constraints, mixing, idle), `a2d-pack`
 modes, stencil clipping, offscreen render + read-back), `a2d-desktop` (transparent frameless
 window — on Windows through a DirectComposition surface — drag, scale, click-through,
 always-on-top, tray, config persistence, frame pacing, click-to-react, playback speed, a second
-character in its own window from the tray), `a2d-cli`.
+character in its own window from the tray, a choice of skins), `a2d-cli`.
 
 **The Spine binary 3.8 decoder is now validated against real exports.** 24 Unity-packaged
 rigs from one source decode without a single failure, and the rigs come out coherent — one
@@ -136,7 +136,8 @@ They are pinned by property tests and hand-computed numbers, and physics by eye 
 examples, not by comparison against the official runtime. The §11 cross-implementation check is still
 outstanding. Physics is stepped only while a model plays; a pose that is only looked at (a scrub, the
 frames of `preview -o`) shows it at rest. A bone or constraint that belongs to a skin acts only while
-that skin is on (package format 24; import again to get it). In Spine 4.x a bone placed by one constraint keeps that place
+that skin is on (package format 24; import again to get it). A model opens in its default skin, unless that
+shows less than half as many parts as the fullest one; then in the fullest. This is our rule, stated by no file. In Spine 4.x a bone placed by one constraint keeps that place
 when a later constraint moves something above it (package format 22; import again to get it); 3.8 does not.
 Window dragging does not push physics.
 
@@ -234,6 +235,7 @@ pub trait AnimatedModel {
     fn play_animation(&mut self, name: &str, opts: PlayOptions) -> Result<(), RuntimeError>;
     fn stop_animation(&mut self, name: &str);
     fn set_expression(&mut self, name: &str) -> Result<(), RuntimeError>;
+    fn current_expression(&self) -> Option<&str> { None }   // Spine: the name of its skin
     fn animations(&self) -> &[AnimationInfo];
     fn expressions(&self) -> &[ExpressionInfo];
     fn bounds(&self) -> Aabb;
